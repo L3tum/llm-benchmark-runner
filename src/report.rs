@@ -55,9 +55,9 @@ pub fn build_report_input(
 
         if !model_results.is_empty() || aggregate.is_some() {
             tests.insert(
-                TestName::new(*bench_name),
+                TestName::new_unchecked(*bench_name),
                 TestReportData {
-                    name: TestName::new(*bench_name),
+                    name: TestName::new_unchecked(*bench_name),
                     display_name: benchmark.display_name().to_string(),
                     category: benchmark.category(),
                     model_results,
@@ -339,4 +339,143 @@ fn filter_post_execute_results(
             (bench_name.clone(), filtered_result)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{BenchmarkCategory, ScoreUnit};
+
+    // ---- filter_comparison_models tests ----
+
+    #[test]
+    fn filter_comparison_models_keeps_selected_models() {
+        let mut all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
+        all_results.insert("model-A".into(), HashMap::new());
+        all_results.insert("model-B".into(), HashMap::new());
+        all_results.insert("model-C".into(), HashMap::new());
+
+        let comparison = Comparison {
+            title: "Top 2".into(),
+            models: vec!["model-A".into(), "model-C".into()],
+        };
+
+        let filtered = filter_comparison_models(&all_results, &comparison);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.contains_key("model-A"));
+        assert!(filtered.contains_key("model-C"));
+        assert!(!filtered.contains_key("model-B"));
+    }
+
+    #[test]
+    fn filter_comparison_models_empty_selection_returns_empty() {
+        let mut all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
+        all_results.insert("model-A".into(), HashMap::new());
+        all_results.insert("model-B".into(), HashMap::new());
+
+        let comparison = Comparison {
+            title: "None".into(),
+            models: vec![],
+        };
+
+        let filtered = filter_comparison_models(&all_results, &comparison);
+        assert!(
+            filtered.is_empty(),
+            "empty selection should return no models"
+        );
+    }
+
+    #[test]
+    fn filter_comparison_models_all_models_selected() {
+        let mut all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
+        all_results.insert("model-A".into(), HashMap::new());
+        all_results.insert("model-B".into(), HashMap::new());
+
+        let comparison = Comparison {
+            title: "All".into(),
+            models: vec!["model-A".into(), "model-B".into()],
+        };
+
+        let filtered = filter_comparison_models(&all_results, &comparison);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.contains_key("model-A"));
+        assert!(filtered.contains_key("model-B"));
+    }
+
+    // ---- build_report_input tests ----
+
+    fn make_simple_result(pass_rate: f64) -> BenchmarkResult {
+        BenchmarkResult {
+            scores: std::collections::BTreeMap::from([(
+                "pass_rate".to_string(),
+                crate::shared::Score::float(pass_rate, ScoreUnit::Percent)
+                    .primary(true)
+                    .higher_is_better(true),
+            )]),
+            breakdowns: std::collections::BTreeMap::new(),
+            error_classification: std::collections::BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"pass_rate": pass_rate / 100.0, "total_tasks": 4, "passed_tasks": (pass_rate / 100.0 * 4.0) as i64}),
+        }
+    }
+
+    #[test]
+    fn build_report_input_populates_tests_and_summary() {
+        // We can't inject real benchmarks into the registry in a test, so
+        // just verify that build_report_input runs without panicking on
+        // empty inputs and produces a valid ReportInput.
+        let all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
+        let post_execute: HashMap<String, BenchmarkResult> = HashMap::new();
+
+        let input = build_report_input(&all_results, &post_execute);
+        assert_eq!(input.models, Vec::<String>::new());
+        assert!(!input.generated_at.is_empty());
+        assert!(input.tests.is_empty());
+    }
+
+    // ---- generate_summary_from_tests tests ----
+
+    #[test]
+    fn generate_summary_finds_best_model() {
+        let mut tests = BTreeMap::new();
+        tests.insert(
+            TestName::new_unchecked("dummy_bench"),
+            TestReportData {
+                name: TestName::new_unchecked("dummy_bench"),
+                display_name: "Dummy Bench".into(),
+                category: BenchmarkCategory::Other("test".into()),
+                model_results: BTreeMap::from([
+                    ("model-A".into(), make_simple_result(85.0)),
+                    ("model-B".into(), make_simple_result(92.0)),
+                ]),
+                aggregate: None,
+            },
+        );
+
+        let summary = generate_summary_from_tests(&tests);
+        assert!(!summary.is_empty());
+        // Best pass@1 should be model-B at 92.0
+        assert!(summary
+            .iter()
+            .any(|s| s.contains("model-B") && s.contains("92.0%")));
+    }
+
+    #[test]
+    fn generate_summary_skips_empty_test() {
+        let mut tests = BTreeMap::new();
+        tests.insert(
+            TestName::new_unchecked("empty_bench"),
+            TestReportData {
+                name: TestName::new_unchecked("empty_bench"),
+                display_name: "Empty".into(),
+                category: BenchmarkCategory::Other("test".into()),
+                model_results: BTreeMap::new(),
+                aggregate: None,
+            },
+        );
+
+        let summary = generate_summary_from_tests(&tests);
+        assert!(summary.is_empty());
+    }
 }

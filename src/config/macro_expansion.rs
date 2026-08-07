@@ -11,7 +11,7 @@ pub fn expand_config(content: &str) -> Result<Value> {
     let parsed = yaml_serde::from_str(content).context("Failed to parse YAML")?;
     let (variables, macros, config) = extract_metadata(parsed)?;
     let mut stack = Vec::new();
-    expand_value(config, variables, &macros, &mut stack, "<config root>")
+    expand_value(config, &variables, &macros, &mut stack, "<config root>")
 }
 
 type MacroExpansionMetadata = (HashMap<String, String>, HashMap<String, Value>, Value);
@@ -77,7 +77,7 @@ fn parse_macros(value: Option<Value>) -> Result<HashMap<String, Value>> {
 /// Expand a single YAML value, interpolating strings and expanding macros.
 fn expand_value(
     value: Value,
-    vars: HashMap<String, String>,
+    vars: &HashMap<String, String>,
     macros: &HashMap<String, Value>,
     stack: &mut Vec<String>,
     path: &str,
@@ -95,7 +95,7 @@ fn expand_value(
             }
         }
         Value::String(s) => {
-            let expanded = interpolate_string(&s, &vars, path)?;
+            let expanded = interpolate_string(&s, vars, path)?;
             Ok(Value::String(expanded))
         }
         Value::Number(n) => Ok(Value::Number(n)),
@@ -105,7 +105,7 @@ fn expand_value(
             let mut result = Vec::new();
             for (i, item) in seq.into_iter().enumerate() {
                 let item_path = format!("{}[{}]", path, i);
-                let expanded = expand_value(item, vars.clone(), macros, stack, &item_path)?;
+                let expanded = expand_value(item, vars, macros, stack, &item_path)?;
                 result.push(expanded);
             }
             Ok(Value::Sequence(result))
@@ -119,7 +119,7 @@ fn expand_value(
                     let val_path = format!("{}.<val>", path);
                     (
                         k.clone(),
-                        expand_value(v.clone(), vars.clone(), macros, stack, &val_path),
+                        expand_value(v.clone(), vars, macros, stack, &val_path),
                     )
                 })
                 .collect();
@@ -157,7 +157,7 @@ fn extract_macro_args(tagged: &Value, _path: &str) -> Result<HashMap<String, Val
 fn expand_macro_with_vars(
     tagged: Value,
     _args: HashMap<String, Value>, // unused for now, we extract name from the sequence
-    vars: HashMap<String, String>,
+    vars: &HashMap<String, String>,
     macros: &HashMap<String, Value>,
     stack: &mut Vec<String>,
     _path: &str,
@@ -212,7 +212,7 @@ fn expand_macro_with_vars(
         .ok_or_else(|| anyhow::anyhow!("Macro '{}' not found in macros section", macro_name))?;
 
     // Merge args over global vars to create the local variable scope
-    let mut merged_vars = vars;
+    let mut merged_vars = vars.clone();
     if let Some(args) = args_map {
         for (k, v) in args {
             let key = match k {
@@ -246,7 +246,7 @@ fn expand_macro_with_vars(
     // Recursively expand the template with the merged vars
     let result = expand_value(
         template.clone(),
-        merged_vars,
+        &merged_vars,
         macros,
         stack,
         &format!("!macro[{}]", macro_name),

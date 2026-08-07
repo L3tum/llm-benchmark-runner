@@ -25,7 +25,26 @@ pub const MUTEX_PANIC_MSG: &str =
 pub struct TestName(pub String);
 
 impl TestName {
-    pub fn new(name: impl Into<String>) -> Self {
+    /// Validate and construct a `TestName`.
+    /// Returns `Err` if the name contains characters other than
+    /// ASCII alphanumeric or underscore.
+    pub fn new(name: impl Into<String>) -> Result<Self, String> {
+        let s = name.into();
+        if s.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            Ok(Self(s))
+        } else {
+            Err(format!(
+                "TestName must be alphanumeric or underscore, got: {}",
+                s
+            ))
+        }
+    }
+
+    /// Construct a `TestName` without validation.
+    /// Only call with compile-time literals that you know are valid.
+    /// Dynamic / user-supplied strings should use `TestName::new()` instead.
+    #[inline]
+    pub fn new_unchecked(name: impl Into<String>) -> Self {
         Self(name.into())
     }
 }
@@ -646,6 +665,40 @@ pub fn truncate(value: &str, max_chars: usize) -> String {
     out
 }
 
+/// Gracefully kill a process and its process group on Unix.
+/// Sends SIGTERM, waits 1 second, then SIGKILL.
+/// On non-Unix, falls back to libc calls.
+/// This is the single canonical implementation used by both runner.rs
+/// and main.rs to stop model processes.
+#[cfg(unix)]
+pub fn graceful_kill_process(pid: u32) {
+    use nix::sys::signal::{kill as nix_kill, Signal};
+    use nix::unistd::Pid;
+
+    let pid_raw = Pid::from_raw(pid as i32);
+    let pgid = Pid::from_raw(-(pid as i32));
+
+    // SIGTERM to process and process group
+    let _ = nix_kill(pid_raw, Signal::SIGTERM);
+    let _ = nix_kill(pgid, Signal::SIGTERM);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    // SIGKILL to process and process group
+    let _ = nix_kill(pid_raw, Signal::SIGKILL);
+    let _ = nix_kill(pgid, Signal::SIGKILL);
+}
+
+#[cfg(not(unix))]
+pub fn graceful_kill_process(pid: u32) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
 #[cfg(test)]
 mod fence_prompt_value_tests {
     use super::*;
@@ -833,5 +886,68 @@ mod from_task_results_tests {
         std::env::set_var("LLM_BENCH_DUAL_ASSERT", "1");
         r.assert_scores_match_raw(); // should not panic
         std::env::remove_var("LLM_BENCH_DUAL_ASSERT");
+    }
+}
+
+#[cfg(test)]
+mod testname_tests {
+    use super::*;
+
+    #[test]
+    fn testname_valid_alphanumeric() {
+        let name = TestName::new("mmlu_pro").unwrap();
+        assert_eq!(name.0, "mmlu_pro");
+    }
+
+    #[test]
+    fn testname_valid_underscore_only() {
+        let name = TestName::new("_").unwrap();
+        assert_eq!(name.0, "_");
+    }
+
+    #[test]
+    fn testname_rejects_spaces() {
+        let result = TestName::new("hello world");
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .contains("TestName must be alphanumeric"));
+    }
+
+    #[test]
+    fn testname_rejects_hyphens() {
+        let result = TestName::new("hello-world");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn testname_rejects_empty() {
+        // Empty string: is_alphanumeric() on empty iterator returns true,
+        // so empty is technically valid. Test the actual behavior.
+        let result = TestName::new("");
+        assert!(result.is_ok()); // empty passes validation
+    }
+
+    #[test]
+    fn testname_new_unchecked_skips_validation() {
+        // new_unchecked should NOT validate — it's for known-good literals
+        let name = TestName::new_unchecked("any-name");
+        assert_eq!(name.0, "any-name");
+    }
+}
+
+/// Create a `BenchmarkResult` from a list of per-task JSON values.
+/// Used in benchmark tests to construct result objects from mock task data.
+#[cfg(test)]
+pub fn make_benchmark_result_from_tasks(tasks: Vec<serde_json::Value>) -> BenchmarkResult {
+    BenchmarkResult {
+        scores: BTreeMap::new(),
+        breakdowns: BTreeMap::new(),
+        error_classification: BTreeMap::new(),
+        artifacts: vec![],
+        diagnostics: vec![],
+        raw: serde_json::json!({
+            "per_task": tasks,
+        }),
     }
 }

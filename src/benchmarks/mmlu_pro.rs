@@ -388,4 +388,101 @@ mod tests {
     fn extract_answer_none_when_no_letter() {
         assert_eq!(extract_answer("unknown response text here"), None);
     }
+
+    #[cfg(test)]
+    mod accuracy_consistency {
+        use super::*;
+        use crate::shared::{BenchmarkResult, ScoreValue, TaskResult};
+
+        fn make_results(passed_count: usize, total: usize) -> Vec<TaskResult> {
+            (0..total)
+                .map(|i| {
+                    let passed = i < passed_count;
+                    TaskResult::new(
+                        format!("task-{}", i),
+                        passed,
+                        if passed { 1.0 } else { 0.0 },
+                        vec!["test-category".to_string()],
+                    )
+                })
+                .collect()
+        }
+
+        #[test]
+        fn accuracy_equals_pass_rate_no_double_multiplication() {
+            // 3 passed / 4 total → pass_rate = 75.0 (percent)
+            let task_results = make_results(3, 4);
+            let b = BenchmarkResult::from_task_results(task_results);
+
+            // Verify pass_rate is 75.0
+            match &b.scores.get("pass_rate").unwrap().value {
+                ScoreValue::Float(f) => assert!((f - 75.0).abs() < 1e-6, "pass_rate = {}", f),
+                v => panic!("expected float pass_rate, got {:?}", v),
+            }
+
+            // Run through to_report_result and check accuracy is also 75.0 (NOT 7500.0)
+            let bench = MmluProBenchmark::default();
+            let report_result = bench
+                .to_report_result(&b)
+                .expect("to_report_result should succeed");
+
+            let accuracy = match &report_result.scores.get("accuracy").unwrap().value {
+                ScoreValue::Float(f) => *f,
+                v => panic!("expected float accuracy, got {:?}", v),
+            };
+
+            assert!(
+                (accuracy - 75.0).abs() < 1e-6,
+                "accuracy should be 75.0 (percent), got {} — possible double multiplication",
+                accuracy
+            );
+            // Explicitly assert it is NOT 7500.0 (the bug we're guarding against)
+            assert!(
+                (accuracy - 7500.0).abs() > 1e-2,
+                "accuracy must NOT be 7500.0 (double-multiplication bug)"
+            );
+        }
+
+        #[test]
+        fn accuracy_100_percent_all_passed() {
+            let task_results = make_results(5, 5);
+            let b = BenchmarkResult::from_task_results(task_results);
+
+            let bench = MmluProBenchmark::default();
+            let report_result = bench
+                .to_report_result(&b)
+                .expect("to_report_result should succeed");
+
+            let accuracy = match &report_result.scores.get("accuracy").unwrap().value {
+                ScoreValue::Float(f) => *f,
+                v => panic!("expected float accuracy, got {:?}", v),
+            };
+            assert!(
+                (accuracy - 100.0).abs() < 1e-6,
+                "expected 100.0 accuracy, got {}",
+                accuracy
+            );
+        }
+
+        #[test]
+        fn accuracy_0_percent_none_passed() {
+            let task_results = make_results(0, 4);
+            let b = BenchmarkResult::from_task_results(task_results);
+
+            let bench = MmluProBenchmark::default();
+            let report_result = bench
+                .to_report_result(&b)
+                .expect("to_report_result should succeed");
+
+            let accuracy = match &report_result.scores.get("accuracy").unwrap().value {
+                ScoreValue::Float(f) => *f,
+                v => panic!("expected float accuracy, got {:?}", v),
+            };
+            assert!(
+                (accuracy - 0.0).abs() < 1e-6,
+                "expected 0.0 accuracy, got {}",
+                accuracy
+            );
+        }
+    }
 }

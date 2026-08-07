@@ -52,6 +52,7 @@ pub fn run_model(
 
     let total_benchmarks = benchmarks.len();
     let mut completed_count = 0;
+    let mut total_timings = Duration::ZERO;
 
     for (idx, bench_name) in benchmarks.iter().enumerate() {
         let bench_start = Instant::now();
@@ -108,26 +109,21 @@ pub fn run_model(
         }
         let bench_duration = bench_start.elapsed();
 
-        // Record timing
+        // Record timing and update running sum
         per_bench_timings
             .entry(bench_name.clone())
             .or_default()
             .push(bench_duration);
+        total_timings += bench_duration;
         completed_count += 1;
 
-        // Local ETA based on this model's own timings so far
+        // Local ETA based on this model's own timings so far (running sum)
         let remaining_benchmarks = total_benchmarks - completed_count;
         if remaining_benchmarks > 0 {
-            let avg = per_bench_timings
-                .values()
-                .flat_map(|v| v.iter())
-                .copied()
-                .collect::<Vec<_>>();
-            let eta_str = if avg.is_empty() {
+            let eta_str = if completed_count == 0 {
                 "–".to_string()
             } else {
-                let total_so_far: Duration = avg.iter().cloned().sum();
-                let mean = total_so_far.div_f64(avg.len() as f64);
+                let mean = total_timings.div_f64(completed_count as f64);
                 let eta = mean.mul_f64(remaining_benchmarks as f64);
                 format_duration(eta)
             };
@@ -323,23 +319,10 @@ pub fn stop_model(cmd_stop: &Option<String>, mut process: Child) {
             }
         }
     }
-    if !stopped {
-        #[cfg(unix)]
-        {
-            let pid = process.id();
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(format!("-{}", pid))
-                .output();
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    // Force kill if still alive
     let pid = process.id();
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{}", pid))
-        .output();
+    if !stopped {
+        crate::shared::graceful_kill_process(pid);
+    }
     let _ = process.wait();
 }
 
@@ -381,5 +364,142 @@ mod tests {
                 .expect(crate::shared::MUTEX_PANIC_MSG),
             None
         );
+    }
+
+    // ---- ETA running-sum math tests ----
+
+    /// Verify the running-sum ETA math (used inside `run_model`) produces results
+    /// identical to the equivalent Vec-based recomputation.
+    ///
+    /// The loop in `run_model` does:
+    ///   total_timings += bench_duration;
+    ///   completed_count += 1;
+    ///   mean = total_timings / completed_count;
+    ///   eta = mean * (total_benchmarks - completed_count);
+    ///
+    /// The Vec-based equivalent does:
+    ///   mean = timings.iter().sum::<Duration>() / timings.len();
+    ///   eta = mean * remaining;
+    #[test]
+    fn eta_running_sum_matches_vec_based() {
+        let timings = [
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+            Duration::from_secs(25),
+        ];
+        let total_benchmarks = timings.len();
+
+        // Running-sum computation (mirrors the code in run_model)
+        let mut total_timings = Duration::ZERO;
+        let mut completed_count = 0usize;
+        for (idx, &t) in timings.iter().enumerate() {
+            total_timings += t;
+            completed_count += 1;
+            let remaining = total_benchmarks - completed_count;
+            if remaining == 0 {
+                continue;
+            }
+            let mean = total_timings.div_f64(completed_count as f64);
+            let eta_running = mean.mul_f64(remaining as f64);
+
+            // Vec-based recomputation: mean of all timings so far * remaining
+            let mean_vec = timings[..=idx]
+                .iter()
+                .sum::<Duration>()
+                .div_f64((idx + 1) as f64);
+            let eta_vec = mean_vec.mul_f64(remaining as f64);
+
+            assert_eq!(
+                eta_running, eta_vec,
+                "step {}: running-sum ETA ({:?}) != vec-based ETA ({:?})",
+                idx, eta_running, eta_vec
+            );
+        }
+    }
+
+    #[test]
+    fn eta_with_varied_durations() {
+        // Use sub-second durations to test fractional arithmetic
+        let timings = [
+            Duration::from_millis(150),
+            Duration::from_millis(350),
+            Duration::from_millis(250),
+            Duration::from_millis(450),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ];
+        let total_benchmarks = timings.len();
+
+        let mut total_timings = Duration::ZERO;
+        let mut completed_count = 0usize;
+        for (idx, &t) in timings.iter().enumerate() {
+            total_timings += t;
+            completed_count += 1;
+            let remaining = total_benchmarks - completed_count;
+            if remaining == 0 {
+                continue;
+            }
+            let mean = total_timings.div_f64(completed_count as f64);
+            let eta_running = mean.mul_f64(remaining as f64);
+
+            // Recompute from vec prefix
+            let mean_vec = timings[..=idx]
+                .iter()
+                .sum::<Duration>()
+                .div_f64((idx + 1) as f64);
+            let eta_vec = mean_vec.mul_f64(remaining as f64);
+
+            assert_eq!(
+                eta_running, eta_vec,
+                "step {}: running ETA {:?} != vec ETA {:?}",
+                idx, eta_running, eta_vec
+            );
+        }
+    }
+
+    #[test]
+    fn eta_zero_remaining_after_last_benchmark() {
+        // After the last benchmark, remaining == 0, so eta == 0
+        let timings = [Duration::from_secs(10), Duration::from_secs(20)];
+        let total_benchmarks = 2;
+
+        let mut total_timings = Duration::ZERO;
+        let mut completed_count = 0usize;
+        for (idx, &t) in timings.iter().enumerate() {
+            total_timings += t;
+            completed_count += 1;
+            let remaining = total_benchmarks - completed_count;
+            if remaining == 0 {
+                // The loop in run_model skips ETA output when remaining == 0.
+                assert_eq!(idx + 1, total_benchmarks, "should be last iteration");
+                continue;
+            }
+            let mean = total_timings.div_f64(completed_count as f64);
+            let eta = mean.mul_f64(remaining as f64);
+            assert!(
+                eta > Duration::ZERO,
+                "ETA should be positive before last bench"
+            );
+        }
+    }
+
+    #[test]
+    fn eta_first_benchmark_estimate() {
+        // After the first benchmark, mean = first duration, eta = mean * (N-1)
+        let first = Duration::from_secs(30);
+        let total_benchmarks = 5;
+
+        let total_timings = first;
+        let completed_count = 1usize;
+        let remaining = total_benchmarks - completed_count;
+        let mean = total_timings.div_f64(completed_count as f64);
+        let eta = mean.mul_f64(remaining as f64);
+
+        // mean == first, eta == first * 4
+        let expected_eta = first.mul_f64(remaining as f64);
+        assert_eq!(eta, expected_eta);
+        assert_eq!(mean, first);
     }
 }

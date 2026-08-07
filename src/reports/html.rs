@@ -25,7 +25,7 @@ impl ReportGenerator for HtmlReportGenerator {
         let generated_at = &input.generated_at;
         let models = &input.models.join(", ");
         let models_list = &input.models;
-        let minebench_data = input.tests.get(&TestName::new("minebench"));
+        let minebench_data = input.tests.get(&TestName::new_unchecked("minebench"));
         let minebench_map: HashMap<String, MinebenchResult> = minebench_data
             .map(|td| {
                 td.model_results
@@ -65,15 +65,15 @@ impl ReportGenerator for HtmlReportGenerator {
 
 fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> CategoryData {
     // Extract per-benchmark test data
-    let mmlu_pro_data = input.tests.get(&TestName::new("mmlu_pro"));
-    let gpqa_data = input.tests.get(&TestName::new("gpqa"));
-    let aime_data = input.tests.get(&TestName::new("aime"));
-    let math500_data = input.tests.get(&TestName::new("math500"));
-    let minebench_data = input.tests.get(&TestName::new("minebench"));
-    let supergpqa_data = input.tests.get(&TestName::new("supergpqa"));
-    let coding_eval_data = input.tests.get(&TestName::new("coding_eval"));
-    let swe_bench_data = input.tests.get(&TestName::new("swe_bench"));
-    let kld_data = input.tests.get(&TestName::new("kld"));
+    let mmlu_pro_data = input.tests.get(&TestName::new_unchecked("mmlu_pro"));
+    let gpqa_data = input.tests.get(&TestName::new_unchecked("gpqa"));
+    let aime_data = input.tests.get(&TestName::new_unchecked("aime"));
+    let math500_data = input.tests.get(&TestName::new_unchecked("math500"));
+    let minebench_data = input.tests.get(&TestName::new_unchecked("minebench"));
+    let supergpqa_data = input.tests.get(&TestName::new_unchecked("supergpqa"));
+    let coding_eval_data = input.tests.get(&TestName::new_unchecked("coding_eval"));
+    let swe_bench_data = input.tests.get(&TestName::new_unchecked("swe_bench"));
+    let kld_data = input.tests.get(&TestName::new_unchecked("kld"));
 
     // Helper: convert generic model results into MMLU-Pro results
     let mmlu_results: Option<Vec<(String, MmluProResult)>> = mmlu_pro_data.map(|td| {
@@ -300,9 +300,73 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
         vec![]
     };
 
+    // Collect dynamic generic benchmarks for this category (any test whose category
+    // matches but is not handled by the special-case types above).
+    let generic_benchmarks: Vec<CategoryGenericBenchmark> = input
+        .tests
+        .values()
+        .filter_map(|td| {
+            if td.category == *cat {
+                let name = td.name.0.clone();
+                // Skip benchmarks that have their own dedicated struct
+                if matches!(
+                    name.as_str(),
+                    "mmlu_pro"
+                        | "gpqa"
+                        | "supergpqa"
+                        | "aime"
+                        | "math500"
+                        | "minebench"
+                        | "coding_eval"
+                        | "swe_bench"
+                        | "kld"
+                ) {
+                    return None;
+                }
+                let scores = td
+                    .model_results
+                    .iter()
+                    .map(|(model, br)| {
+                        let primary = br
+                            .scores
+                            .iter()
+                            .find(|(_, s)| s.primary)
+                            .map(|(_, s)| s.display_value());
+                        let output_tokens = br
+                            .scores
+                            .get("output_tokens")
+                            .map(|s| s.display_value())
+                            .unwrap_or_else(|| "–".into());
+                        let thinking_tokens = br
+                            .scores
+                            .get("thinking_tokens")
+                            .map(|s| s.display_value())
+                            .unwrap_or_else(|| "–".into());
+                        CategoryGenericScore {
+                            model: model.clone(),
+                            primary,
+                            output_tokens,
+                            thinking_tokens,
+                        }
+                    })
+                    .collect();
+                Some(CategoryGenericBenchmark {
+                    name,
+                    display_name: td.display_name.clone(),
+                    scores,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
     match cat {
         BenchmarkCategory::Knowledge => {
-            let has_results = mmlu_results.is_some() || gpqa_results.is_some();
+            let has_results = mmlu_results.is_some()
+                || gpqa_results.is_some()
+                || supergpqa_results.is_some()
+                || !generic_benchmarks.is_empty();
             let model_count = mmlu_results
                 .as_ref()
                 .map(|v: &Vec<(String, MmluProResult)>| v.len())
@@ -311,6 +375,14 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                     gpqa_results
                         .as_ref()
                         .map(|v: &Vec<(String, GpqaResult)>| v.len())
+                        .unwrap_or(0),
+                )
+                .max(supergpqa_results.as_ref().map(|v| v.len()).unwrap_or(0))
+                .max(
+                    generic_benchmarks
+                        .iter()
+                        .map(|b| b.scores.len())
+                        .max()
                         .unwrap_or(0),
                 );
             CategoryData {
@@ -328,10 +400,13 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                 kld_results: HashMap::new(),
                 kld_avg_results: vec![],
                 model_count,
+                generic_benchmarks,
             }
         }
         BenchmarkCategory::Math => {
-            let has_results = aime_results.is_some() || math500_results.is_some();
+            let has_results = aime_results.is_some()
+                || math500_results.is_some()
+                || !generic_benchmarks.is_empty();
             let model_count = aime_results
                 .as_ref()
                 .map(|v: &Vec<(String, AimeResult)>| v.len())
@@ -340,6 +415,13 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                     math500_results
                         .as_ref()
                         .map(|v: &Vec<(String, Math500Result)>| v.len())
+                        .unwrap_or(0),
+                )
+                .max(
+                    generic_benchmarks
+                        .iter()
+                        .map(|b| b.scores.len())
+                        .max()
                         .unwrap_or(0),
                 );
             CategoryData {
@@ -357,11 +439,22 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                 kld_results: HashMap::new(),
                 kld_avg_results: vec![],
                 model_count,
+                generic_benchmarks,
             }
         }
         BenchmarkCategory::ShortContextCoding => {
-            let has_results = coding_eval_results.is_some();
-            let model_count = coding_eval_results.as_ref().map(|v| v.len()).unwrap_or(0);
+            let has_results = coding_eval_results.is_some() || !generic_benchmarks.is_empty();
+            let model_count = coding_eval_results
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(0)
+                .max(
+                    generic_benchmarks
+                        .iter()
+                        .map(|b| b.scores.len())
+                        .max()
+                        .unwrap_or(0),
+                );
             CategoryData {
                 name: cat.display().to_string(),
                 name_slug: slugify_name(cat.display()),
@@ -377,11 +470,22 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                 kld_results: HashMap::new(),
                 kld_avg_results: vec![],
                 model_count,
+                generic_benchmarks,
             }
         }
         BenchmarkCategory::LongContextCoding => {
-            let has_results = swe_bench_results.is_some();
-            let model_count = swe_bench_results.as_ref().map(|v| v.len()).unwrap_or(0);
+            let has_results = swe_bench_results.is_some() || !generic_benchmarks.is_empty();
+            let model_count = swe_bench_results
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(0)
+                .max(
+                    generic_benchmarks
+                        .iter()
+                        .map(|b| b.scores.len())
+                        .max()
+                        .unwrap_or(0),
+                );
             CategoryData {
                 name: cat.display().to_string(),
                 name_slug: slugify_name(cat.display()),
@@ -399,11 +503,22 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                 kld_results: HashMap::new(),
                 kld_avg_results: vec![],
                 model_count,
+                generic_benchmarks,
             }
         }
         BenchmarkCategory::Creative => {
-            let has_results = minebench_results.is_some();
-            let model_count = minebench_results.as_ref().map(|v| v.len()).unwrap_or(0);
+            let has_results = minebench_results.is_some() || !generic_benchmarks.is_empty();
+            let model_count = minebench_results
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(0)
+                .max(
+                    generic_benchmarks
+                        .iter()
+                        .map(|b| b.scores.len())
+                        .max()
+                        .unwrap_or(0),
+                );
             CategoryData {
                 name: cat.display().to_string(),
                 name_slug: slugify_name(cat.display()),
@@ -419,11 +534,20 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                 kld_results: HashMap::new(),
                 kld_avg_results: vec![],
                 model_count,
+                generic_benchmarks,
             }
         }
         BenchmarkCategory::Similarity => {
-            let has_results = !kld_pairwise.is_empty() || !kld_avg_results.is_empty();
-            let model_count = kld_avg_results.len();
+            let has_results = !kld_pairwise.is_empty()
+                || !kld_avg_results.is_empty()
+                || !generic_benchmarks.is_empty();
+            let model_count = kld_avg_results.len().max(
+                generic_benchmarks
+                    .iter()
+                    .map(|b| b.scores.len())
+                    .max()
+                    .unwrap_or(0),
+            );
             CategoryData {
                 name: cat.display().to_string(),
                 name_slug: slugify_name(cat.display()),
@@ -439,6 +563,7 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                 kld_results: kld_pairwise,
                 kld_avg_results,
                 model_count,
+                generic_benchmarks,
             }
         }
         BenchmarkCategory::Reasoning
@@ -452,7 +577,7 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
         | BenchmarkCategory::StringManipulation => CategoryData {
             name: cat.display().to_string(),
             name_slug: slugify_name(cat.display()),
-            has_results: false,
+            has_results: !generic_benchmarks.is_empty(),
             mmlu_pro_results: vec![],
             gpqa_results: vec![],
             supergpqa_results: vec![],
@@ -463,12 +588,17 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
             swe_bench_results: vec![],
             kld_results: HashMap::new(),
             kld_avg_results: vec![],
-            model_count: 0,
+            model_count: generic_benchmarks
+                .iter()
+                .map(|b| b.scores.len())
+                .max()
+                .unwrap_or(0),
+            generic_benchmarks,
         },
         BenchmarkCategory::Other(_) => CategoryData {
             name: cat.display().to_string(),
             name_slug: slugify_name(cat.display()),
-            has_results: false,
+            has_results: !generic_benchmarks.is_empty(),
             mmlu_pro_results: vec![],
             gpqa_results: vec![],
             supergpqa_results: vec![],
@@ -479,7 +609,12 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
             swe_bench_results: vec![],
             kld_results: HashMap::new(),
             kld_avg_results: vec![],
-            model_count: 0,
+            model_count: generic_benchmarks
+                .iter()
+                .map(|b| b.scores.len())
+                .max()
+                .unwrap_or(0),
+            generic_benchmarks,
         },
     }
 }
@@ -1298,6 +1433,25 @@ struct CategoryData {
     swe_bench_results: Vec<SweBenchResult>,
     kld_results: HashMap<String, KldPairResult>,
     kld_avg_results: Vec<KldAvgResult>,
+    /// Dynamically-discovered benchmarks that don't have dedicated template structs.
+    generic_benchmarks: Vec<CategoryGenericBenchmark>,
+}
+
+/// Generic benchmark entry for categories without a dedicated template struct.
+#[derive(Serialize, Clone)]
+struct CategoryGenericBenchmark {
+    name: String,
+    display_name: String,
+    scores: Vec<CategoryGenericScore>,
+}
+
+/// Generic per-model score for dynamically-discovered benchmarks.
+#[derive(Serialize, Clone)]
+struct CategoryGenericScore {
+    model: String,
+    primary: Option<String>,
+    output_tokens: String,
+    thinking_tokens: String,
 }
 
 /// Report template with category data.
@@ -1332,6 +1486,7 @@ impl HtmlReport for HtmlReportGenerator {}
 #[cfg(all(test, not(feature = "renderer-official")))]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// Renders the report template with a minebench `json_content` payload that tries to
     /// break out of the `<template>` element and inject a script. Askama's default `{{ }}`
@@ -1373,6 +1528,7 @@ mod tests {
                 swe_bench_results: vec![],
                 kld_results: HashMap::new(),
                 kld_avg_results: vec![],
+                generic_benchmarks: vec![],
             }],
         };
         let html = tpl.render().expect("render");
@@ -1396,6 +1552,105 @@ mod tests {
         assert!(
             html.contains("&#60;script&#62;"),
             "script open tag was not HTML-escaped"
+        );
+    }
+
+    // ---- CategoryData tests ----
+
+    fn make_test_report_input(
+        bench_name: &str,
+        display_name: &str,
+        category: BenchmarkCategory,
+        models_scores: Vec<(&str, f64)>,
+    ) -> ReportInput {
+        let mut tests = BTreeMap::new();
+        let mut model_results = BTreeMap::new();
+        for (model, score) in &models_scores {
+            model_results.insert(
+                model.to_string(),
+                BenchmarkResult {
+                    scores: std::collections::BTreeMap::from([(
+                        "pass_rate".to_string(),
+                        crate::shared::Score::float(*score, ScoreUnit::Percent)
+                            .primary(true)
+                            .higher_is_better(true),
+                    )]),
+                    breakdowns: std::collections::BTreeMap::new(),
+                    error_classification: std::collections::BTreeMap::new(),
+                    artifacts: vec![],
+                    diagnostics: vec![],
+                    raw: serde_json::json!({}),
+                },
+            );
+        }
+        tests.insert(
+            TestName::new_unchecked(bench_name),
+            TestReportData {
+                name: TestName::new_unchecked(bench_name),
+                display_name: display_name.to_string(),
+                category: category.clone(),
+                model_results,
+                aggregate: None,
+            },
+        );
+        ReportInput {
+            generated_at: "2026-01-01".to_string(),
+            models: models_scores.iter().map(|(m, _)| m.to_string()).collect(),
+            tests,
+            summary: vec![],
+            raw_results: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn category_with_results_has_results_true() {
+        // Place a benchmark in the Reasoning category (uses generic path only)
+        let input = make_test_report_input(
+            "reasoning_bench",
+            "Reasoning Bench",
+            BenchmarkCategory::Reasoning,
+            vec![("model-A", 80.0), ("model-B", 90.0)],
+        );
+
+        let cat_data = build_category_data_for_cat(&BenchmarkCategory::Reasoning, &input);
+
+        assert!(
+            cat_data.has_results,
+            "category with benchmarks should have has_results=true"
+        );
+        assert!(
+            !cat_data.generic_benchmarks.is_empty(),
+            "should populate generic benchmarks list"
+        );
+        assert_eq!(cat_data.generic_benchmarks.len(), 1);
+        assert_eq!(cat_data.generic_benchmarks[0].name, "reasoning_bench");
+        assert_eq!(
+            cat_data.generic_benchmarks[0].display_name,
+            "Reasoning Bench"
+        );
+        assert_eq!(cat_data.generic_benchmarks[0].scores.len(), 2);
+    }
+
+    #[test]
+    fn category_with_no_results_has_results_false() {
+        // An empty ReportInput has no tests for any category
+        let input = ReportInput {
+            generated_at: "2026-01-01".to_string(),
+            models: vec![],
+            tests: BTreeMap::new(),
+            summary: vec![],
+            raw_results: serde_json::json!({}),
+        };
+
+        let cat_data = build_category_data_for_cat(&BenchmarkCategory::Creative, &input);
+
+        assert!(
+            !cat_data.has_results,
+            "category with no results should have has_results=false"
+        );
+        assert!(
+            cat_data.generic_benchmarks.is_empty(),
+            "generic benchmarks should be empty"
         );
     }
 }

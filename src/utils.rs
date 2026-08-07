@@ -148,3 +148,72 @@ mod tests {
         assert_eq!(out.scores["accuracy"].value, ScoreValue::Float(0.0));
     }
 }
+
+#[cfg(test)]
+mod slugify_tests {
+    use super::*;
+
+    #[test]
+    fn slugify_preserves_alphanumeric_and_dashes() {
+        assert_eq!(slugify("hello-world"), "hello-world");
+        assert_eq!(slugify("abc123"), "abc123");
+    }
+
+    #[test]
+    fn slugify_replaces_whitespace_with_dashes() {
+        assert_eq!(slugify("hello world"), "hello-world");
+        assert_eq!(slugify("foo  bar"), "foo-bar");
+    }
+
+    #[test]
+    fn slugify_strips_special_characters() {
+        assert_eq!(slugify("hello!@#world"), "helloworld");
+        // '&' and ':' are stripped (not turned into dashes), space becomes a dash.
+        assert_eq!(slugify("Q&A: Test"), "qa-test");
+    }
+
+    #[test]
+    fn slugify_collapses_multiple_dashes() {
+        assert_eq!(slugify("a---b"), "a-b");
+        assert_eq!(slugify("hello   world"), "hello-world");
+    }
+
+    #[test]
+    fn slugify_lowercase() {
+        assert_eq!(slugify("Hello World"), "hello-world");
+        assert_eq!(slugify("UPPER CASE"), "upper-case");
+    }
+
+    #[test]
+    fn slugify_empty_string() {
+        assert_eq!(slugify(""), "");
+    }
+
+    #[test]
+    fn slugify_unicode() {
+        // Unicode letters (é, ö) are alphanumeric and preserved; only non-alphanumeric stripped.
+        assert_eq!(slugify("héllo wörld"), "héllo-wörld");
+        assert_eq!(slugify("héllo!@#world"), "hélloworld");
+    }
+}
+
+#[cfg(test)]
+mod format_duration_tests {
+    use super::*;
+
+    #[test]
+    fn format_duration_under_hour() {
+        assert_eq!(format_duration(Duration::from_secs(0)), "0:00");
+        assert_eq!(format_duration(Duration::from_secs(59)), "0:59");
+        assert_eq!(format_duration(Duration::from_secs(60)), "1:00");
+        assert_eq!(format_duration(Duration::from_secs(123)), "2:03");
+        assert_eq!(format_duration(Duration::from_secs(3599)), "59:59");
+    }
+
+    #[test]
+    fn format_duration_hours() {
+        assert_eq!(format_duration(Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(format_duration(Duration::from_secs(3661)), "1:01:01");
+        assert_eq!(format_duration(Duration::from_secs(7290)), "2:01:30");
+    }
+}

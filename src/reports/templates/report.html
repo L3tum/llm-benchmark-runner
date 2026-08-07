@@ -970,6 +970,33 @@
                     </div>
                 </div>
                 {% endif %}
+
+                <!-- Generic Benchmarks (dynamically discovered) -->
+                {% for bench in cat.generic_benchmarks %}
+                <div class="section">
+                    <h3>{{ bench.display_name }}</h3>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Model</th>
+                                <th>Score</th>
+                                <th>Output Tokens</th>
+                                <th>Thinking Tokens</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for score in bench.scores %}
+                            <tr>
+                                <td>{{ score.model }}</td>
+                                <td>{% match score.primary %}{% when Some with(val) %}{{ val }}{% when None %}–{% endmatch %}</td>
+                                <td>{{ score.output_tokens }}</td>
+                                <td>{{ score.thinking_tokens }}</td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                {% endfor %}
             {% else %}
                 <p class="empty">No benchmarks in this category yet.</p>
             {% endif %}

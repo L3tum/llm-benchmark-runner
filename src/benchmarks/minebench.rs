@@ -846,3 +846,181 @@ fn sanitize_filename(name: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{BenchmarkResult, TaskResult};
+
+    #[test]
+    fn test_extract_json_response_plain_json() {
+        let input = r#"{"version": "1.0", "boxes": []}"#;
+        let result = extract_json_response(input);
+        assert!(result.contains("version"));
+        assert!(result.starts_with('{'));
+        assert!(result.ends_with('}'));
+    }
+
+    #[test]
+    fn test_extract_json_response_markdown_code_block() {
+        let input = "```json\n{\"boxes\": []}\n```";
+        let result = extract_json_response(input);
+        assert!(result.contains("boxes"));
+        assert!(!result.contains("```"));
+    }
+
+    #[test]
+    fn test_extract_json_response_markdown_no_lang() {
+        let input = "```\n{\"blocks\": [1,2,3]}\n```";
+        let result = extract_json_response(input);
+        assert!(result.contains("blocks"));
+        assert!(!result.contains("```"));
+    }
+
+    #[test]
+    fn test_extract_json_response_with_prefix_text() {
+        let input = "Here is the output:\n{\"version\": \"1.0\"}\nThanks!";
+        let result = extract_json_response(input);
+        assert!(result.starts_with('{'));
+        assert!(result.ends_with('}'));
+        assert!(!result.contains("Here is"));
+    }
+
+    #[test]
+    fn test_extract_json_response_fallback_to_trim() {
+        let input = "   no json here at all   ";
+        let result = extract_json_response(input);
+        assert_eq!(result, "no json here at all");
+    }
+
+    #[test]
+    fn test_sanitize_filename_basic() {
+        assert_eq!(sanitize_filename("castle"), "castle");
+    }
+
+    #[test]
+    fn test_sanitize_filename_replaces_special_chars() {
+        // space -> _, ( -> _, ) -> _. "my" + _ + "model" + _(_) + "v1" + _
+        assert_eq!(sanitize_filename("my model (v1)"), "my_model__v1_");
+    }
+
+    #[test]
+    fn test_sanitize_filename_preserves_hyphens_underscores() {
+        assert_eq!(sanitize_filename("gpt-4_turbo"), "gpt-4_turbo");
+    }
+
+    #[test]
+    fn test_normalize_building_key_lowercase_and_trim() {
+        assert_eq!(normalize_building_key("  Castle  "), "castle");
+    }
+
+    #[test]
+    fn test_normalize_building_key_replaces_non_alphanumeric() {
+        assert_eq!(
+            normalize_building_key("steam-punk_airship!"),
+            "steam_punk_airship"
+        );
+    }
+
+    #[test]
+    fn test_building_prompt_known_keys() {
+        assert!(building_prompt("castle").is_some());
+        assert!(building_prompt("dragon").is_some());
+        assert!(building_prompt("airship").is_some());
+        assert!(building_prompt("knight").is_some());
+        assert!(building_prompt("unknown_foo").is_none());
+    }
+
+    #[test]
+    fn test_building_prompt_aliases() {
+        assert!(building_prompt("steampunk_airship").is_some());
+        assert!(building_prompt("treehouse_village").is_some());
+        assert!(building_prompt("cozy_cottage").is_some());
+        assert!(building_prompt("knight_in_armor").is_some());
+    }
+
+    #[test]
+    fn test_known_buildings_non_empty() {
+        let buildings = known_buildings();
+        assert!(!buildings.is_empty());
+        assert!(buildings.contains(&"castle"));
+        assert!(buildings.contains(&"dragon"));
+    }
+
+    #[test]
+    fn test_minebench_to_report_result_with_per_task() {
+        let bench = MinebenchBenchmark::default();
+        let tasks: Vec<TaskResult> = vec![
+            TaskResult::new("task-0", true, 1.0, vec!["castle".to_string()]),
+            TaskResult::new("task-1", false, 0.0, vec!["dragon".to_string()]),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        // valid_json should be false since not all buildings passed
+        assert!(!result
+            .scores
+            .get("valid_json")
+            .unwrap()
+            .value
+            .display()
+            .contains("✓"));
+        assert_eq!(
+            result.scores.get("valid_buildings").unwrap().value,
+            crate::shared::ScoreValue::Integer(1)
+        );
+        assert_eq!(
+            result.scores.get("total_buildings").unwrap().value,
+            crate::shared::ScoreValue::Integer(2)
+        );
+    }
+
+    #[test]
+    fn test_minebench_tools_to_report_result() {
+        let bench = MinebenchToolsBenchmark::default();
+        let tasks: Vec<TaskResult> = vec![
+            TaskResult::new("task-0", true, 1.0, vec!["castle".to_string()]),
+            TaskResult::new("task-1", true, 1.0, vec!["dragon".to_string()]),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        assert_eq!(
+            result.scores.get("valid_buildings").unwrap().value,
+            crate::shared::ScoreValue::Integer(2)
+        );
+        assert_eq!(
+            result.scores.get("total_buildings").unwrap().value,
+            crate::shared::ScoreValue::Integer(2)
+        );
+        // Should preserve auto-scores from from_task_results
+        assert!(result.scores.contains_key("pass_rate"));
+    }
+
+    #[test]
+    fn test_configured_buildings_default() {
+        let config = yaml_serde::Value::Null;
+        let buildings = configured_buildings(&config).unwrap();
+        assert_eq!(buildings.len(), 1);
+        assert_eq!(buildings[0].0, "castle");
+    }
+
+    #[test]
+    fn test_configured_buildings_custom() {
+        let config = serde_json::json!({ "build": "A tall tower" });
+        let yaml_val = serde_json::from_value(config).unwrap();
+        let buildings = configured_buildings(&yaml_val).unwrap();
+        assert_eq!(buildings.len(), 1);
+        assert_eq!(buildings[0].0, "custom");
+    }
+
+    #[test]
+    fn test_configured_buildings_empty_list_errors() {
+        let config = serde_json::json!({ "buildings": [] });
+        let yaml_val = serde_json::from_value(config).unwrap();
+        let result = configured_buildings(&yaml_val);
+        assert!(result.is_err());
+    }
+}

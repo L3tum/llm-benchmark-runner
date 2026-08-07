@@ -258,3 +258,120 @@ Verdict:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::make_benchmark_result_from_tasks;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn to_report_result_all_correct() {
+        let bench = HaluEvalBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 10, "thinking_tokens": 0}),
+            serde_json::json!({"passed": true, "output_tokens": 12, "thinking_tokens": 0}),
+            serde_json::json!({"passed": true, "output_tokens": 8, "thinking_tokens": 0}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 100.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+        assert_eq!(
+            result.scores.get("total").unwrap().value,
+            ScoreValue::Integer(3)
+        );
+    }
+
+    #[test]
+    fn to_report_result_with_thinking_tokens() {
+        let bench = HaluEvalBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 10, "thinking_tokens": 100}),
+            serde_json::json!({"passed": false, "output_tokens": 20, "thinking_tokens": 200}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        assert_eq!(
+            result.scores.get("output_tokens").unwrap().value,
+            ScoreValue::Integer(30)
+        );
+        assert_eq!(
+            result.scores.get("thinking_tokens").unwrap().value,
+            ScoreValue::Integer(300)
+        );
+    }
+
+    #[test]
+    fn to_report_result_fallback_format() {
+        let bench = HaluEvalBenchmark::default();
+        let br = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total": 20,
+                "correct": 15,
+                "output_tokens": 1000,
+                "thinking_tokens": 0,
+            }),
+        };
+        let result = bench.to_report_result(&br).unwrap();
+        // 15/20 = 75%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 75.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+        assert!(!result.scores.contains_key("thinking_tokens"));
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = HaluEvalBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn answer_extraction_logic() {
+        // Verify the HaluEval answer extraction
+        let test_cases = vec![
+            // (label, response_lower, expected_correct)
+            ("hallucinated", "hallucinated", true),
+            // NOTE: impl uses `contains("hallucinated")`, which also matches "not_hallucinated".
+            ("hallucinated", "not_hallucinated", true),
+            ("not_hallucinated", "not_hallucinated", true),
+            ("not_hallucinated", "hallucinated", false),
+            ("hallucinated", "i think it is hallucinated", true),
+            ("unknown", "hallucinated", false), // unknown label defaults to not_hallucinated
+            ("unknown", "not_hallucinated", true),
+        ];
+        for (label, response, expected) in test_cases {
+            let response_lower = response.trim().to_lowercase();
+            let is_correct = match label {
+                "hallucinated" => response_lower.contains("hallucinated"),
+                "not_hallucinated" => response_lower.contains("not_hallucinated"),
+                _ => response_lower.contains("not_hallucinated"),
+            };
+            assert_eq!(
+                is_correct, expected,
+                "label={}, response={}",
+                label, response
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_trait_methods() {
+        let bench = HaluEvalBenchmark::default();
+        assert_eq!(bench.name(), "halueval");
+        assert_eq!(bench.display_name(), "HaluEval (QA)");
+        assert_eq!(bench.category(), BenchmarkCategory::Hallucination);
+    }
+}

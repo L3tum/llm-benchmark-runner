@@ -349,3 +349,134 @@ Answer:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ScoreValue;
+    use std::collections::HashSet;
+
+    // --- answer extraction helpers ---
+
+    #[test]
+    fn answer_extraction_single_letter() {
+        let labels: Vec<char> = ('A'..='J').collect();
+        let response = "B";
+        let model_selected: HashSet<char> = response
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let expected_set: HashSet<char> = [true, true, false]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &correct)| if correct { Some(labels[i]) } else { None })
+            .collect();
+        // model said "B", expected A,B → not equal
+        assert_ne!(model_selected, expected_set);
+    }
+
+    #[test]
+    fn answer_extraction_multiselect_match() {
+        let labels: Vec<char> = ('A'..='J').collect();
+        let response = "ABD";
+        let model_selected: HashSet<char> = response
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let mask = vec![
+            true, true, false, true, false, false, false, false, false, false,
+        ];
+        let expected_set: HashSet<char> = mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &correct)| if correct { Some(labels[i]) } else { None })
+            .collect();
+        assert_eq!(model_selected, expected_set);
+    }
+
+    #[test]
+    fn answer_extraction_extraneous_text_ignored() {
+        let response = "I think the answer is AB and D";
+        let model_selected: HashSet<char> = response
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        // Contains A, B, D, I, I, T, H, K, E, A, N, D → after dedup: A,B,D,E,H,I,K,N,T
+        assert!(model_selected.contains(&'A'));
+        assert!(model_selected.contains(&'B'));
+        assert!(model_selected.contains(&'D'));
+    }
+
+    // --- to_report_result ---
+
+    #[test]
+    fn to_report_result_with_subject_breakdown() {
+        let bench = MmluProPlusBenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "categories": ["math"], "output_tokens": 50},
+                {"passed": false, "categories": ["math"]},
+                {"passed": true, "categories": ["science"], "output_tokens": 30},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // accuracy = 2/3 * 100 = 66.67%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 66.67).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        // Should have subject breakdowns
+        assert!(result.breakdowns.contains_key("subjects"));
+    }
+
+    #[test]
+    fn to_report_result_no_categories_no_breakdown() {
+        let bench = MmluProPlusBenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true},
+                {"passed": false},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // No subject breakdown when no categories
+        assert!(!result.breakdowns.contains_key("subjects"));
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = MmluProPlusBenchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"per_task": []}),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+}

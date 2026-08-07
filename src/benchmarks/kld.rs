@@ -109,14 +109,19 @@ fn compute_kl_from_logprobs(logprobs_a: &[LogprobEntry], logprobs_b: &[LogprobEn
             .map(|e| e.logprob)
             .fold(f64::NEG_INFINITY, f64::max);
         for entry in lp {
-            dist.insert(&entry.token, (entry.logprob - max_logprob).exp());
+            let exp = (entry.logprob - max_logprob).exp();
+            if exp > 0.0 {
+                dist.insert(&entry.token, exp);
+            }
         }
         let total: f64 = dist.values().sum();
-        if total == 0.0 {
+        if total == 0.0 || total.is_nan() {
             return HashMap::new();
         }
         for val in dist.values_mut() {
-            *val /= total;
+            let normalized = *val / total;
+            // Epsilon floor to prevent NaN from subsequent division-by-zero
+            *val = normalized.max(f64::EPSILON);
         }
         dist
     }
@@ -621,6 +626,25 @@ mod tests {
         assert!(
             kl > 0.0 && !kl.is_infinite(),
             "expected finite positive, got {kl}"
+        );
+    }
+
+    #[test]
+    fn kl_all_negative_logprobs_no_nan() {
+        // Very negative logprobs cause exp() underflow → total = 0 → NaN without guard.
+        // The epsilon floor must prevent NaN.
+        let a = vec![lp("x", -800.0), lp("y", -801.0), lp("z", -802.0)];
+        let b = vec![lp("x", -802.0), lp("y", -801.0), lp("z", -800.0)];
+        let kl = compute_kl_from_logprobs(&a, &b);
+        assert!(
+            !kl.is_nan(),
+            "KL with very negative logprobs must not produce NaN, got {kl}"
+        );
+        // With identical normalized distributions (all underflow to same relative values),
+        // KL should be near-zero or finite.
+        assert!(
+            kl.is_finite(),
+            "KL with very negative logprobs must be finite, got {kl}"
         );
     }
 }

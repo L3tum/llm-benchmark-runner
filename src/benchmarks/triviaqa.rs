@@ -249,3 +249,103 @@ Answer:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn to_report_result_all_correct() {
+        let bench = TriviaQABenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "output_tokens": 10},
+                {"passed": true, "output_tokens": 20},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("exact_match").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 100.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        match &result.scores.get("total").unwrap().value {
+            ScoreValue::Integer(n) => assert_eq!(*n, 2),
+            _ => panic!("expected integer"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_half_correct() {
+        let bench = TriviaQABenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "output_tokens": 30},
+                {"passed": false, "output_tokens": 20},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("exact_match").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        match &result.scores.get("correct").unwrap().value {
+            ScoreValue::Integer(n) => assert_eq!(*n, 1),
+            _ => panic!("expected integer"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = TriviaQABenchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"per_task": []}),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("exact_match").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_with_thinking_tokens() {
+        let bench = TriviaQABenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "output_tokens": 10, "thinking_tokens": 50},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        assert!(result.scores.contains_key("thinking_tokens"));
+    }
+}

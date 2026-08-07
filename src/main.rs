@@ -23,26 +23,7 @@ fn stop_model_and_exit() {
         *pid_lock = None;
         drop(pid_lock); // Release the lock before sending signals
 
-        // Send SIGTERM first, wait a second, then SIGKILL if still alive
-        #[cfg(unix)]
-        {
-            use nix::sys::signal::{kill, Signal};
-            use nix::unistd::Pid;
-            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            // Force kill the process group (in case it spawned children)
-            let _ = kill(Pid::from_raw(-(pid as i32)), Signal::SIGKILL);
-        }
-        #[cfg(not(unix))]
-        {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
-        }
+        llm_benchmark_runner::shared::graceful_kill_process(pid as u32);
     }
     // Exit the main process (guards will already be dropped if they're in scope,
     // but we don't rely on that; the model is already stopped)
@@ -74,19 +55,30 @@ impl ResumeState {
 /// full results, enabling resume of interrupted runs. Returns a `ResumeState`.
 fn load_resume_state(existing_results: Option<&serde_json::Value>) -> ResumeState {
     let mut state = ResumeState::empty();
+    let known_benchmarks = benchmarks::get_benchmark_names();
 
     if let Some(existing) = existing_results {
         if let Some(models) = existing.get("models").and_then(|v| v.as_object()) {
             for (name, data) in models {
                 if let Some(completed) = data.get("benchmarks_completed").and_then(|v| v.as_array())
                 {
-                    state.completed_benchmarks_per_model.insert(
-                        name.clone(),
-                        completed
-                            .iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect(),
-                    );
+                    let completed_list: Vec<String> = completed
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect();
+                    // Warn if any completed benchmark no longer exists in the registry
+                    for bench_name in &completed_list {
+                        if !known_benchmarks.contains(bench_name) {
+                            eprintln!(
+                                "Warning: resumed benchmark '{}' for model '{}' \
+                                 no longer exists in registry, skipping",
+                                bench_name, name
+                            );
+                        }
+                    }
+                    state
+                        .completed_benchmarks_per_model
+                        .insert(name.clone(), completed_list);
                 }
                 if let Some(failed) = data.get("benchmarks_failed").and_then(|v| v.as_array()) {
                     state.failed_benchmarks_per_model.insert(

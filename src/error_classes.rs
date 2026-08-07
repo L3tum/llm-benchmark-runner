@@ -52,3 +52,55 @@ impl WrongAnswerClass {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_returns_human_readable_for_all_variants() {
+        assert_eq!(
+            WrongAnswerClass::WrongAnswerKey.display(),
+            "Wrong Answer Key"
+        );
+        assert_eq!(
+            WrongAnswerClass::InvalidAnswerKey.display(),
+            "Invalid Answer Key"
+        );
+        assert_eq!(WrongAnswerClass::NoAnswer.display(), "No Answer");
+        assert_eq!(WrongAnswerClass::Uncertainty.display(), "Uncertainty");
+        assert_eq!(WrongAnswerClass::Refused.display(), "Refused");
+        assert_eq!(WrongAnswerClass::Looping.display(), "Looping");
+        assert_eq!(WrongAnswerClass::Truncated.display(), "Truncated");
+        assert_eq!(
+            WrongAnswerClass::OffTopic.display(),
+            "Off-Topic / Hallucination"
+        );
+        assert_eq!(WrongAnswerClass::MalformedJson.display(), "Malformed JSON");
+        assert_eq!(WrongAnswerClass::Timeout.display(), "Timeout");
+        assert_eq!(WrongAnswerClass::MissingTest.display(), "Missing Test");
+        assert_eq!(WrongAnswerClass::FailedTest.display(), "Failed Test");
+    }
+
+    #[test]
+    fn all_variants_produce_non_empty_display() {
+        let variants = [
+            WrongAnswerClass::WrongAnswerKey,
+            WrongAnswerClass::InvalidAnswerKey,
+            WrongAnswerClass::NoAnswer,
+            WrongAnswerClass::Uncertainty,
+            WrongAnswerClass::Refused,
+            WrongAnswerClass::Looping,
+            WrongAnswerClass::Truncated,
+            WrongAnswerClass::OffTopic,
+            WrongAnswerClass::MalformedJson,
+            WrongAnswerClass::Timeout,
+            WrongAnswerClass::MissingTest,
+            WrongAnswerClass::FailedTest,
+        ];
+        for v in variants {
+            let d = v.display();
+            assert!(!d.is_empty(), "display for {:?} must not be empty", v);
+        }
+    }
+}

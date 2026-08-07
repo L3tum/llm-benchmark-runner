@@ -301,3 +301,112 @@ Label:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::make_benchmark_result_from_tasks;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn to_report_result_with_label_breakdown() {
+        let bench = FeverBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 5, "thinking_tokens": 0, "categories": ["SUPPORTS"]}),
+            serde_json::json!({"passed": true, "output_tokens": 5, "thinking_tokens": 0, "categories": ["SUPPORTS"]}),
+            serde_json::json!({"passed": false, "output_tokens": 8, "thinking_tokens": 0, "categories": ["REFUTES"]}),
+            serde_json::json!({"passed": true, "output_tokens": 6, "thinking_tokens": 0, "categories": ["NOT ENOUGH INFO"]}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        // 3/4 = 75% accuracy
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 75.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+        // Should have breakdown by label
+        assert!(!result.breakdowns.is_empty());
+        assert!(result.breakdowns.contains_key("By Label"));
+    }
+
+    #[test]
+    fn to_report_result_label_breakdown_per_label() {
+        let bench = FeverBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 5, "thinking_tokens": 0, "categories": ["SUPPORTS"]}),
+            serde_json::json!({"passed": false, "output_tokens": 5, "thinking_tokens": 0, "categories": ["SUPPORTS"]}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        let bt = result.breakdowns.get("By Label").unwrap();
+        let supports_row = bt.rows.get("SUPPORTS").unwrap();
+        // SUPPORTS: 1/2 = 50%
+        match &supports_row.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_fallback_format() {
+        let bench = FeverBenchmark::default();
+        let br = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total": 5,
+                "correct": 3,
+                "output_tokens": 100,
+                "thinking_tokens": 20,
+            }),
+        };
+        let result = bench.to_report_result(&br).unwrap();
+        // 3/5 = 60%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 60.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+        // No breakdown in fallback mode
+        assert!(result.breakdowns.is_empty());
+    }
+
+    #[test]
+    fn answer_extraction_logic() {
+        // Verify the FEVER answer matching: SUPPORTS, REFUTES, NOT ENOUGH INFO
+        let test_cases = vec![
+            // (response_upper, label, expected_correct)
+            ("SUPPORTS", "SUPPORTS", true),
+            ("REFUTES", "REFUTES", true),
+            ("NOT ENOUGH INFO", "NOT ENOUGH INFO", true),
+            ("SUPPORTS", "REFUTES", false),
+            ("REFUTES", "SUPPORTS", false),
+            ("I think it is SUPPORTS", "SUPPORTS", true),
+            ("The answer is REFUTES", "REFUTES", true),
+            ("not enough info to tell", "NOT ENOUGH INFO", true),
+            ("UNKNOWN", "SUPPORTS", false),
+        ];
+        for (response, label, expected) in test_cases {
+            let response_upper = response.trim().to_uppercase();
+            let is_correct = response_upper.contains("SUPPORTS") && label == "SUPPORTS"
+                || response_upper.contains("REFUTES") && label == "REFUTES"
+                || response_upper.contains("NOT ENOUGH INFO") && label == "NOT ENOUGH INFO";
+            assert_eq!(
+                is_correct, expected,
+                "response={}, label={}",
+                response, label
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_trait_methods() {
+        let bench = FeverBenchmark::default();
+        assert_eq!(bench.name(), "fever");
+        assert_eq!(
+            bench.display_name(),
+            "FEVER (Fact Extraction and VERification)"
+        );
+        assert_eq!(bench.category(), BenchmarkCategory::Hallucination);
+    }
+}

@@ -338,3 +338,192 @@ fn longest_common_subsequence_len(a: &[&str], b: &[&str]) -> usize {
     }
     dp[m][n]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ScoreValue;
+
+    // --- ngrams ---
+
+    #[test]
+    fn ngrams_single_produces_one_bigram() {
+        let tokens = vec!["a", "b"];
+        let result = ngrams(&tokens, 1);
+        assert_eq!(result, vec![vec!["a"], vec!["b"]]);
+    }
+
+    #[test]
+    fn ngrams_bigrams() {
+        let tokens = vec!["a", "b", "c"];
+        let result = ngrams(&tokens, 2);
+        assert_eq!(result, vec![vec!["a", "b"], vec!["b", "c"]]);
+    }
+
+    #[test]
+    fn ngrams_shorter_than_n_returns_all() {
+        let tokens = vec!["a"];
+        let result = ngrams(&tokens, 3);
+        assert_eq!(result, vec![vec!["a"]]);
+    }
+
+    // --- longest common subsequence ---
+
+    #[test]
+    fn lcs_identical() {
+        let a = vec!["a", "b", "c"];
+        assert_eq!(longest_common_subsequence_len(&a, &a), 3);
+    }
+
+    #[test]
+    fn lcs_no_overlap() {
+        let a = vec!["a", "b"];
+        let b = vec!["x", "y"];
+        assert_eq!(longest_common_subsequence_len(&a, &b), 0);
+    }
+
+    #[test]
+    fn lcs_partial_overlap() {
+        let a = vec!["a", "b", "c"];
+        let b = vec!["a", "c"];
+        assert_eq!(longest_common_subsequence_len(&a, &b), 2);
+    }
+
+    #[test]
+    fn lcs_empty_sequence() {
+        let a: Vec<&str> = vec![];
+        let b = vec!["a", "b"];
+        assert_eq!(longest_common_subsequence_len(&a, &b), 0);
+    }
+
+    // --- compute_rouge_n ---
+
+    #[test]
+    fn rouge1_exact_match() {
+        let ref_t = vec!["a", "b", "c"];
+        let pred_t = vec!["a", "b", "c"];
+        assert!((compute_rouge_n(&ref_t, &pred_t, 1) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rouge1_partial_overlap() {
+        let ref_t = vec!["a", "b", "c"];
+        let pred_t = vec!["a", "x", "c"];
+        let r = compute_rouge_n(&ref_t, &pred_t, 1);
+        // 2/3 precision, 2/3 recall → F1 = 2/3
+        assert!((r - 2.0_f64 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rouge1_no_overlap() {
+        let ref_t = vec!["a", "b"];
+        let pred_t = vec!["x", "y"];
+        assert!((compute_rouge_n(&ref_t, &pred_t, 1) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rouge1_empty_ref() {
+        let ref_t: Vec<&str> = vec![];
+        let pred_t = vec!["a"];
+        assert_eq!(compute_rouge_n(&ref_t, &pred_t, 1), 0.0);
+    }
+
+    #[test]
+    fn rouge2_basic() {
+        let ref_t = vec!["a", "b", "c"];
+        let pred_t = vec!["a", "b", "c"];
+        // bigrams: [a b], [b c] → both match
+        assert!((compute_rouge_n(&ref_t, &pred_t, 2) - 1.0).abs() < 1e-6);
+    }
+
+    // --- compute_rouge_l ---
+
+    #[test]
+    fn rouge_l_identical() {
+        let t = vec!["a", "b", "c"];
+        assert!((compute_rouge_l(&t, &t) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rouge_l_no_overlap() {
+        let a = vec!["a", "b"];
+        let b = vec!["x", "y"];
+        assert_eq!(compute_rouge_l(&a, &b), 0.0);
+    }
+
+    // --- compute_rouge_scores (integration) ---
+
+    #[test]
+    fn rouge_scores_exact_match() {
+        let (r1, r2, rl) = compute_rouge_scores("the cat sat", "the cat sat");
+        assert!((r1 - 1.0).abs() < 1e-6);
+        assert!((r2 - 1.0).abs() < 1e-6);
+        assert!((rl - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rouge_scores_case_insensitive() {
+        let (r1, _, _) = compute_rouge_scores("The Cat Sat", "the cat sat");
+        assert!((r1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rouge_scores_no_overlap() {
+        let (r1, r2, rl) = compute_rouge_scores("the cat sat", "a dog ran");
+        assert!((r1 - 0.0).abs() < 1e-6);
+        assert!((r2 - 0.0).abs() < 1e-6);
+        assert!((rl - 0.0).abs() < 1e-6);
+    }
+
+    // --- to_report_result ---
+
+    #[test]
+    fn to_report_result_with_per_task_scores() {
+        let bench = CnnDailyMailBenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"rouge1": 0.8, "rouge2": 0.6, "rouge_l": 0.7, "output_tokens": 100},
+                {"rouge1": 0.4, "rouge2": 0.2, "rouge_l": 0.3}
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        let r1 = result.scores.get("rouge1").unwrap();
+        // avg rouge1 = (0.8 + 0.4) / 2 * 100 = 60.0
+        match &r1.value {
+            ScoreValue::Float(f) => assert!((f - 60.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        let r2 = result.scores.get("rouge2").unwrap();
+        match &r2.value {
+            ScoreValue::Float(f) => assert!((f - 40.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        assert!(result.scores.contains_key("total"));
+    }
+
+    #[test]
+    fn to_report_result_empty_per_task() {
+        let bench = CnnDailyMailBenchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"per_task": []}),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("rouge1").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+}

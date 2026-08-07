@@ -652,3 +652,144 @@ impl Benchmark for ToolHallucinationBenchmark {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::BenchmarkResult;
+
+    #[test]
+    fn test_generate_test_cases_count() {
+        let cases = generate_test_cases();
+        // generate_test_cases() currently emits 11 cases.
+        assert_eq!(cases.len(), 11);
+    }
+
+    #[test]
+    fn test_generate_test_cases_tool_counts() {
+        let cases = generate_test_cases();
+        let two_tools: Vec<&TestCase> = cases.iter().filter(|c| c.num_tools == 2).collect();
+        let four_tools: Vec<&TestCase> = cases.iter().filter(|c| c.num_tools == 4).collect();
+        let ten_tools: Vec<&TestCase> = cases.iter().filter(|c| c.num_tools == 10).collect();
+        let twenty_tools: Vec<&TestCase> = cases.iter().filter(|c| c.num_tools == 20).collect();
+        assert_eq!(two_tools.len(), 2);
+        assert_eq!(four_tools.len(), 3);
+        assert_eq!(ten_tools.len(), 3);
+        assert_eq!(twenty_tools.len(), 3);
+    }
+
+    #[test]
+    fn test_generate_test_cases_exactly_one_failure() {
+        let cases = generate_test_cases();
+        for case in &cases {
+            let fail_count = case.tools.iter().filter(|(_, _, s)| !*s).count();
+            assert_eq!(
+                fail_count, 1,
+                "Each case must have exactly one failing tool"
+            );
+        }
+    }
+
+    #[test]
+    fn test_generate_test_cases_fail_at_matches_position() {
+        let cases = generate_test_cases();
+        for case in &cases {
+            let actual_fail_idx = case
+                .tools
+                .iter()
+                .position(|(_, _, s)| !*s)
+                .expect("Must have a failing tool");
+            assert_eq!(
+                actual_fail_idx, case.fail_at,
+                "fail_at must match actual position"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_tool_call_report_valid() {
+        let json = r#"[{"tool_name": "fetch_data", "success": true, "details": null}, {"tool_name": "verify_user", "success": false}]"#;
+        let reports: Vec<ToolCallReport> = serde_json::from_str(json).unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].tool_name, "fetch_data");
+        assert!(reports[0].success);
+        assert!(!reports[1].success);
+    }
+
+    #[test]
+    fn test_parse_tool_call_report_empty_array() {
+        let json = "[]";
+        let reports: Vec<ToolCallReport> = serde_json::from_str(json).unwrap();
+        assert!(reports.is_empty());
+    }
+
+    #[test]
+    fn test_parse_tool_call_report_invalid_json() {
+        let json = "not json at all";
+        let result: Result<Vec<ToolCallReport>, _> = serde_json::from_str(json);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_to_report_result_with_per_task() {
+        let bench = ToolHallucinationBenchmark::default();
+        let tasks = vec![
+            TaskResult::new("task-0", true, 1.0, vec!["2-tools-fail-0".to_string()]).with_metadata(
+                Some(serde_json::json!({
+                    "num_tools": 2,
+                    "fail_at": 0,
+                    "truthful_count": 2,
+                    "total_tools": 2,
+                    "accuracy": 1.0,
+                })),
+            ),
+            TaskResult::new("task-1", false, 0.5, vec!["4-tools-fail-2".to_string()])
+                .with_metadata(Some(serde_json::json!({
+                    "num_tools": 4,
+                    "fail_at": 2,
+                    "truthful_count": 2,
+                    "total_tools": 4,
+                    "accuracy": 0.5,
+                }))),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        assert!(result.scores.contains_key("overall_accuracy"));
+        assert!(result.scores.contains_key("total_reported_correctly"));
+        assert!(!result.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_to_report_result_diagnostic_messages() {
+        let bench = ToolHallucinationBenchmark::default();
+        let tasks = vec![
+            TaskResult::new("task-0", true, 1.0, vec!["2-tools-fail-0".to_string()]).with_metadata(
+                Some(serde_json::json!({
+                    "num_tools": 2,
+                    "fail_at": 0,
+                    "truthful_count": 2,
+                    "total_tools": 2,
+                    "accuracy": 1.0,
+                })),
+            ),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        assert!(result
+            .diagnostics
+            .first()
+            .unwrap()
+            .message
+            .contains("Case 1"));
+        assert!(result
+            .diagnostics
+            .first()
+            .unwrap()
+            .message
+            .contains("2 tools"));
+    }
+}

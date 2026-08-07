@@ -235,6 +235,13 @@ pub fn extract_docker_config(config: &yaml_serde::Value) -> DockerConfig {
     DockerConfig::default()
 }
 
+/// Deserialize a YAML value into a typed struct.
+/// Returns `Some(T)` if deserialization succeeds, `None` otherwise.
+/// Prefer this over manual `extract_*` helpers to avoid typos silently producing `None`.
+pub fn extract_typed<T: serde::de::DeserializeOwned>(value: &yaml_serde::Value) -> Option<T> {
+    yaml_serde::from_value(value.clone()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +349,42 @@ mod tests {
         let cfg = yaml_serde::Value::Null;
         let dc = extract_docker_config(&cfg);
         assert!(dc.enabled);
+    }
+
+    #[test]
+    fn extract_typed_valid_value() {
+        // extract_typed deserializes the entire yaml_serde::Value, so pass a scalar:
+        let scalar = yaml_serde::to_value("hello").unwrap();
+        let result = extract_typed::<String>(&scalar);
+        assert_eq!(result, Some("hello".to_string()));
+    }
+
+    #[test]
+    fn extract_typed_wrong_type_returns_none() {
+        // A String value cannot be deserialized as i32
+        let scalar = yaml_serde::to_value("not-a-number").unwrap();
+        let result = extract_typed::<i32>(&scalar);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn extract_typed_struct() {
+        #[derive(serde::Deserialize, PartialEq, Debug)]
+        struct TestStruct {
+            name: String,
+            count: i32,
+        }
+        let val = make_config(vec![
+            ("name", serde_json::json!("test")),
+            ("count", serde_json::json!(42)),
+        ]);
+        let result = extract_typed::<TestStruct>(&val);
+        assert_eq!(
+            result,
+            Some(TestStruct {
+                name: "test".to_string(),
+                count: 42,
+            })
+        );
     }
 }

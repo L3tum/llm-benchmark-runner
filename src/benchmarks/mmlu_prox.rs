@@ -365,3 +365,135 @@ Answer:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn all_languages_contains_key_langs() {
+        assert!(ALL_LANGUAGES.contains(&"en"));
+        assert!(ALL_LANGUAGES.contains(&"zh"));
+        assert!(ALL_LANGUAGES.contains(&"ar"));
+        assert!(ALL_LANGUAGES.contains(&"fr"));
+        // 29 languages total
+        assert_eq!(ALL_LANGUAGES.len(), 29);
+    }
+
+    // --- answer extraction (first letter) ---
+
+    #[test]
+    fn answer_extraction_first_char_match() {
+        let response_letter = "C".chars().next().unwrap_or('Z').to_ascii_uppercase();
+        let expected = "C".chars().next().unwrap_or('A').to_ascii_uppercase();
+        assert_eq!(response_letter, expected);
+    }
+
+    #[test]
+    fn answer_extraction_lower_case_normalized() {
+        let response_letter = "a".chars().next().unwrap_or('Z').to_ascii_uppercase();
+        let expected = "A".chars().next().unwrap_or('A').to_ascii_uppercase();
+        assert_eq!(response_letter, expected);
+    }
+
+    #[test]
+    fn answer_extraction_empty_defaults_to_z() {
+        let response_letter = "".chars().next().unwrap_or('Z').to_ascii_uppercase();
+        assert_eq!(response_letter, 'Z');
+    }
+
+    #[test]
+    fn answer_extraction_with_extra_text() {
+        // Only the first char matters
+        let response_letter = "B is correct"
+            .chars()
+            .next()
+            .unwrap_or('Z')
+            .to_ascii_uppercase();
+        assert_eq!(response_letter, 'B');
+    }
+
+    // --- to_report_result ---
+
+    #[test]
+    fn to_report_result_with_language_breakdown() {
+        let bench = MmluProxBenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "categories": ["en"], "output_tokens": 10},
+                {"passed": false, "categories": ["en"]},
+                {"passed": true, "categories": ["zh"], "output_tokens": 20},
+                {"passed": true, "categories": ["zh"]},
+                {"passed": true, "categories": ["zh"]},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // Overall accuracy = 4/5 = 80%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 80.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        match &result.scores.get("correct").unwrap().value {
+            ScoreValue::Integer(n) => assert_eq!(*n, 4),
+            _ => panic!("expected integer"),
+        }
+        // Should have language-specific breakdowns
+        assert!(result.breakdowns.contains_key("en"));
+        assert!(result.breakdowns.contains_key("zh"));
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = MmluProxBenchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"per_task": []}),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+        assert!(result.breakdowns.is_empty());
+    }
+
+    #[test]
+    fn to_report_result_no_categories_no_breakdowns() {
+        let bench = MmluProxBenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "output_tokens": 10},
+                {"passed": false},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // No language breakdowns when no categories present
+        assert!(result.breakdowns.is_empty());
+        // But scores still computed
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+    }
+}

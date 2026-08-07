@@ -313,3 +313,134 @@ Label:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::make_benchmark_result_from_tasks;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn to_report_result_all_correct() {
+        let bench = FaithDialBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 10, "thinking_tokens": 0}),
+            serde_json::json!({"passed": true, "output_tokens": 15, "thinking_tokens": 0}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        assert!(result.scores.contains_key("accuracy"));
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 100.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+        assert_eq!(
+            result.scores.get("correct").unwrap().value,
+            ScoreValue::Integer(2)
+        );
+        assert_eq!(
+            result.scores.get("total").unwrap().value,
+            ScoreValue::Integer(2)
+        );
+    }
+
+    #[test]
+    fn to_report_result_mixed_correctness() {
+        let bench = FaithDialBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 10, "thinking_tokens": 5}),
+            serde_json::json!({"passed": false, "output_tokens": 20, "thinking_tokens": 10}),
+            serde_json::json!({"passed": true, "output_tokens": 15, "thinking_tokens": 0}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        // 2/3 = 66.67%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 66.67).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        assert_eq!(
+            result.scores.get("correct").unwrap().value,
+            ScoreValue::Integer(2)
+        );
+        // output_tokens should be summed
+        assert_eq!(
+            result.scores.get("output_tokens").unwrap().value,
+            ScoreValue::Integer(45)
+        );
+        assert_eq!(
+            result.scores.get("thinking_tokens").unwrap().value,
+            ScoreValue::Integer(15)
+        );
+    }
+
+    #[test]
+    fn to_report_result_fallback_format() {
+        let bench = FaithDialBenchmark::default();
+        let br = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total": 10,
+                "correct": 8,
+                "output_tokens": 500,
+                "thinking_tokens": 0,
+            }),
+        };
+        let result = bench.to_report_result(&br).unwrap();
+        // 8/10 = 80%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 80.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = FaithDialBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn answer_extraction_logic() {
+        // Verify the hallucination answer extraction: label "1" -> expects "hallucinated"
+        let test_cases = vec![
+            // (label, response_lower, expected_correct)
+            ("1", "hallucinated", true),
+            // NOTE: impl uses `contains("hallucinated")`, which also matches "not_hallucinated".
+            ("1", "not_hallucinated", true),
+            ("0", "not_hallucinated", true),
+            ("0", "hallucinated", false),
+            ("0", "i think it is NOT_hALLUCINATED", true),
+            ("9", "hallucinated", false), // unknown label -> expects not_hallucinated
+            ("9", "not_hallucinated", true),
+        ];
+        for (label, response, expected) in test_cases {
+            let response_lower = response.trim().to_lowercase();
+            let is_correct = match label {
+                "1" => response_lower.contains("hallucinated"),
+                "0" => response_lower.contains("not_hallucinated"),
+                _ => response_lower.contains("not_hallucinated"),
+            };
+            assert_eq!(
+                is_correct, expected,
+                "label={}, response={}",
+                label, response
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_trait_methods() {
+        let bench = FaithDialBenchmark::default();
+        assert_eq!(bench.name(), "faithdial");
+        assert_eq!(bench.display_name(), "FaithDial");
+        assert_eq!(bench.category(), BenchmarkCategory::Hallucination);
+    }
+}

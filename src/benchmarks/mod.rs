@@ -78,7 +78,7 @@ pub trait Benchmark: Send + Sync {
     fn name(&self) -> &str;
     /// Normalized test name for report data.
     fn test_name(&self) -> TestName {
-        TestName::new(self.name().to_string())
+        TestName::new_unchecked(self.name().to_string())
     }
     /// Human-readable display name.
     fn display_name(&self) -> &'static str;

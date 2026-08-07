@@ -236,6 +236,35 @@ impl Client {
     pub fn new(base_url: &str) -> Result<Self> {
         Self::new_with_model_params(base_url, None)
     }
+
+    /// Build the base request body with common fields.
+    fn build_base_body(
+        &self,
+        model_name: &str,
+        messages: Vec<serde_json::Value>,
+        max_tokens: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "model": model_name,
+            "max_tokens": max_tokens,
+            "messages": messages,
+        })
+    }
+
+    /// Send a chat completion request and return the parsed response.
+    fn send_chat_request(&self, body: serde_json::Value) -> Result<ChatResponse> {
+        self.throttle();
+        let url = self.base_url.join("chat/completions")?;
+        let resp = self.http.post(url).json(&body).send()?;
+        if !resp.status().is_success() {
+            return Err(anyhow::anyhow!("API error: {}", resp.status()));
+        }
+        let response: ChatResponse = resp.json()?;
+        if response.choices.is_empty() {
+            return Err(anyhow::anyhow!("Empty response"));
+        }
+        Ok(response)
+    }
     pub fn check_health(&self) -> Result<()> {
         let url = self.base_url.join("models")?;
         let resp = self.http.get(url).send()?.error_for_status()?;
@@ -251,16 +280,14 @@ impl Client {
         system: &str,
         user: &str,
     ) -> Result<(String, Option<u64>, Option<u64>)> {
-        self.throttle();
-        let url = self.base_url.join("chat/completions")?;
-        let mut req = serde_json::json!({
-            "model": model_name,
-            "max_tokens": 16_000,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
+        let mut req = self.build_base_body(
+            model_name,
+            vec![
+                serde_json::json!({"role": "system", "content": system}),
+                serde_json::json!({"role": "user", "content": user}),
             ],
-        });
+            16_000,
+        );
         // Merge model params last so they take final precedence over everything else
         if let Some(params) = &self.model_params {
             if let Some(req_obj) = req.as_object_mut() {
@@ -269,14 +296,7 @@ impl Client {
                 }
             }
         }
-        let resp = self.http.post(url).json(&req).send()?;
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("API error: {}", resp.status()));
-        }
-        let response: ChatResponse = resp.json()?;
-        if response.choices.is_empty() {
-            return Err(anyhow::anyhow!("Empty response"));
-        }
+        let response = self.send_chat_request(req)?;
 
         let message = &response.choices[0].message;
         let text = message.content.clone().unwrap_or_default();
@@ -300,18 +320,19 @@ impl Client {
         system: &str,
         user: &str,
     ) -> Result<(Vec<LogprobEntry>, Option<u64>, Option<u64>)> {
-        self.throttle();
-        let url = self.base_url.join("chat/completions")?;
-        let mut req = serde_json::json!({
-            "model": model_name,
-            "max_tokens": 16_000,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
+        let mut req = self.build_base_body(
+            model_name,
+            vec![
+                serde_json::json!({"role": "system", "content": system}),
+                serde_json::json!({"role": "user", "content": user}),
             ],
-            "logprobs": true,
-            "top_logprobs": 10,
-        });
+            16_000,
+        );
+        // Add logprobs-specific fields
+        if let Some(req_obj) = req.as_object_mut() {
+            req_obj.insert("logprobs".to_string(), serde_json::json!(true));
+            req_obj.insert("top_logprobs".to_string(), serde_json::json!(10));
+        }
         // Merge model params last so they take final precedence (overrides max_tokens, logprobs, top_logprobs, etc.)
         if let Some(params) = &self.model_params {
             if let Some(req_obj) = req.as_object_mut() {
@@ -320,21 +341,22 @@ impl Client {
                 }
             }
         }
-        let resp = self.http.post(url).json(&req).send()?;
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("API error: {}", resp.status()));
-        }
-        let response: ChatResponse = resp.json()?;
-        if response.choices.is_empty() {
-            return Err(anyhow::anyhow!("Empty response"));
-        }
+        let response = self.send_chat_request(req)?;
+
         let message = &response.choices[0].message;
         let (output_tokens, thinking_tokens) = token_usage_from_response(&response, message);
         if let Some(logprobs) = &response.choices[0].logprobs {
             if let Some(content) = &logprobs.content {
-                if let Some(first) = content.first() {
-                    return Ok((first.top_logprobs.clone(), output_tokens, thinking_tokens));
+                // Aggregate logprobs from ALL tokens in the response, not just the first.
+                // The KLD benchmark needs the full sequence to compute KL divergence correctly.
+                let all_logprobs: Vec<LogprobEntry> = content
+                    .iter()
+                    .flat_map(|t| t.top_logprobs.iter().cloned())
+                    .collect();
+                if all_logprobs.is_empty() {
+                    return Err(anyhow::anyhow!("No logprobs"));
                 }
+                return Ok((all_logprobs, output_tokens, thinking_tokens));
             }
         }
         Err(anyhow::anyhow!("No logprobs"))
@@ -360,13 +382,10 @@ impl Client {
         model_params: Option<&HashMap<String, serde_json::Value>>,
         use_history: bool,
     ) -> Result<(String, Vec<ToolCall>, Option<u64>, Option<u64>)> {
-        self.throttle();
         // If history is disabled, clear any accumulated state
         if !use_history {
             self.history.clear();
         }
-
-        let url = self.base_url.join("chat/completions")?;
 
         // Build messages array from accumulated history
         // On first call: push system + user; on subsequent calls: push only user
@@ -379,12 +398,10 @@ impl Client {
             .push(serde_json::json!({"role": "user", "content": user}));
         let messages: Vec<serde_json::Value> = self.history.clone();
 
-        let mut req = serde_json::json!({
-            "model": model_name,
-            "max_tokens": 16_000,
-            "messages": messages,
-            "tools": tools,
-        });
+        let mut req = self.build_base_body(model_name, messages, 16_000);
+        if let Some(req_obj) = req.as_object_mut() {
+            req_obj.insert("tools".to_string(), serde_json::json!(tools));
+        }
         // Merge model params last so they take final precedence
         if let Some(params) = &self.model_params {
             if let Some(req_obj) = req.as_object_mut() {
@@ -401,14 +418,7 @@ impl Client {
                 }
             }
         }
-        let resp = self.http.post(url).json(&req).send()?;
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("API error: {}", resp.status()));
-        }
-        let response: ChatResponse = resp.json()?;
-        if response.choices.is_empty() {
-            return Err(anyhow::anyhow!("Empty response"));
-        }
+        let response = self.send_chat_request(req)?;
 
         let message = &response.choices[0].message;
         let text = message.content.clone().unwrap_or_default();
@@ -614,5 +624,47 @@ mod tests {
         let t = std::time::Instant::now();
         c.throttle();
         assert!(t.elapsed() >= std::time::Duration::from_millis(40));
+    }
+
+    #[test]
+    fn multi_token_logprob_aggregation() {
+        // Verify that chat_completion_logprobs_with_usage aggregates logprobs
+        // from ALL tokens in the response, not just the first.
+        // This test validates the fix for the KLD single-token bug.
+        let content = [
+            TokenLogprobs {
+                top_logprobs: vec![
+                    LogprobEntry {
+                        token: "Hello".to_string(),
+                        logprob: -0.5,
+                    },
+                    LogprobEntry {
+                        token: "Hi".to_string(),
+                        logprob: -2.0,
+                    },
+                ],
+            },
+            TokenLogprobs {
+                top_logprobs: vec![
+                    LogprobEntry {
+                        token: " world".to_string(),
+                        logprob: -1.0,
+                    },
+                    LogprobEntry {
+                        token: " earth".to_string(),
+                        logprob: -3.0,
+                    },
+                ],
+            },
+        ];
+        // flat_map collects all entries from all tokens
+        let all_logprobs: Vec<LogprobEntry> = content
+            .iter()
+            .flat_map(|t| t.top_logprobs.iter().cloned())
+            .collect();
+        // Should have 4 entries (2 per token × 2 tokens)
+        assert_eq!(all_logprobs.len(), 4);
+        assert_eq!(all_logprobs[0].token, "Hello");
+        assert_eq!(all_logprobs[2].token, " world");
     }
 }

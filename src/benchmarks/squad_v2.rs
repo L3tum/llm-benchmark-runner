@@ -392,3 +392,128 @@ fn compute_f1(reference: &str, response: &str) -> f64 {
         2.0 * precision * recall / (precision + recall)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ScoreValue;
+
+    // --- compute_f1 ---
+
+    #[test]
+    fn f1_exact_match() {
+        assert!((compute_f1("the cat sat", "the cat sat") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f1_case_insensitive() {
+        assert!((compute_f1("The Cat Sat", "the cat sat") - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f1_no_overlap() {
+        assert!((compute_f1("the cat sat", "a dog ran") - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f1_partial_overlap() {
+        // "the cat" / "the dog" → intersection = 1, precision = 1/2, recall = 1/2 → F1 = 0.5
+        let f = compute_f1("the cat", "the dog");
+        assert!((f - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f1_empty_response() {
+        assert!((compute_f1("the cat", "") - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f1_empty_reference() {
+        assert!((compute_f1("", "the cat") - 0.0).abs() < 1e-6);
+    }
+
+    // --- to_report_result ---
+
+    #[test]
+    fn to_report_result_answerable_only() {
+        let bench = SquadV2Benchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "score": 0.8, "categories": ["answerable"]},
+                {"passed": false, "score": 0.4, "categories": ["answerable"]},
+                {"passed": true, "score": 0.9, "categories": ["answerable"]}
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // EM: 2/3, F1 avg: (80+40+90)/3 = 70.0
+        let em = result.scores.get("exact_match").unwrap();
+        match &em.value {
+            ScoreValue::Float(f) => assert!((f - 66.67).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        let f1 = result.scores.get("f1").unwrap();
+        match &f1.value {
+            ScoreValue::Float(f) => assert!((f - 70.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_unanswerable_tracking() {
+        let bench = SquadV2Benchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "score": 50.0, "categories": ["answerable"]},
+                {"passed": true, "score": 0.0, "categories": ["unanswerable"]},
+                {"passed": false, "score": 0.0, "categories": ["unanswerable"]}
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // unanswerable accuracy = 1/2 = 50.0%
+        let ua = result.scores.get("unanswerable_accuracy").unwrap();
+        match &ua.value {
+            ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        // EM only over answerable: 1/1 = 100%
+        let em = result.scores.get("exact_match").unwrap();
+        match &em.value {
+            ScoreValue::Float(f) => assert!((f - 100.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_empty_per_task() {
+        let bench = SquadV2Benchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"per_task": []}),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("exact_match").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+}

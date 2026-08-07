@@ -338,3 +338,117 @@ impl Benchmark for EAMTBenchmark {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn raw_to_ea_item_single_target() {
+        let raw = RawEAItem {
+            id: "123".into(),
+            source_language: "en".into(),
+            target_language: "zh".into(),
+            source: "Hello world".into(),
+            targets: vec![RawTarget {
+                translation: "你好世界".into(),
+                mention: "world".into(),
+            }],
+        };
+        let item: EAItem = EAItem::from(raw);
+        assert_eq!(item.sentence_id, "123");
+        assert_eq!(item.target, "你好世界");
+        assert_eq!(item.source_language, "en");
+        assert_eq!(item.target_language, "zh");
+        assert_eq!(item.sentence, "Hello world");
+        assert_eq!(item.entities.len(), 1);
+        assert_eq!(item.entities[0].mention, "world");
+    }
+
+    #[test]
+    fn raw_to_ea_item_multiple_targets_uses_first() {
+        let raw = RawEAItem {
+            id: "456".into(),
+            source_language: "en".into(),
+            target_language: "fr".into(),
+            source: "Test".into(),
+            targets: vec![
+                RawTarget {
+                    translation: "premier".into(),
+                    mention: "".into(),
+                },
+                RawTarget {
+                    translation: "second".into(),
+                    mention: "".into(),
+                },
+            ],
+        };
+        let item: EAItem = EAItem::from(raw);
+        // target should be the first translation
+        assert_eq!(item.target, "premier");
+        assert_eq!(item.entities.len(), 2);
+    }
+
+    #[test]
+    fn raw_to_ea_item_empty_targets_defaults() {
+        let raw = RawEAItem {
+            id: "789".into(),
+            source_language: "en".into(),
+            target_language: "de".into(),
+            source: "Empty".into(),
+            targets: vec![],
+        };
+        let item: EAItem = EAItem::from(raw);
+        assert_eq!(item.target, "");
+        assert!(item.entities.is_empty());
+    }
+
+    #[test]
+    fn to_report_result_with_language_pair_breakdown() {
+        let bench = EAMTBenchmark::default();
+        let raw = serde_json::json!({
+            "per_task": [
+                {"passed": true, "categories": ["en-zh"], "output_tokens": 10},
+                {"passed": false, "categories": ["en-zh"]},
+                {"passed": true, "categories": ["en-fr"], "output_tokens": 20},
+                {"passed": true, "categories": ["en-fr"]},
+            ]
+        });
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        // Overall accuracy = 3/4 = 75%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 75.0).abs() < 0.1),
+            _ => panic!("expected float"),
+        }
+        // Should have breakdowns
+        assert!(!result.breakdowns.is_empty());
+        assert!(result.breakdowns.contains_key("By Language Pair"));
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = EAMTBenchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({"per_task": []}),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+}

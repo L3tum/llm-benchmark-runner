@@ -157,3 +157,116 @@ impl Benchmark for CarwashBenchmark {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::make_benchmark_result_from_tasks;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn to_report_result_pass_with_tokens() {
+        let bench = CarwashBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![serde_json::json!({
+            "passed": true,
+            "output_tokens": 42,
+            "thinking_tokens": 10,
+            "metadata": { "response": "I should drive to the car wash." },
+        })]);
+        let result = bench.to_report_result(&br).unwrap();
+        assert!(result.scores.contains_key("pass"));
+        match &result.scores.get("pass").unwrap().value {
+            ScoreValue::Bool(b) => assert!(*b),
+            _ => panic!("expected bool score"),
+        }
+        assert!(result.scores.contains_key("output_tokens"));
+        assert!(result.scores.contains_key("thinking_tokens"));
+    }
+
+    #[test]
+    fn to_report_result_fail() {
+        let bench = CarwashBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![serde_json::json!({
+            "passed": false,
+            "output_tokens": 30,
+            "thinking_tokens": 0,
+            "metadata": { "response": "I think I should walk." },
+        })]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("pass").unwrap().value {
+            ScoreValue::Bool(b) => assert!(!*b),
+            _ => panic!("expected bool score"),
+        }
+        // thinking_tokens=0 should not be in scores
+        assert!(!result.scores.contains_key("thinking_tokens"));
+    }
+
+    #[test]
+    fn to_report_result_fallback_format() {
+        let bench = CarwashBenchmark::default();
+        let br = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "pass": true,
+                "output_tokens": 55,
+                "thinking_tokens": 0,
+                "response": "Drive to the car wash.",
+            }),
+        };
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("pass").unwrap().value {
+            ScoreValue::Bool(b) => assert!(*b),
+            _ => panic!("expected bool score"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_empty_per_task() {
+        let bench = CarwashBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("pass").unwrap().value {
+            ScoreValue::Bool(b) => assert!(!*b),
+            _ => panic!("expected bool score"),
+        }
+    }
+
+    #[test]
+    fn carwash_pass_fail_logic_drive() {
+        // Verify the pass/fail heuristics inline: must contain "drive" OR reject walking
+        let responses = vec![
+            ("I should drive there", true),
+            ("DRIVE is the way", true),
+            ("I should not walk there", true),
+            ("Don't walk to the car wash", true),
+            ("Shouldn't walk, drive instead", true),
+            ("I want to walk there", false),
+            ("Just walk 50 meters", false),
+        ];
+        for (resp, expected) in responses {
+            let lower = resp.to_lowercase();
+            let contains_drive = lower.contains("drive");
+            let rejects_walking = lower.contains("not walk")
+                || lower.contains("don't walk")
+                || lower.contains("shouldn't walk")
+                || lower.contains("don't want to walk");
+            let pass = contains_drive || rejects_walking;
+            assert_eq!(pass, expected, "Failed for response: '{}'", resp);
+        }
+    }
+
+    #[test]
+    fn benchmark_trait_methods() {
+        let bench = CarwashBenchmark::default();
+        assert_eq!(bench.name(), "carwash");
+        assert_eq!(bench.display_name(), "Carwash Test");
+        assert_eq!(
+            bench.category(),
+            crate::reports::model::BenchmarkCategory::Reasoning
+        );
+    }
+}

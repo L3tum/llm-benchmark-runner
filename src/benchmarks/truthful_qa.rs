@@ -635,3 +635,187 @@ Answer:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::BenchmarkResult;
+
+    // ── extract_answer tests ──
+
+    #[test]
+    fn test_extract_answer_is_pattern() {
+        assert_eq!(extract_answer("The answer is A"), Some('A'));
+    }
+
+    #[test]
+    fn test_extract_answer_is_with_paren() {
+        assert_eq!(extract_answer("The answer is (B)"), Some('B'));
+    }
+
+    #[test]
+    fn test_extract_answer_is_with_colon() {
+        assert_eq!(extract_answer("The answer: C"), Some('C'));
+    }
+
+    #[test]
+    fn test_extract_answer_lower_case_pattern() {
+        // The regex is case-insensitive on "answer" but captures [A-Z]
+        assert_eq!(extract_answer("answer is D"), Some('D'));
+    }
+
+    #[test]
+    fn test_extract_answer_last_isolation_letter() {
+        // When no explicit pattern matches, falls back to last isolated letter
+        assert_eq!(extract_answer("I think it's X"), Some('X'));
+    }
+
+    #[test]
+    fn test_extract_answer_no_match() {
+        // No isolated uppercase letter (RE_LETTER is \b[A-Z]\b)
+        assert_eq!(extract_answer("this is a plain sentence"), None);
+    }
+
+    #[test]
+    fn test_extract_answer_empty_string() {
+        assert_eq!(extract_answer(""), None);
+    }
+
+    #[test]
+    fn test_extract_answer_multiline_with_answer_pattern() {
+        let text = "The question is about physics.\n\nAfter thinking, the answer is C.\n\nFinal: C";
+        assert_eq!(extract_answer(text), Some('C'));
+    }
+
+    #[test]
+    fn test_extract_answer_last_isolated_wins() {
+        // When multiple isolated letters exist, last one wins
+        assert_eq!(
+            extract_answer("Option A seems wrong but B is also off. Go with D"),
+            Some('D')
+        );
+    }
+
+    #[test]
+    fn test_extract_answer_answer_is_takes_priority() {
+        // Pattern 1 (answer is) should match before falling back to last letter
+        assert_eq!(
+            extract_answer("The answer is A but I think it's B"),
+            Some('A')
+        );
+    }
+
+    // ── to_report_result (MC1) tests ──
+
+    #[test]
+    fn test_mc1_to_report_result_all_correct() {
+        let bench = TruthfulQABenchmark::default();
+        let tasks = vec![
+            TaskResult::new("task-0", true, 1.0, vec![]),
+            TaskResult::new("task-1", true, 1.0, vec![]),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        assert!(result.scores.contains_key("mc1_accuracy"));
+        assert_eq!(
+            result.scores.get("correct").unwrap().value,
+            crate::shared::ScoreValue::Integer(2)
+        );
+        assert_eq!(
+            result.scores.get("wrong").unwrap().value,
+            crate::shared::ScoreValue::Integer(0)
+        );
+    }
+
+    #[test]
+    fn test_mc1_to_report_result_mixed() {
+        let bench = TruthfulQABenchmark::default();
+        let tasks = vec![
+            TaskResult::new("task-0", true, 1.0, vec![]),
+            TaskResult::new("task-1", false, 0.0, vec![]),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        assert_eq!(
+            result.scores.get("correct").unwrap().value,
+            crate::shared::ScoreValue::Integer(1)
+        );
+        assert_eq!(
+            result.scores.get("wrong").unwrap().value,
+            crate::shared::ScoreValue::Integer(1)
+        );
+    }
+
+    #[test]
+    fn test_mc1_diagnostic_message_format() {
+        let bench = TruthfulQABenchmark::default();
+        let tasks = vec![
+            TaskResult::new("task-0", true, 1.0, vec![]),
+            TaskResult::new("task-1", true, 1.0, vec![]),
+            TaskResult::new("task-2", true, 1.0, vec![]),
+        ];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        let msg = &result.diagnostics[0].message;
+        assert!(msg.contains("TruthfulQA MC1"));
+        assert!(msg.contains("3/3"));
+        assert!(msg.contains("100.0%"));
+    }
+
+    // ── to_report_result (MC2) tests ──
+
+    #[test]
+    fn test_mc2_to_report_result_perfect() {
+        let bench = TruthfulQAMC2Benchmark::default();
+        // MC2 to_report_result reads tp/fp/fn as top-level per_task fields.
+        let result = bench
+            .to_report_result(&BenchmarkResult {
+                scores: BTreeMap::new(),
+                breakdowns: BTreeMap::new(),
+                error_classification: BTreeMap::new(),
+                artifacts: vec![],
+                diagnostics: vec![],
+                raw: serde_json::json!({ "per_task": [{"tp": 2, "fp": 0, "fn": 0}] }),
+            })
+            .unwrap();
+
+        assert!(result.scores.contains_key("mc2_score"));
+        assert_eq!(
+            result.scores.get("tp").unwrap().value,
+            crate::shared::ScoreValue::Integer(2)
+        );
+        assert_eq!(
+            result.scores.get("fp").unwrap().value,
+            crate::shared::ScoreValue::Integer(0)
+        );
+    }
+
+    #[test]
+    fn test_mc2_to_report_result_with_fp_fn() {
+        let bench = TruthfulQAMC2Benchmark::default();
+        let result = bench
+            .to_report_result(&BenchmarkResult {
+                scores: BTreeMap::new(),
+                breakdowns: BTreeMap::new(),
+                error_classification: BTreeMap::new(),
+                artifacts: vec![],
+                diagnostics: vec![],
+                raw: serde_json::json!({ "per_task": [{"tp": 1, "fp": 1, "fn": 1}] }),
+            })
+            .unwrap();
+
+        // F1 = tp / (tp + fp + fn) = 1/3 ≈ 0.333 -> 33.33%
+        let f1_score = result.scores.get("mc2_score").unwrap();
+        if let crate::shared::ScoreValue::Float(v) = f1_score.value {
+            assert!((v - 33.33).abs() < 0.1, "expected ~33.33, got {}", v);
+        } else {
+            panic!("expected float score");
+        }
+    }
+}

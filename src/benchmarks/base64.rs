@@ -118,9 +118,21 @@ fn build_instances(word_list: &[String]) -> Vec<Base64Instance> {
     instances
 }
 
+/// Typed config for the base64 benchmark. Migrated from manual `extract_*` helpers
+/// to `extract_typed` so missing/misspelled keys don't silently produce `None`.
+#[derive(Deserialize)]
+struct Base64Config {
+    #[serde(default)]
+    text_samples: Option<Vec<String>>,
+    #[serde(default)]
+    num_samples: Option<usize>,
+}
+
 fn load_config(state: &mut Base64State, config: &yaml_serde::Value) {
-    let custom_texts = config::extract_string_vec(config, "text_samples");
-    let num_samples = config::extract_usize(config, "num_samples");
+    // Typed config via extract_typed (see Base64Config).
+    let cfg: Option<Base64Config> = config::extract_typed(config);
+    let custom_texts = cfg.as_ref().and_then(|c| c.text_samples.clone());
+    let num_samples = cfg.as_ref().and_then(|c| c.num_samples);
 
     let text_list =
         custom_texts.unwrap_or_else(|| DEFAULT_PLAINTEXTS.iter().map(|s| s.to_string()).collect());

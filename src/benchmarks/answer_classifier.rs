@@ -1,4 +1,4 @@
-pub use crate::error_classes::WrongAnswerClass;
+pub(crate) use crate::error_classes::WrongAnswerClass;
 use std::collections::{HashMap, HashSet};
 
 /// Result of trying to extract an answer, including the class if wrong.

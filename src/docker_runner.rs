@@ -242,8 +242,17 @@ impl DockerRunner {
         }
 
         // SECURITY: Denylist check — block Docker-in-Docker / escape attempts.
-        // A sandboxed container should never need to invoke "docker".
-        if command.to_lowercase().contains("docker") {
+        // Normalize shell metacharacters to spaces so that tokens like
+        // "echo;docker" or "$(echo docker)" are properly split.
+        let normalized = command.replace(
+            &[';', '|', '$', '(', ')', '&', '`', '\n', '\t', '`'][..],
+            " ",
+        );
+        // Use word-boundary matching so "undocker" etc. are not blocked.
+        let has_docker = normalized
+            .split(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '`')
+            .any(|token| token.trim().to_lowercase() == "docker");
+        if has_docker {
             return Err(anyhow::anyhow!(
                 "Command rejected: 'docker' is not allowed in sandboxed commands"
             ));
@@ -439,6 +448,20 @@ mod tests {
         let result = DockerRunner::exec("test-container", "docker ps");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("docker"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn exec_allows_undocker() {
+        // "undocker" is not the "docker" command and must not be blocked
+        let result = DockerRunner::exec("test-container", "echo undocker");
+        if let Err(e) = result {
+            let msg = e.to_string();
+            assert!(
+                !msg.contains("Command rejected: 'docker'"),
+                "'echo undocker' should not be blocked by denylist: {}",
+                msg
+            );
+        }
     }
 
     #[test]

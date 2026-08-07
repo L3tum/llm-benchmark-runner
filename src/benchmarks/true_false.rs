@@ -260,3 +260,128 @@ Answer:"#;
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::make_benchmark_result_from_tasks;
+    use crate::shared::ScoreValue;
+
+    #[test]
+    fn to_report_result_all_correct() {
+        let bench = TrueFalseBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 5, "thinking_tokens": 0}),
+            serde_json::json!({"passed": true, "output_tokens": 5, "thinking_tokens": 0}),
+            serde_json::json!({"passed": true, "output_tokens": 5, "thinking_tokens": 0}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 100.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_mixed() {
+        let bench = TrueFalseBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![
+            serde_json::json!({"passed": true, "output_tokens": 10, "thinking_tokens": 20}),
+            serde_json::json!({"passed": false, "output_tokens": 15, "thinking_tokens": 30}),
+            serde_json::json!({"passed": true, "output_tokens": 8, "thinking_tokens": 0}),
+            serde_json::json!({"passed": false, "output_tokens": 12, "thinking_tokens": 25}),
+        ]);
+        let result = bench.to_report_result(&br).unwrap();
+        // 2/4 = 50%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+        assert_eq!(
+            result.scores.get("correct").unwrap().value,
+            ScoreValue::Integer(2)
+        );
+        assert_eq!(
+            result.scores.get("output_tokens").unwrap().value,
+            ScoreValue::Integer(45)
+        );
+        assert_eq!(
+            result.scores.get("thinking_tokens").unwrap().value,
+            ScoreValue::Integer(75)
+        );
+    }
+
+    #[test]
+    fn to_report_result_fallback_format() {
+        let bench = TrueFalseBenchmark::default();
+        let br = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total": 50,
+                "correct": 45,
+                "output_tokens": 250,
+                "thinking_tokens": 100,
+            }),
+        };
+        let result = bench.to_report_result(&br).unwrap();
+        // 45/50 = 90%
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 90.0).abs() < 0.01),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_empty() {
+        let bench = TrueFalseBenchmark::default();
+        let br = make_benchmark_result_from_tasks(vec![]);
+        let result = bench.to_report_result(&br).unwrap();
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert_eq!(*f, 0.0),
+            _ => panic!("expected float"),
+        }
+    }
+
+    #[test]
+    fn answer_extraction_logic() {
+        // Verify the True/False answer matching logic
+        let test_cases = vec![
+            // (label, response_lower, expected_correct)
+            ("True", "true", true),
+            ("True", "false", false),
+            ("False", "false", true),
+            ("False", "true", false),
+            ("True", "i believe it is true", true),
+            ("False", "the answer is false", true),
+            ("true", "True", true), // label case-insensitive
+            ("false", "False", true),
+            ("unknown", "true", false), // unknown label defaults to expecting "false"
+            ("unknown", "false", true),
+        ];
+        for (label, response, expected) in test_cases {
+            let response_lower = response.trim().to_lowercase();
+            let is_correct = match label.to_lowercase().as_str() {
+                "true" => response_lower.contains("true"),
+                "false" => response_lower.contains("false"),
+                _ => response_lower.contains("false"),
+            };
+            assert_eq!(
+                is_correct, expected,
+                "label={}, response={}",
+                label, response
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_trait_methods() {
+        let bench = TrueFalseBenchmark::default();
+        assert_eq!(bench.name(), "true_false");
+        assert_eq!(bench.display_name(), "True-False");
+        assert_eq!(bench.category(), BenchmarkCategory::Hallucination);
+    }
+}

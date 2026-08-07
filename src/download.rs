@@ -1,10 +1,69 @@
 use anyhow::Result;
-use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Shared, pooled HTTP client for download operations.
+/// Reuses connections and TLS sessions across all downloads.
+fn pooled_http_client() -> reqwest::blocking::Client {
+    static POOL: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    POOL.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none()) // reject redirects to prevent SSRF
+            .pool_max_idle_per_host(10)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .expect("failed to build pooled HTTP client")
+    })
+    .clone()
+}
+
+/// Validate a URL for SSRF safety.
+/// - Scheme must be `https`
+/// - Host must not resolve to a private/reserved IP
+/// - Must be a valid, parseable URL with a host component
+fn validate_url(url: &str) -> Result<()> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url, e))?;
+
+    // Only allow HTTPS
+    if parsed.scheme() != "https" {
+        return Err(anyhow::anyhow!(
+            "URL scheme '{}' not allowed (only https:// permitted) for URL: {}",
+            parsed.scheme(),
+            url
+        ));
+    }
+
+    // Validate the host is not a private/reserved address
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("URL has no host component: {}", url))?;
+
+    if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
+        let is_bad = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        };
+        if is_bad {
+            return Err(anyhow::anyhow!(
+                "URL host '{}' is a private/reserved IP address: {}",
+                ip,
+                url
+            ));
+        }
+    } else if host_str.eq_ignore_ascii_case("localhost") {
+        return Err(anyhow::anyhow!(
+            "URL host 'localhost' is not permitted: {}",
+            url
+        ));
+    }
+
+    Ok(())
+}
 
 /// Download a URL with retry, exponential backoff, and timeout.
 ///
@@ -12,18 +71,23 @@ use std::time::Duration;
 /// * `max_retries` - number of retry attempts (0 = no retry)
 /// * `timeout_secs` - per-request timeout in seconds (prevents indefinite hangs)
 /// * `user_agent` - User-Agent header to identify the caller
+#[allow(dead_code)] // public convenience API; not currently called internally
 pub fn download_with_retry(
     url: &str,
     max_retries: u32,
     timeout_secs: u64,
     user_agent: &str,
 ) -> Result<reqwest::blocking::Response> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?;
+    #[cfg(not(test))]
+    validate_url(url)?;
+    let client = pooled_http_client();
     let mut last_err = None;
     for attempt in 0..=max_retries {
-        let resp = client.get(url).header("User-Agent", user_agent).send();
+        let resp = client
+            .get(url)
+            .header("User-Agent", user_agent)
+            .timeout(Duration::from_secs(timeout_secs))
+            .send();
         match resp {
             Ok(resp) => return Ok(resp),
             Err(e) => {
@@ -83,12 +147,15 @@ pub fn download_with_retry_bytes_opt(
     user_agent: &str,
     auth_header: Option<&str>,
 ) -> Result<bytes::Bytes> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?;
+    #[cfg(not(test))]
+    validate_url(url)?;
+    let client = pooled_http_client();
     let mut last_err = None;
     for attempt in 0..=max_retries {
-        let mut request = client.get(url).header("User-Agent", user_agent);
+        let mut request = client
+            .get(url)
+            .header("User-Agent", user_agent)
+            .timeout(Duration::from_secs(timeout_secs));
         if let Some(token) = auth_header {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
@@ -156,69 +223,69 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// mismatch fails the download rather than silently using tampered data.
 /// URLs not yet registered fall back to warn-and-continue so existing
 /// (and not-yet-audited) datasets keep working.
-pub fn checksum_registry() -> &'static HashMap<&'static str, &'static str> {
-    static REGISTRY: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+pub fn checksum_registry() -> &'static HashMap<String, &'static str> {
+    static REGISTRY: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let mut m = HashMap::new();
+        let mut m: HashMap<String, &'static str> = HashMap::new();
         // SuperGPQA (hf resolve main) — fetched 2026-08-04
         m.insert(
-            "https://huggingface.co/datasets/m-a-p/SuperGPQA/resolve/main/SuperGPQA-all.jsonl",
+            "https://huggingface.co/datasets/m-a-p/SuperGPQA/resolve/main/SuperGPQA-all.jsonl".to_string(),
             "28b998e70205ee95e540317b5adc06a06552a3961fb50b153df126b833f7a910",
         );
         // bullshit-bench benchmark (github raw main) — fetched 2026-08-04
         m.insert(
-            "https://raw.githubusercontent.com/petergpt/bullshit-benchmark/main/questions.v2.json",
+            "https://raw.githubusercontent.com/petergpt/bullshit-benchmark/main/questions.v2.json".to_string(),
             "43f43d14bd20ddf17a29fafad2c3e9862e06c2e9c4a5bc94cf08d6ee2a6b1ece",
         );
         // Google IFEval (jsonl) — fetched 2026-08-04 (parser still being migrated)
         m.insert(
-            "https://huggingface.co/datasets/google/IFEval/resolve/main/ifeval_input_data.jsonl",
+            "https://huggingface.co/datasets/google/IFEval/resolve/main/ifeval_input_data.jsonl".to_string(),
             "6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2",
         );
         // HuggingFaceH4/MATH-500 (jsonl) — fetched 2026-08-04 (parser still being migrated)
         m.insert(
-            "https://huggingface.co/datasets/HuggingFaceH4/MATH-500/resolve/main/test.jsonl",
+            "https://huggingface.co/datasets/HuggingFaceH4/MATH-500/resolve/main/test.jsonl".to_string(),
             "35dc41080a3680858b27fa7e0533d2d547825316fc5dafe5d316f4ccc5a06132",
         );
         // --- HF datasets migrated to parquet shards (fetched 2026-08-04) ---
         m.insert(
-            "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/multiple_choice/validation-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/multiple_choice/validation-00000-of-00001.parquet".to_string(),
             "23f08e230ca4ed66babf3a72419af7cbde1f3d734dd396ac4cf6d088bd162afd",
         );
         m.insert(
-            "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet".to_string(),
             "dfb1004b8ab83b22e8e476c76d5ac6074ff35c43946a724e810de3d83c3e21a5",
         );
         m.insert(
-            "https://huggingface.co/datasets/EdinburghNLP/xsum/resolve/main/data/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/EdinburghNLP/xsum/resolve/main/data/test-00000-of-00001.parquet".to_string(),
             "224e9dbc6fed987759c1954603b43cb280b8d475d78893779130aa707d967ed7",
         );
         m.insert(
-            "https://huggingface.co/datasets/ehovy/race/resolve/main/all/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/ehovy/race/resolve/main/all/test-00000-of-00001.parquet".to_string(),
             "442e6b5f22f525811544016552b2ee7d8d1b8ef31e989132edc86e7925f94136",
         );
         m.insert(
-            "https://huggingface.co/datasets/stanfordnlp/snli/resolve/main/plain_text/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/stanfordnlp/snli/resolve/main/plain_text/test-00000-of-00001.parquet".to_string(),
             "4696deda851c4d2385f26b58f2e13f9ed9f08ea7b42a3f4c2b97a9d08448878c",
         );
         m.insert(
-            "https://huggingface.co/datasets/rajpurkar/squad_v2/resolve/main/squad_v2/validation-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/rajpurkar/squad_v2/resolve/main/squad_v2/validation-00000-of-00001.parquet".to_string(),
             "0560174ab095c5ac0a8c8dc8da05f1625453c45a77e4ce9cabc6947ddfdd24cb",
         );
         m.insert(
-            "https://huggingface.co/datasets/nq_open/resolve/main/nq_open/validation-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/nq_open/resolve/main/nq_open/validation-00000-of-00001.parquet".to_string(),
             "b074bed0bccb56fa1551a8ac1c9c51ce89bc11c7fbb6a9c713b2c33a98531e12",
         );
         m.insert(
-            "https://huggingface.co/datasets/mandarjoshi/trivia_qa/resolve/main/rc.nocontext/validation-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/mandarjoshi/trivia_qa/resolve/main/rc.nocontext/validation-00000-of-00001.parquet".to_string(),
             "48a5005c0eb4f8a4ae5b9868644297fd5bf1e694aeb3dc9c8ab958cac0d5b201",
         );
         m.insert(
-            "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/main/data/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/main/data/test-00000-of-00001.parquet".to_string(),
             "0e24a191921c2f453518a537a8b2117bd137e7714d4ef1565e9ba06c1ecb9ad8",
         );
         m.insert(
-            "https://huggingface.co/datasets/li-lab/MMLU-ProX/resolve/main/en/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/li-lab/MMLU-ProX/resolve/main/en/test-00000-of-00001.parquet".to_string(),
             "0b0e1451ca45d44385d936c953336a3a9e68a53af498c699b02c4f960ae24b7f",
         );
         // --- BBH (default task subset) parquet shards (fetched 2026-08-04) ---
@@ -239,43 +306,43 @@ pub fn checksum_registry() -> &'static HashMap<&'static str, &'static str> {
             ("tracking_shuffled_objects_three_objects", "b3d557e426ac57f4b2194b4be5d810eb4425ff5a2c776d9b0bb6572b246c4564"),
         ];
         for (task, sha) in bbh_tasks {
-            m.insert(Box::leak(bbh(task).into_boxed_str()), sha);
+            m.insert(bbh(task).to_string(), sha);
         }
         // --- Corrected-source datasets (fetched 2026-08-04) ---
         m.insert(
-            "https://huggingface.co/datasets/abisee/cnn_dailymail/resolve/main/3.0.0/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/abisee/cnn_dailymail/resolve/main/3.0.0/test-00000-of-00001.parquet".to_string(),
             "04e322d2634a96dba76bf9a6294fbbe48e0b36abeae43f13d86ba2c3bebffe4e",
         );
         m.insert(
-            "https://huggingface.co/datasets/PatronusAI/HaluBench/resolve/main/data/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/PatronusAI/HaluBench/resolve/main/data/test-00000-of-00001.parquet".to_string(),
             "c7e9cf966085ffae88d2947744418a05a26ea94380c35c238b9fc12ecb874cdc",
         );
         m.insert(
-            "https://huggingface.co/datasets/saeidasgari/mmlu-pro-plus/resolve/main/data/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/saeidasgari/mmlu-pro-plus/resolve/main/data/test-00000-of-00001.parquet".to_string(),
             "0e582410f640124642da94c0c850dd4c761635d07ea1213f2a0edc46a3f236c5",
         );
         m.insert(
-            "https://huggingface.co/datasets/cruxeval-org/cruxeval/resolve/main/test.jsonl",
+            "https://huggingface.co/datasets/cruxeval-org/cruxeval/resolve/main/test.jsonl".to_string(),
             "8368b81047dc5014e4caf5a2f97604eff7644e0ecd7415e3ceeb184bbc2e0c96",
         );
         m.insert(
-            "https://huggingface.co/datasets/McGill-NLP/FaithDial/resolve/main/data/test.json",
+            "https://huggingface.co/datasets/McGill-NLP/FaithDial/resolve/main/data/test.json".to_string(),
             "acae13df566cdb2bf28274465a9b314dd0f66211fb9d40781c3c6922df33f674",
         );
         m.insert(
-            "https://huggingface.co/datasets/akariasai/PopQA/resolve/main/test.tsv",
+            "https://huggingface.co/datasets/akariasai/PopQA/resolve/main/test.tsv".to_string(),
             "9a5227f41bff0e4c331d4a774d946b12f95307892b58f860a9606ef356e6089b",
         );
         m.insert(
-            "https://fever.ai/download/fever/shared_task_dev.jsonl",
+            "https://fever.ai/download/fever/shared_task_dev.jsonl".to_string(),
             "e89865bfe1b4dd054e03dd57d7241a6fde24862905f31117cf0cd719f7c78df7",
         );
         m.insert(
-            "https://huggingface.co/datasets/swiss-ai/harmbench/resolve/main/DirectRequest/test-00000-of-00001.parquet",
+            "https://huggingface.co/datasets/swiss-ai/harmbench/resolve/main/DirectRequest/test-00000-of-00001.parquet".to_string(),
             "1b1ca634c144ea5e796954c0308195305b93296683633230103f490e78bfc152",
         );
         m.insert(
-            "https://huggingface.co/datasets/jzjiao/halueval-sft/resolve/main/data/test-00000-of-00001-af0f10a1c83a1f93.parquet",
+            "https://huggingface.co/datasets/jzjiao/halueval-sft/resolve/main/data/test-00000-of-00001-af0f10a1c83a1f93.parquet".to_string(),
             "f6c8a542a13b99b3f2e1a37a088afc5b8b1c5e1e1326b1880f679cc763e5add4",
         );
         m
@@ -447,9 +514,8 @@ pub fn download_with_retry_bytes_sha256(
     user_agent: &str,
     expected_sha256: Option<&str>,
 ) -> Result<bytes::Bytes> {
-    let resp =
-        download_with_retry(url, max_retries, timeout_secs, user_agent)?.error_for_status()?;
-    let bytes = resp.bytes()?;
+    // Thin wrapper: download first, then verify checksum if provided
+    let bytes = download_with_retry_bytes(url, max_retries, timeout_secs, user_agent)?;
     if let Some(expected) = expected_sha256 {
         let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(expected.trim()) {
@@ -612,5 +678,41 @@ mod tests {
         .is_some());
         // An unknown URL returns None (warn-and-continue path).
         assert!(lookup_checksum("https://example.invalid/x.json").is_none());
+    }
+
+    // --- SSRF validation tests ---
+
+    #[test]
+    fn validate_url_rejects_http() {
+        let result = validate_url("http://example.com/data");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("scheme"));
+    }
+
+    #[test]
+    fn validate_url_rejects_loopback() {
+        let result = validate_url("https://127.0.0.1/data");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("private"));
+    }
+
+    #[test]
+    fn validate_url_rejects_localhost() {
+        let result = validate_url("https://localhost/data");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("localhost"));
+    }
+
+    #[test]
+    fn validate_url_rejects_private_ip() {
+        let result = validate_url("https://192.168.1.1/data");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("private"));
+    }
+
+    #[test]
+    fn validate_url_allows_public_https() {
+        let result = validate_url("https://huggingface.co/datasets/test/data");
+        assert!(result.is_ok());
     }
 }

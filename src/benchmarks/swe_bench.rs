@@ -235,7 +235,7 @@ struct SweBenchPrediction<'a> {
 
 impl Benchmark for SweBenchBenchmark {
     fn name(&self) -> &str {
-        "swebench"
+        "swe_bench"
     }
     fn display_name(&self) -> &'static str {
         "SWE-Bench"
@@ -245,7 +245,18 @@ impl Benchmark for SweBenchBenchmark {
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let cfg = parse_config(SweBenchDataset::Basic, config)?;
+        // On resume, preserve the previously saved dataset variant instead of
+        // always defaulting to Basic. This ensures that a resumed run of
+        // SWE-Bench Verified continues using the Verified dataset.
+        let default_dataset = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.items.is_empty() {
+                SweBenchDataset::Basic
+            } else {
+                state.dataset
+            }
+        };
+        let cfg = parse_config(default_dataset, config)?;
         prepare_swebench(&cfg)?;
         let items = load_or_download_dataset(&cfg)?;
         println!("SWE-Bench: {} instances", items.len());
@@ -255,7 +266,7 @@ impl Benchmark for SweBenchBenchmark {
             None => items,
         };
         state.current_idx = 0;
-        state.dataset = SweBenchDataset::Basic;
+        state.dataset = default_dataset;
         state.config = Some(cfg);
         Ok(())
     }

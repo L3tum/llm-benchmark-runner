@@ -408,9 +408,11 @@ fn validate_svg(svg: &str) -> bool {
     let mut depth = 0i32;
     loop {
         match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(_) | quick_xml::events::Event::Empty(_)) => {
+            Ok(quick_xml::events::Event::Start(_)) => {
                 depth += 1;
             }
+            // Self-closing tags (Empty) do not change nesting depth.
+            Ok(quick_xml::events::Event::Empty(_)) => {}
             Ok(quick_xml::events::Event::End(_)) => {
                 depth -= 1;
             }
@@ -423,4 +425,139 @@ fn validate_svg(svg: &str) -> bool {
         }
     }
     valid && depth == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{BenchmarkResult, TaskResult};
+
+    #[test]
+    fn test_extract_svg_raw_svg() {
+        let input = "<svg xmlns='http://www.w3.org/2000/svg'>\n  <rect/>\n</svg>";
+        let result = extract_svg(input);
+        assert!(result.starts_with("<svg"));
+        assert!(result.ends_with("</svg>"));
+    }
+
+    #[test]
+    fn test_extract_svg_from_markdown_code_block() {
+        let input = "```xml\n<svg viewBox='0 0 100 100'><circle/></svg>\n```";
+        let result = extract_svg(input);
+        assert!(result.starts_with("<svg"));
+        assert!(result.ends_with("</svg>"));
+        assert!(!result.contains("```"));
+    }
+
+    #[test]
+    fn test_extract_svg_with_prefix_and_suffix() {
+        let input = "Here is your SVG:\n<svg><line/></svg>\nHope this works!";
+        let result = extract_svg(input);
+        assert!(result.starts_with("<svg"));
+        assert!(result.ends_with("</svg>"));
+        assert!(!result.contains("Here is"));
+    }
+
+    #[test]
+    fn test_extract_svg_fallback_to_trim() {
+        let input = "   no svg tags here   ";
+        let result = extract_svg(input);
+        assert_eq!(result, "no svg tags here");
+    }
+
+    #[test]
+    fn test_extract_svg_partial_match() {
+        let input = "<svg width='100'><circle/></svg><svg><extra/></svg>";
+        let result = extract_svg(input);
+        // extract_svg captures up to the FIRST </svg>
+        assert!(result.starts_with("<svg"));
+        assert!(result.ends_with("</svg>"));
+        assert!(!result.contains("<extra/>"));
+    }
+
+    #[test]
+    fn test_validate_svg_valid() {
+        assert!(validate_svg("<svg><rect/></svg>"));
+    }
+
+    #[test]
+    fn test_validate_svg_valid_with_viewbox() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='10' y='10' width='80' height='80'/></svg>";
+        assert!(validate_svg(svg));
+    }
+
+    #[test]
+    fn test_validate_svg_missing_closing() {
+        // Missing </rect> -> unbalanced (depth != 0)
+        assert!(!validate_svg("<svg><rect></svg>"));
+    }
+
+    #[test]
+    fn test_validate_svg_not_starting_with_svg() {
+        assert!(!validate_svg("<html><svg></svg></html>"));
+    }
+
+    #[test]
+    fn test_validate_svg_not_ending_with_close_svg() {
+        assert!(!validate_svg("<svg><rect/></g>"));
+    }
+
+    #[test]
+    fn test_validate_svg_empty() {
+        assert!(!validate_svg(""));
+    }
+
+    #[test]
+    fn test_validate_svg_unbalanced_tags() {
+        // extra open tag
+        assert!(!validate_svg("<svg><g><rect/></svg>"));
+    }
+
+    #[test]
+    fn test_validate_svg_self_closing_tags() {
+        let svg = "<svg><rect/><line/><circle/></svg>";
+        // Self-closing (Empty) tags do not change nesting depth, so this is valid.
+        assert!(validate_svg(svg));
+    }
+
+    #[test]
+    fn test_svg_moonwalk_to_report_result_passed() {
+        let bench = SvgMoonwalkBenchmark::default();
+        let tasks = vec![TaskResult::new("task-0", true, 1.0, vec![])];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        let valid = result.scores.get("valid").unwrap();
+        assert_eq!(valid.value, crate::shared::ScoreValue::Bool(true));
+        assert!(valid.primary);
+    }
+
+    #[test]
+    fn test_svg_bike_to_report_result_failed() {
+        let bench = SvgBikeBenchmark::default();
+        let tasks = vec![TaskResult::new("task-0", false, 0.0, vec![])];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        let valid = result.scores.get("valid").unwrap();
+        assert_eq!(valid.value, crate::shared::ScoreValue::Bool(false));
+    }
+
+    #[test]
+    fn test_svg_to_report_result_with_svg_path_artifact() {
+        let bench = SvgMoonwalkBenchmark::default();
+        let task = TaskResult::new("task-0", true, 1.0, vec![]).with_metadata(Some(
+            serde_json::json!({ "svg_path": "output/flamingo_moonwalk.svg" }),
+        ));
+        let tasks = vec![task];
+        let br = BenchmarkResult::from_task_results(tasks);
+
+        let result = bench.to_report_result(&br).unwrap();
+
+        // Artifact should be created when svg_path is present
+        assert!(!result.artifacts.is_empty());
+        assert_eq!(result.artifacts[0].kind, "svg");
+    }
 }
