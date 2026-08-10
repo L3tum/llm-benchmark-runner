@@ -57,53 +57,52 @@ fn load_resume_state(existing_results: Option<&serde_json::Value>) -> ResumeStat
     let mut state = ResumeState::empty();
     let known_benchmarks = benchmarks::get_benchmark_names();
 
-    if let Some(existing) = existing_results {
-        if let Some(models) = existing.get("models").and_then(|v| v.as_object()) {
-            for (name, data) in models {
-                if let Some(completed) = data.get("benchmarks_completed").and_then(|v| v.as_array())
-                {
-                    let completed_list: Vec<String> = completed
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
-                    // Warn if any completed benchmark no longer exists in the registry
-                    for bench_name in &completed_list {
-                        if !known_benchmarks.contains(bench_name) {
-                            eprintln!(
-                                "Warning: resumed benchmark '{}' for model '{}' \
-                                 no longer exists in registry, skipping",
-                                bench_name, name
-                            );
-                        }
-                    }
-                    state
-                        .completed_benchmarks_per_model
-                        .insert(name.clone(), completed_list);
-                }
-                if let Some(failed) = data.get("benchmarks_failed").and_then(|v| v.as_array()) {
-                    state.failed_benchmarks_per_model.insert(
-                        name.clone(),
-                        failed
-                            .iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect(),
-                    );
-                }
-                // Deserialize the BenchmarkResult objects from the saved JSON.
-                let mut per_model_benchmarks: HashMap<String, BenchmarkResult> = HashMap::new();
-                if let Some(benchmark_data) = data.get("benchmarks").and_then(|v| v.as_object()) {
-                    for (bench_name, bench_result) in benchmark_data {
-                        if let Ok(result) =
-                            serde_json::from_value::<BenchmarkResult>(bench_result.clone())
-                        {
-                            per_model_benchmarks.insert(bench_name.clone(), result);
-                        }
+    if let Some(existing) = existing_results
+        && let Some(models) = existing.get("models").and_then(|v| v.as_object())
+    {
+        for (name, data) in models {
+            if let Some(completed) = data.get("benchmarks_completed").and_then(|v| v.as_array()) {
+                let completed_list: Vec<String> = completed
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                // Warn if any completed benchmark no longer exists in the registry
+                for bench_name in &completed_list {
+                    if !known_benchmarks.contains(bench_name) {
+                        eprintln!(
+                            "Warning: resumed benchmark '{}' for model '{}' \
+                             no longer exists in registry, skipping",
+                            bench_name, name
+                        );
                     }
                 }
                 state
-                    .all_models_results
-                    .insert(name.clone(), per_model_benchmarks);
+                    .completed_benchmarks_per_model
+                    .insert(name.clone(), completed_list);
             }
+            if let Some(failed) = data.get("benchmarks_failed").and_then(|v| v.as_array()) {
+                state.failed_benchmarks_per_model.insert(
+                    name.clone(),
+                    failed
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                );
+            }
+            // Deserialize the BenchmarkResult objects from the saved JSON.
+            let mut per_model_benchmarks: HashMap<String, BenchmarkResult> = HashMap::new();
+            if let Some(benchmark_data) = data.get("benchmarks").and_then(|v| v.as_object()) {
+                for (bench_name, bench_result) in benchmark_data {
+                    if let Ok(result) =
+                        serde_json::from_value::<BenchmarkResult>(bench_result.clone())
+                    {
+                        per_model_benchmarks.insert(bench_name.clone(), result);
+                    }
+                }
+            }
+            state
+                .all_models_results
+                .insert(name.clone(), per_model_benchmarks);
         }
     }
 
@@ -453,11 +452,11 @@ fn run_post_execute(
                 post_execute_results.insert(bench_name.clone(), post_result.clone());
                 if bench_name == "kld" {
                     // Extract raw JSON from the KLD post-execute result
-                    if let Ok(value) = serde_json::to_value(&post_result) {
-                        if let Some(map) = value.as_object() {
-                            for (k, v) in map {
-                                kld_pairwise.insert(k.clone(), v.clone());
-                            }
+                    if let Ok(value) = serde_json::to_value(&post_result)
+                        && let Some(map) = value.as_object()
+                    {
+                        for (k, v) in map {
+                            kld_pairwise.insert(k.clone(), v.clone());
                         }
                     }
                 }

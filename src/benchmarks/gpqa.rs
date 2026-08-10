@@ -1,5 +1,5 @@
-use crate::benchmarks::answer_classifier::{classify_wrong_answer, WrongAnswerClass};
 use crate::benchmarks::Benchmark;
+use crate::benchmarks::answer_classifier::{WrongAnswerClass, classify_wrong_answer};
 use crate::config::Model;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
@@ -331,26 +331,25 @@ impl Benchmark for GpqaBenchmark {
         }
 
         // Also try legacy format
-        if subject_rows.is_empty() {
-            if let Some(subjects) = raw.get("results_by_subject").and_then(|v| v.as_object()) {
-                for (subject, data) in subjects {
-                    if let Some(obj) = data.as_object() {
-                        let acc = obj.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let correct = obj.get("corr").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let wrong = obj.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let mut row_scores = BTreeMap::new();
-                        row_scores.insert(
-                            "accuracy".to_string(),
-                            Score::float(acc, ScoreUnit::Percent),
-                        );
-                        row_scores.insert(
-                            "correct".to_string(),
-                            Score::integer(correct, ScoreUnit::Count),
-                        );
-                        row_scores
-                            .insert("wrong".to_string(), Score::integer(wrong, ScoreUnit::Count));
-                        subject_rows.insert(subject.clone(), row_scores);
-                    }
+        if subject_rows.is_empty()
+            && let Some(subjects) = raw.get("results_by_subject").and_then(|v| v.as_object())
+        {
+            for (subject, data) in subjects {
+                if let Some(obj) = data.as_object() {
+                    let acc = obj.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let correct = obj.get("corr").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let wrong = obj.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let mut row_scores = BTreeMap::new();
+                    row_scores.insert(
+                        "accuracy".to_string(),
+                        Score::float(acc, ScoreUnit::Percent),
+                    );
+                    row_scores.insert(
+                        "correct".to_string(),
+                        Score::integer(correct, ScoreUnit::Count),
+                    );
+                    row_scores.insert("wrong".to_string(), Score::integer(wrong, ScoreUnit::Count));
+                    subject_rows.insert(subject.clone(), row_scores);
                 }
             }
         }
@@ -461,18 +460,16 @@ static RE_SEQUENCE: LazyLock<Regex> =
 
 fn extract_answer(text: &str) -> Option<char> {
     // Scan entire text for answer patterns, use the last match
-    let last = RE_ANSWER_IS.captures_iter(text).last();
-    if let Some(caps) = last {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().chars().next();
-        }
+    if let Some(caps) = RE_ANSWER_IS.captures_iter(text).last()
+        && let Some(m) = caps.get(1)
+    {
+        return m.as_str().chars().next();
     }
 
-    let last = RE_ANSWER_COLON.captures_iter(text).last();
-    if let Some(caps) = last {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().chars().next();
-        }
+    if let Some(caps) = RE_ANSWER_COLON.captures_iter(text).last()
+        && let Some(m) = caps.get(1)
+    {
+        return m.as_str().chars().next();
     }
 
     // Final fallback: find the last single letter from A-D that isn't part of a sequence.

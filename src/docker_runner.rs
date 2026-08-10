@@ -151,9 +151,9 @@ impl DockerRunner {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .with_context(|| {
-                "failed to inspect docker image; is Docker installed and available on PATH?"
-            })?;
+            .with_context(
+                || "failed to inspect docker image; is Docker installed and available on PATH?",
+            )?;
         Ok(output.success())
     }
 

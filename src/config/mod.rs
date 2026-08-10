@@ -147,90 +147,88 @@ pub fn attach_docker_config(
 
 // Helper functions for extracting values from benchmark config
 pub fn extract_usize(config: &yaml_serde::Value, key: &str) -> Option<usize> {
-    if let yaml_serde::Value::Mapping(map) = config {
-        if let Some(val) = map.get(yaml_serde::Value::String(key.to_string())) {
-            return val.as_f64().map(|v| v as usize);
-        }
+    if let yaml_serde::Value::Mapping(map) = config
+        && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
+    {
+        return val.as_f64().map(|v| v as usize);
     }
     None
 }
 
 pub fn extract_u64(config: &yaml_serde::Value, key: &str) -> Option<u64> {
-    if let yaml_serde::Value::Mapping(map) = config {
-        if let Some(val) = map.get(yaml_serde::Value::String(key.to_string())) {
-            return val.as_f64().map(|v| v as u64);
-        }
+    if let yaml_serde::Value::Mapping(map) = config
+        && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
+    {
+        return val.as_f64().map(|v| v as u64);
     }
     None
 }
 
 pub fn extract_string(config: &yaml_serde::Value, key: &str) -> Option<String> {
-    if let yaml_serde::Value::Mapping(map) = config {
-        if let Some(yaml_serde::Value::String(s)) =
+    if let yaml_serde::Value::Mapping(map) = config
+        && let Some(yaml_serde::Value::String(s)) =
             map.get(yaml_serde::Value::String(key.to_string()))
-        {
-            return Some(s.clone());
-        }
+    {
+        return Some(s.clone());
     }
     None
 }
 
 pub fn extract_string_vec(config: &yaml_serde::Value, key: &str) -> Option<Vec<String>> {
-    if let yaml_serde::Value::Mapping(map) = config {
-        if let Some(val) = map.get(yaml_serde::Value::String(key.to_string())) {
-            // Try as sequence first
-            if let yaml_serde::Value::Sequence(arr) = val {
-                return Some(
-                    arr.iter()
-                        .filter_map(|v| {
-                            if let yaml_serde::Value::String(s) = v {
-                                Some(s.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                );
+    if let yaml_serde::Value::Mapping(map) = config
+        && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
+    {
+        // Try as sequence first
+        if let yaml_serde::Value::Sequence(arr) = val {
+            return Some(
+                arr.iter()
+                    .filter_map(|v| {
+                        if let yaml_serde::Value::String(s) = v {
+                            Some(s.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        // Try as comma-separated string
+        if let yaml_serde::Value::String(s) = val {
+            if s.is_empty() {
+                return None;
             }
-            // Try as comma-separated string
-            if let yaml_serde::Value::String(s) = val {
-                if s.is_empty() {
-                    return None;
-                }
-                return Some(s.split(',').map(|s| s.trim().to_string()).collect());
-            }
+            return Some(s.split(',').map(|s| s.trim().to_string()).collect());
         }
     }
     None
 }
 
 pub fn extract_bool(config: &yaml_serde::Value, key: &str) -> Option<bool> {
-    if let yaml_serde::Value::Mapping(map) = config {
-        if let Some(val) = map.get(yaml_serde::Value::String(key.to_string())) {
-            // yaml_serde may represent booleans as strings (case-insensitive)
-            if let yaml_serde::Value::Bool(b) = val {
-                return Some(*b);
-            }
-            if let yaml_serde::Value::String(s) = val {
-                let lower = s.trim().to_lowercase();
-                return Some(matches!(lower.as_str(), "true" | "yes" | "1" | "on"));
-            }
-            // Try number
-            if let Some(n) = val.as_f64() {
-                return Some(n != 0.0);
-            }
+    if let yaml_serde::Value::Mapping(map) = config
+        && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
+    {
+        // yaml_serde may represent booleans as strings (case-insensitive)
+        if let yaml_serde::Value::Bool(b) = val {
+            return Some(*b);
+        }
+        if let yaml_serde::Value::String(s) = val {
+            let lower = s.trim().to_lowercase();
+            return Some(matches!(lower.as_str(), "true" | "yes" | "1" | "on"));
+        }
+        // Try number
+        if let Some(n) = val.as_f64() {
+            return Some(n != 0.0);
         }
     }
     None
 }
 
 pub fn extract_docker_config(config: &yaml_serde::Value) -> DockerConfig {
-    if let yaml_serde::Value::Mapping(map) = config {
-        if let Some(docker_val) = map.get(yaml_serde::Value::String("__docker".to_string())) {
-            if let Ok(dc) = yaml_serde::from_value(docker_val.clone()) {
-                return dc;
-            }
-        }
+    if let yaml_serde::Value::Mapping(map) = config
+        && let Some(docker_val) = map.get(yaml_serde::Value::String("__docker".to_string()))
+        && let Ok(dc) = yaml_serde::from_value(docker_val.clone())
+    {
+        return dc;
     }
     DockerConfig::default()
 }

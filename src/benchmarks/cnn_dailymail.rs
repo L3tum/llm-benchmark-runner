@@ -49,8 +49,7 @@ fn load_cnn_dailymail() -> Vec<CnnDmItem> {
         .join("llm-benchmark-runner")
         .join("cnn_dailymail");
     let path = cache_dir.join("cnn_dailymail.json");
-    let url =
-        "https://huggingface.co/datasets/abisee/cnn_dailymail/resolve/main/3.0.0/test-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/abisee/cnn_dailymail/resolve/main/3.0.0/test-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached CNN/DM");
@@ -127,8 +126,7 @@ impl Benchmark for CnnDailyMailBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a summarisation expert. Given a news article, write a few-sentence summary (3-5 sentences) that captures the key points. Do not include any information not present in the article.";
+        let system_prompt = "You are a summarisation expert. Given a news article, write a few-sentence summary (3-5 sentences) that captures the key points. Do not include any information not present in the article.";
 
         let user_prompt = "Article: {article}\nSummary:";
         let prompt = user_prompt.replace("{article}", &item.article);

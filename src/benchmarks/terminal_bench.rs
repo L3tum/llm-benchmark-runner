@@ -314,8 +314,7 @@ fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
     std::fs::create_dir_all(&tasks_dir)?;
 
     // Fetch dataset.toml for task list
-    let dataset_url =
-        "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/main/tasks/dataset.toml";
+    let dataset_url = "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/main/tasks/dataset.toml";
     let dataset_bytes =
         crate::download::download_with_retry_bytes(dataset_url, 3, 30, "llm-benchmark-runner")?;
     let dataset_content = String::from_utf8_lossy(&dataset_bytes).to_string();
@@ -661,23 +660,23 @@ Always provide exactly one shell command per response, wrapped in a tool call to
         // Execute tool calls and feed results back into history
         let mut executed_any = false;
         for tool_call in &tool_calls {
-            if tool_call.name == "shell_exec" {
-                if let Some(cmd) = tool_call.arguments.get("command").and_then(|v| v.as_str()) {
-                    if cmd.is_empty() {
-                        continue;
-                    }
-                    executed_any = true;
-
-                    // Execute command in container
-                    let output = match DockerRunner::exec(&container, cmd) {
-                        Ok(out) => out,
-                        Err(e) => format!("Error: {}", e),
-                    };
-
-                    // Truncate long outputs and append to client history
-                    let truncated = output.chars().take(4000).collect::<String>();
-                    tracker.append_tool_result(&tool_call.id, &truncated);
+            if tool_call.name == "shell_exec"
+                && let Some(cmd) = tool_call.arguments.get("command").and_then(|v| v.as_str())
+            {
+                if cmd.is_empty() {
+                    continue;
                 }
+                executed_any = true;
+
+                // Execute command in container
+                let output = match DockerRunner::exec(&container, cmd) {
+                    Ok(out) => out,
+                    Err(e) => format!("Error: {}", e),
+                };
+
+                // Truncate long outputs and append to client history
+                let truncated = output.chars().take(4000).collect::<String>();
+                tracker.append_tool_result(&tool_call.id, &truncated);
             }
         }
 

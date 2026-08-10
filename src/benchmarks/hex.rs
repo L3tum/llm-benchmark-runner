@@ -149,10 +149,10 @@ fn load_config(state: &mut HexState, config: &yaml_serde::Value) {
 
     state.instances = build_instances(&text_list);
 
-    if let Some(n) = num_samples {
-        if n < state.instances.len() {
-            state.instances.truncate(n);
-        }
+    if let Some(n) = num_samples
+        && n < state.instances.len()
+    {
+        state.instances.truncate(n);
     }
     state.current_idx = 0;
 }
@@ -197,11 +197,17 @@ impl Benchmark for HexBenchmark {
 
         let (prompt, expected) = match instance.direction {
             HexDirection::Encode => (
-                format!("Convert this text to hex encoding: '{}'\nReturn only the hex string (lowercase, no spaces).", instance.plaintext),
+                format!(
+                    "Convert this text to hex encoding: '{}'\nReturn only the hex string (lowercase, no spaces).",
+                    instance.plaintext
+                ),
                 instance.hex_encoded.clone(),
             ),
             HexDirection::Decode => (
-                format!("Convert this hex string to text: '{}'\nReturn only the decoded text.", instance.hex_encoded),
+                format!(
+                    "Convert this hex string to text: '{}'\nReturn only the decoded text.",
+                    instance.hex_encoded
+                ),
                 instance.plaintext.clone(),
             ),
         };

@@ -1,7 +1,7 @@
 [package]
 name = "llm-benchmark-runner"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Benchmark runner for LLM models - MMLU-Pro, KLD, etc."
 license = "MIT"
 
@@ -31,6 +31,7 @@ arrow = "54"    # parquet dependency for record batch reading
 slug = "0.1"
 ctrlc = "=3.4.4"
 tempfile = "3.19"  # for temporary directories in multipl_e and swe_bench Docker evaluation
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["signal"] }

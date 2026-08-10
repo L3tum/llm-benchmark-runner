@@ -289,11 +289,11 @@ impl Client {
             16_000,
         );
         // Merge model params last so they take final precedence over everything else
-        if let Some(params) = &self.model_params {
-            if let Some(req_obj) = req.as_object_mut() {
-                for (k, v) in params {
-                    req_obj.insert(k.clone(), v.clone());
-                }
+        if let Some(params) = &self.model_params
+            && let Some(req_obj) = req.as_object_mut()
+        {
+            for (k, v) in params {
+                req_obj.insert(k.clone(), v.clone());
             }
         }
         let response = self.send_chat_request(req)?;
@@ -334,30 +334,30 @@ impl Client {
             req_obj.insert("top_logprobs".to_string(), serde_json::json!(10));
         }
         // Merge model params last so they take final precedence (overrides max_tokens, logprobs, top_logprobs, etc.)
-        if let Some(params) = &self.model_params {
-            if let Some(req_obj) = req.as_object_mut() {
-                for (k, v) in params {
-                    req_obj.insert(k.clone(), v.clone());
-                }
+        if let Some(params) = &self.model_params
+            && let Some(req_obj) = req.as_object_mut()
+        {
+            for (k, v) in params {
+                req_obj.insert(k.clone(), v.clone());
             }
         }
         let response = self.send_chat_request(req)?;
 
         let message = &response.choices[0].message;
         let (output_tokens, thinking_tokens) = token_usage_from_response(&response, message);
-        if let Some(logprobs) = &response.choices[0].logprobs {
-            if let Some(content) = &logprobs.content {
-                // Aggregate logprobs from ALL tokens in the response, not just the first.
-                // The KLD benchmark needs the full sequence to compute KL divergence correctly.
-                let all_logprobs: Vec<LogprobEntry> = content
-                    .iter()
-                    .flat_map(|t| t.top_logprobs.iter().cloned())
-                    .collect();
-                if all_logprobs.is_empty() {
-                    return Err(anyhow::anyhow!("No logprobs"));
-                }
-                return Ok((all_logprobs, output_tokens, thinking_tokens));
+        if let Some(logprobs) = &response.choices[0].logprobs
+            && let Some(content) = &logprobs.content
+        {
+            // Aggregate logprobs from ALL tokens in the response, not just the first.
+            // The KLD benchmark needs the full sequence to compute KL divergence correctly.
+            let all_logprobs: Vec<LogprobEntry> = content
+                .iter()
+                .flat_map(|t| t.top_logprobs.iter().cloned())
+                .collect();
+            if all_logprobs.is_empty() {
+                return Err(anyhow::anyhow!("No logprobs"));
             }
+            return Ok((all_logprobs, output_tokens, thinking_tokens));
         }
         Err(anyhow::anyhow!("No logprobs"))
     }
@@ -403,19 +403,19 @@ impl Client {
             req_obj.insert("tools".to_string(), serde_json::json!(tools));
         }
         // Merge model params last so they take final precedence
-        if let Some(params) = &self.model_params {
-            if let Some(req_obj) = req.as_object_mut() {
-                for (k, v) in params {
-                    req_obj.insert(k.clone(), v.clone());
-                }
+        if let Some(params) = &self.model_params
+            && let Some(req_obj) = req.as_object_mut()
+        {
+            for (k, v) in params {
+                req_obj.insert(k.clone(), v.clone());
             }
         }
         // Override with caller-provided model params
-        if let Some(params) = model_params {
-            if let Some(req_obj) = req.as_object_mut() {
-                for (k, v) in params {
-                    req_obj.insert(k.clone(), v.clone());
-                }
+        if let Some(params) = model_params
+            && let Some(req_obj) = req.as_object_mut()
+        {
+            for (k, v) in params {
+                req_obj.insert(k.clone(), v.clone());
             }
         }
         let response = self.send_chat_request(req)?;

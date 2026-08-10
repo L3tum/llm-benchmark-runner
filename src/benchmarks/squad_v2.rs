@@ -54,8 +54,7 @@ fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
         .join("llm-benchmark-runner")
         .join("squad_v2");
     let path = cache_dir.join("SQuAD2.0.json");
-    let url =
-        "https://huggingface.co/datasets/rajpurkar/squad_v2/resolve/main/squad_v2/validation-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/rajpurkar/squad_v2/resolve/main/squad_v2/validation-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;
@@ -152,8 +151,7 @@ impl Benchmark for SquadV2Benchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a reading comprehension assistant. Answer the question using ONLY the provided context. If the answer cannot be found in the context, respond with 'no answer'.";
+        let system_prompt = "You are a reading comprehension assistant. Answer the question using ONLY the provided context. If the answer cannot be found in the context, respond with 'no answer'.";
 
         let user_prompt = "Context: {context}\nQuestion: {question}\nAnswer:";
         let prompt = user_prompt
@@ -355,8 +353,11 @@ impl Benchmark for SquadV2Benchmark {
                 level: "info".to_string(),
                 message: format!(
                     "SQuAD 2.0: EM {:.1}%, F1 {:.1}% (answerable), unanswerable accuracy {:.1}% ({}/{})",
-                    em_score * 100.0, f1_score * 100.0, unanswerable_correct as f64 / unanswerable_total.max(1) as f64 * 100.0,
-                    unanswerable_correct, unanswerable_total
+                    em_score * 100.0,
+                    f1_score * 100.0,
+                    unanswerable_correct as f64 / unanswerable_total.max(1) as f64 * 100.0,
+                    unanswerable_correct,
+                    unanswerable_total
                 ),
             }],
             raw: raw.clone(),

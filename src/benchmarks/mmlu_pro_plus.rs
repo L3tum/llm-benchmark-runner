@@ -48,8 +48,7 @@ fn load_mmlu_pro_plus() -> Vec<MmluProPlusItem> {
         .join("llm-benchmark-runner")
         .join("mmlu_pro_plus");
     let path = cache_dir.join("test.json");
-    let url =
-        "https://huggingface.co/datasets/saeidasgari/mmlu-pro-plus/resolve/main/data/test-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/saeidasgari/mmlu-pro-plus/resolve/main/data/test-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached MMLU-Pro+");

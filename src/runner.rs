@@ -311,13 +311,12 @@ pub fn wait_for_health(client: &Client) -> bool {
 }
 pub fn stop_model(cmd_stop: &Option<String>, mut process: Child) {
     let mut stopped = false;
-    if let Some(cmd) = cmd_stop {
-        if let Ok(output) = Command::new("/bin/bash").arg("-c").arg(cmd).output() {
-            if output.status.success() {
-                stopped = true;
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
+    if let Some(cmd) = cmd_stop
+        && let Ok(output) = Command::new("/bin/bash").arg("-c").arg(cmd).output()
+        && output.status.success()
+    {
+        stopped = true;
+        std::thread::sleep(Duration::from_secs(1));
     }
     let pid = process.id();
     if !stopped {

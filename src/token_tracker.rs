@@ -120,12 +120,11 @@ impl TokenTracker {
 
         // Check type compatibility for each provided argument
         for (key, value) in args {
-            if let Some(prop_schema) = params.get(key) {
-                if let Some(expected_type) = prop_schema.get("type").and_then(|t| t.as_str()) {
-                    if !Self::type_matches(expected_type, value) {
-                        return false;
-                    }
-                }
+            if let Some(prop_schema) = params.get(key)
+                && let Some(expected_type) = prop_schema.get("type").and_then(|t| t.as_str())
+                && !Self::type_matches(expected_type, value)
+            {
+                return false;
             }
         }
 

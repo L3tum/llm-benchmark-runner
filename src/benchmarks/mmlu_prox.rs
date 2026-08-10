@@ -170,8 +170,7 @@ impl Benchmark for MmluProxBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a multilingual multiple-choice question expert. Select the single correct answer from the options. Respond with only the letter.";
+        let system_prompt = "You are a multilingual multiple-choice question expert. Select the single correct answer from the options. Respond with only the letter.";
 
         let user_prompt = r#"Question: What is the capital of France?
 A. Paris

@@ -174,10 +174,10 @@ impl Benchmark for FictionalLanguageBenchmark {
         let mut correct = 0;
 
         for (i, (_test, expected)) in instance.tests.iter().enumerate() {
-            if let Some(response) = responses.get(i) {
-                if fuzzy_match(response.trim(), expected) {
-                    correct += 1;
-                }
+            if let Some(response) = responses.get(i)
+                && fuzzy_match(response.trim(), expected)
+            {
+                correct += 1;
             }
         }
 

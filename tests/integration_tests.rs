@@ -314,6 +314,9 @@ fn registry_contains_all_expected_benchmarks() {
         "bullshitbench",
         "linux_kernel_security",
         "truthful_qa_gen",
+        "maze_eval",
+        "medqa",
+        "sql_benchmark",
     ];
     for name in expected {
         assert!(

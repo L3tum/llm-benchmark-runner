@@ -392,19 +392,18 @@ impl BenchmarkResult {
         if let (Some(total), Some(correct)) = (
             self.raw.get("total_tasks").and_then(|v| v.as_i64()),
             self.raw.get("passed_tasks").and_then(|v| v.as_i64()),
-        ) {
-            if let Some(ScoreValue::Float(acc)) = self.scores.get("accuracy").map(|s| &s.value) {
-                let expected = if total > 0 {
-                    correct as f64 / total as f64 * 100.0
-                } else {
-                    0.0
-                };
-                let actual = *acc;
-                debug_assert!(
-                    (actual - expected).abs() < 1e-6,
-                    "raw ({expected:.2}%) does not match typed accuracy ({actual:.2}%)"
-                );
-            }
+        ) && let Some(ScoreValue::Float(acc)) = self.scores.get("accuracy").map(|s| &s.value)
+        {
+            let expected = if total > 0 {
+                correct as f64 / total as f64 * 100.0
+            } else {
+                0.0
+            };
+            let actual = *acc;
+            debug_assert!(
+                (actual - expected).abs() < 1e-6,
+                "raw ({expected:.2}%) does not match typed accuracy ({actual:.2}%)"
+            );
         }
     }
 
@@ -672,7 +671,7 @@ pub fn truncate(value: &str, max_chars: usize) -> String {
 /// and main.rs to stop model processes.
 #[cfg(unix)]
 pub fn graceful_kill_process(pid: u32) {
-    use nix::sys::signal::{kill as nix_kill, Signal};
+    use nix::sys::signal::{Signal, kill as nix_kill};
     use nix::unistd::Pid;
 
     let pid_raw = Pid::from_raw(pid as i32);
@@ -883,9 +882,13 @@ mod from_task_results_tests {
         );
         // Without the env var it no-ops; with it, consistent data does not panic.
         r.assert_scores_match_raw();
-        std::env::set_var("LLM_BENCH_DUAL_ASSERT", "1");
+        unsafe {
+            std::env::set_var("LLM_BENCH_DUAL_ASSERT", "1");
+        }
         r.assert_scores_match_raw(); // should not panic
-        std::env::remove_var("LLM_BENCH_DUAL_ASSERT");
+        unsafe {
+            std::env::remove_var("LLM_BENCH_DUAL_ASSERT");
+        }
     }
 }
 
@@ -909,9 +912,11 @@ mod testname_tests {
     fn testname_rejects_spaces() {
         let result = TestName::new("hello world");
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .contains("TestName must be alphanumeric"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("TestName must be alphanumeric")
+        );
     }
 
     #[test]

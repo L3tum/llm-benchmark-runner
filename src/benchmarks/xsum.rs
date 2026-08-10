@@ -52,8 +52,7 @@ fn load_xsum_dataset() -> Result<Vec<XSumItem>> {
         .join("llm-benchmark-runner")
         .join("xsum");
     let path = cache_dir.join("XSum.json");
-    let url =
-        "https://huggingface.co/datasets/EdinburghNLP/xsum/resolve/main/data/test-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/EdinburghNLP/xsum/resolve/main/data/test-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;
@@ -126,8 +125,7 @@ impl Benchmark for XSumBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a summarisation expert. Given an article, write a single-sentence summary that captures the main point. Do not include any information not present in the article.";
+        let system_prompt = "You are a summarisation expert. Given an article, write a single-sentence summary that captures the main point. Do not include any information not present in the article.";
 
         let user_prompt = "Article: {article}\nSummary:";
         let prompt = user_prompt.replace("{article}", &item.document);

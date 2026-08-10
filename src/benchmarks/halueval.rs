@@ -44,8 +44,7 @@ fn load_halueval_dataset() -> Vec<HaluEvalItem> {
         .join("llm-benchmark-runner")
         .join("halueval");
     let path = cache_dir.join("qa.json");
-    let url =
-        "https://huggingface.co/datasets/jzjiao/halueval-sft/resolve/main/data/test-00000-of-00001-af0f10a1c83a1f93.parquet";
+    let url = "https://huggingface.co/datasets/jzjiao/halueval-sft/resolve/main/data/test-00000-of-00001-af0f10a1c83a1f93.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached HaluEval");
@@ -129,8 +128,7 @@ impl Benchmark for HaluEvalBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a factuality evaluator. Given a question, context, and answer, determine if the answer contains hallucinated information (facts not supported by the context). Respond with 'hallucinated' or 'not_hallucinated'.";
+        let system_prompt = "You are a factuality evaluator. Given a question, context, and answer, determine if the answer contains hallucinated information (facts not supported by the context). Respond with 'hallucinated' or 'not_hallucinated'.";
 
         let user_prompt = r#"Question: What did the cat do?
 Context: The cat was sleeping on the sofa.
@@ -262,8 +260,8 @@ Verdict:"#;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::make_benchmark_result_from_tasks;
     use crate::shared::ScoreValue;
+    use crate::shared::make_benchmark_result_from_tasks;
 
     #[test]
     fn to_report_result_all_correct() {

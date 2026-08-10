@@ -3,7 +3,7 @@ use crate::config::Model;
 use crate::docker_runner::{DockerMount, DockerRunConfig, DockerRunner};
 use crate::download::download_with_retry_bytes;
 use crate::shared::{
-    fence_prompt_value, BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, fence_prompt_value,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};

@@ -2,7 +2,7 @@ use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_with_retry_bytes;
 use crate::shared::{
-    fence_prompt_value, BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, fence_prompt_value,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
@@ -197,8 +197,7 @@ impl Benchmark for PopQABenchmark {
             ));
         }
 
-        let system_prompt =
-            "You are a knowledgeable assistant. Answer each question with a single entity (person, place, organization, thing, etc.) or a short factual phrase. Be concise.";
+        let system_prompt = "You are a knowledgeable assistant. Answer each question with a single entity (person, place, organization, thing, etc.) or a short factual phrase. Be concise.";
 
         let user_prompt = r#"Question: Who directed the movie The Matrix?
 Answer: The Wachowskis

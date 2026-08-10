@@ -102,8 +102,7 @@ impl Default for MbppPlusBenchmark {
 const HUMANEVAL_PLUS_URL: &str = "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz";
 const MBPP_PLUS_URL: &str =
     "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz";
-const HUMAN_EVAL_URL: &str =
-    "https://raw.githubusercontent.com/openai/human-eval/6d43fb980f9fee3c892a914eda09951f772ad10d/data/HumanEval.jsonl.gz";
+const HUMAN_EVAL_URL: &str = "https://raw.githubusercontent.com/openai/human-eval/6d43fb980f9fee3c892a914eda09951f772ad10d/data/HumanEval.jsonl.gz";
 // Python image used to run coding-eval harnesses in a sandboxed container.
 const DEFAULT_DOCKER_IMAGE: &str = "python:3.12";
 

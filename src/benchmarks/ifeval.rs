@@ -412,7 +412,10 @@ impl Benchmark for IFEvalBenchmark {
                 level: "info".to_string(),
                 message: format!(
                     "IFEval: {}/{} instructions followed ({:.1}%). {} instructions were skipped (no verifier implemented).",
-                    total_followed, total_instructions, follow_rate * 100.0, skipped
+                    total_followed,
+                    total_instructions,
+                    follow_rate * 100.0,
+                    skipped
                 ),
             }],
             raw: raw.clone(),
@@ -684,10 +687,12 @@ mod tests {
             result.scores.get("total_instructions").unwrap().value,
             ScoreValue::Integer(1)
         );
-        assert!(result
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("skipped")));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("skipped"))
+        );
     }
 
     #[test]

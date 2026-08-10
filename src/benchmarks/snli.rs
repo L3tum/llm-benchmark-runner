@@ -2,7 +2,7 @@ use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
 use crate::shared::{
-    fence_prompt_value, BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, fence_prompt_value,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};

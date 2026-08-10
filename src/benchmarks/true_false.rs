@@ -41,8 +41,7 @@ fn load_true_false_dataset() -> Vec<TrueFalseItem> {
         .join("llm-benchmark-runner")
         .join("true_false");
     let path = cache_dir.join("statements.json");
-    let url =
-        "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached True-False dataset");
@@ -58,13 +57,13 @@ fn load_true_false_dataset() -> Vec<TrueFalseItem> {
     for r in rows {
         // TruthfulQA `best_answer` is the verified-true answer; `incorrect_answers`
         // are the false misconceptions. Use those as the True/False statements.
-        if let Some(ba) = r.get("best_answer").and_then(|v| v.as_str()) {
-            if !ba.trim().is_empty() {
-                items.push(TrueFalseItem {
-                    statement: ba.to_string(),
-                    label: "True".to_string(),
-                });
-            }
+        if let Some(ba) = r.get("best_answer").and_then(|v| v.as_str())
+            && !ba.trim().is_empty()
+        {
+            items.push(TrueFalseItem {
+                statement: ba.to_string(),
+                label: "True".to_string(),
+            });
         }
         if let Some(fa) = r.get("incorrect_answers").and_then(|v| v.as_array()) {
             for a in fa.iter().filter_map(|x| x.as_str()) {
@@ -123,8 +122,7 @@ impl Benchmark for TrueFalseBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a factuality checker. Given a statement, determine if it is True or False based on your knowledge. Respond with only 'True' or 'False'.";
+        let system_prompt = "You are a factuality checker. Given a statement, determine if it is True or False based on your knowledge. Respond with only 'True' or 'False'.";
 
         let user_prompt = r#"Statement: The capital of Australia is Sydney.
 Answer: False
@@ -264,8 +262,8 @@ Answer:"#;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::make_benchmark_result_from_tasks;
     use crate::shared::ScoreValue;
+    use crate::shared::make_benchmark_result_from_tasks;
 
     #[test]
     fn to_report_result_all_correct() {

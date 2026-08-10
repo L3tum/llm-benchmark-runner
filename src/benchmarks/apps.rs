@@ -119,8 +119,7 @@ struct AppsSolution {
 
 const APPS_HF_DATASET: &str = "codeparrot/apps";
 
-const SYSTEM_PROMPT: &str =
-    "You are a coding assistant. Write Python code to solve the problem. Output your code in a ```python code block.";
+const SYSTEM_PROMPT: &str = "You are a coding assistant. Write Python code to solve the problem. Output your code in a ```python code block.";
 
 fn load_apps_dataset(config: &AppsConfig) -> Result<Vec<AppsInstance>> {
     let cache_dir = dirs::cache_dir()
@@ -448,34 +447,33 @@ impl Benchmark for AppsBenchmark {
 
         for tr in task_results {
             let task_id = &tr.task_id;
-            if let Some(solution) = solutions.get(task_id) {
-                if let Some(instance) = instances.get(solution.task_idx) {
-                    let mut problem = serde_json::Map::new();
-                    problem.insert("task_id".to_string(), JsonValue::String(task_id.clone()));
-                    problem.insert(
-                        "solution_code".to_string(),
-                        JsonValue::String(solution.code.clone()),
-                    );
-                    problem.insert(
-                        "is_call_based".to_string(),
-                        JsonValue::Bool(solution.is_call_based),
-                    );
-                    if solution.is_call_based && !instance.test.is_empty() {
-                        problem
-                            .insert("test".to_string(), JsonValue::String(instance.test.clone()));
-                    }
-                    if !solution.is_call_based && !instance.input_text.is_empty() {
-                        problem.insert(
-                            "input".to_string(),
-                            JsonValue::String(instance.input_text.clone()),
-                        );
-                        problem.insert(
-                            "expected_output".to_string(),
-                            JsonValue::String(instance.expected_output.clone()),
-                        );
-                    }
-                    problems.push(problem);
+            if let Some(solution) = solutions.get(task_id)
+                && let Some(instance) = instances.get(solution.task_idx)
+            {
+                let mut problem = serde_json::Map::new();
+                problem.insert("task_id".to_string(), JsonValue::String(task_id.clone()));
+                problem.insert(
+                    "solution_code".to_string(),
+                    JsonValue::String(solution.code.clone()),
+                );
+                problem.insert(
+                    "is_call_based".to_string(),
+                    JsonValue::Bool(solution.is_call_based),
+                );
+                if solution.is_call_based && !instance.test.is_empty() {
+                    problem.insert("test".to_string(), JsonValue::String(instance.test.clone()));
                 }
+                if !solution.is_call_based && !instance.input_text.is_empty() {
+                    problem.insert(
+                        "input".to_string(),
+                        JsonValue::String(instance.input_text.clone()),
+                    );
+                    problem.insert(
+                        "expected_output".to_string(),
+                        JsonValue::String(instance.expected_output.clone()),
+                    );
+                }
+                problems.push(problem);
             }
         }
 

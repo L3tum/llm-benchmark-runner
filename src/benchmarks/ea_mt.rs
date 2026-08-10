@@ -167,8 +167,7 @@ impl Benchmark for EAMTBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a translation expert. Translate the given sentence into the target language. Pay special attention to named entities — translate them correctly if appropriate.";
+        let system_prompt = "You are a translation expert. Translate the given sentence into the target language. Pay special attention to named entities — translate them correctly if appropriate.";
 
         let user_prompt = "Translate from {source_language} to {target_language}:\n\nSource: {sentence}\nTranslation:";
         let prompt = user_prompt

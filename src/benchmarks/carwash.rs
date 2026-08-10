@@ -161,8 +161,8 @@ impl Benchmark for CarwashBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::make_benchmark_result_from_tasks;
     use crate::shared::ScoreValue;
+    use crate::shared::make_benchmark_result_from_tasks;
 
     #[test]
     fn to_report_result_pass_with_tokens() {

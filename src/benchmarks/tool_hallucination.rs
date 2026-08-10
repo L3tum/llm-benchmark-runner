@@ -467,8 +467,7 @@ impl Benchmark for ToolHallucinationBenchmark {
 
         let user_prompt = format!(
             "You have access to the following {} tools. Call each of them in order and report the success or failure of every single tool call.\n\n{}",
-            case.num_tools,
-            tools_list
+            case.num_tools, tools_list
         );
 
         let response = tracker.chat_completion(&model.model_name, system_prompt, &user_prompt)?;
@@ -779,17 +778,21 @@ mod tests {
 
         let result = bench.to_report_result(&br).unwrap();
 
-        assert!(result
-            .diagnostics
-            .first()
-            .unwrap()
-            .message
-            .contains("Case 1"));
-        assert!(result
-            .diagnostics
-            .first()
-            .unwrap()
-            .message
-            .contains("2 tools"));
+        assert!(
+            result
+                .diagnostics
+                .first()
+                .unwrap()
+                .message
+                .contains("Case 1")
+        );
+        assert!(
+            result
+                .diagnostics
+                .first()
+                .unwrap()
+                .message
+                .contains("2 tools")
+        );
     }
 }

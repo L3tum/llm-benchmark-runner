@@ -767,16 +767,30 @@ fn building_prompt(key: &str) -> Option<&'static str> {
     match normalize_building_key(key).as_str() {
         "castle" => Some(DEFAULT_BUILD),
         "dragon" => Some(DRAGON_BUILD),
-        "airship" | "steampunk_airship" => Some("A steampunk airship with a wooden hull, large brass propellers on each side, a balloon made of patchwork fabric above the deck, hanging ropes and ladders, and a glass-enclosed bridge at the front"),
-        "aircraft_carrier" | "flying_aircraft_carrier" | "carrier" => Some("A flying aircraft carrier with a flat deck on top, control tower, planes parked on deck, massive jet engines underneath keeping it aloft, and radar dishes"),
+        "airship" | "steampunk_airship" => Some(
+            "A steampunk airship with a wooden hull, large brass propellers on each side, a balloon made of patchwork fabric above the deck, hanging ropes and ladders, and a glass-enclosed bridge at the front",
+        ),
+        "aircraft_carrier" | "flying_aircraft_carrier" | "carrier" => Some(
+            "A flying aircraft carrier with a flat deck on top, control tower, planes parked on deck, massive jet engines underneath keeping it aloft, and radar dishes",
+        ),
         "train" | "steam_locomotive" | "locomotive" => Some("A steam locomotive"),
         "skyscraper" => Some("A skyscraper"),
-        "treehouse" | "treehouse_village" => Some("A treehouse village: three large treehouses in adjacent trees connected by rope bridges, each house with different architecture (one rustic, one elvish with curved lines, one modern with clean angles), rope ladders down, and lanterns hanging from branches"),
+        "treehouse" | "treehouse_village" => Some(
+            "A treehouse village: three large treehouses in adjacent trees connected by rope bridges, each house with different architecture (one rustic, one elvish with curved lines, one modern with clean angles), rope ladders down, and lanterns hanging from branches",
+        ),
         "cottage" | "cozy_cottage" => Some("A cozy cottage"),
-        "world_tree" | "massive_world_tree" => Some("A massive world tree: an enormous trunk with roots visible above ground forming archways, multiple levels of thick branches like platforms, glowing fruit hanging from smaller branches, and vines draping down"),
-        "floating_island" | "floating_island_ecosystem" => Some("A floating island ecosystem: a chunk of earth suspended in air with waterfalls pouring off multiple edges, a small forest on top, exposed roots and rocks hanging underneath, and smaller floating rocks nearby connected by ancient chain bridges"),
-        "shipwreck" | "underwater_shipwreck" => Some("An underwater shipwreck: a wooden galleon on its side on the ocean floor, holes in the hull, coral and seaweed growing on it, treasure chests spilling gold, and fish swimming around"),
-        "phoenix" => Some("A phoenix rising from flames: wings fully spread upward, tail feathers flowing down like fire, head raised to the sky, made of red, orange, and gold blocks with glowstone accents"),
+        "world_tree" | "massive_world_tree" => Some(
+            "A massive world tree: an enormous trunk with roots visible above ground forming archways, multiple levels of thick branches like platforms, glowing fruit hanging from smaller branches, and vines draping down",
+        ),
+        "floating_island" | "floating_island_ecosystem" => Some(
+            "A floating island ecosystem: a chunk of earth suspended in air with waterfalls pouring off multiple edges, a small forest on top, exposed roots and rocks hanging underneath, and smaller floating rocks nearby connected by ancient chain bridges",
+        ),
+        "shipwreck" | "underwater_shipwreck" => Some(
+            "An underwater shipwreck: a wooden galleon on its side on the ocean floor, holes in the hull, coral and seaweed growing on it, treasure chests spilling gold, and fish swimming around",
+        ),
+        "phoenix" => Some(
+            "A phoenix rising from flames: wings fully spread upward, tail feathers flowing down like fire, head raised to the sky, made of red, orange, and gold blocks with glowstone accents",
+        ),
         "knight" | "knight_in_armor" => Some("A knight in armor"),
         _ => None,
     }
@@ -826,10 +840,10 @@ fn extract_json_response(response: &str) -> String {
         }
     }
 
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if start <= end {
-            return trimmed[start..=end].trim().to_string();
-        }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start <= end
+    {
+        return trimmed[start..=end].trim().to_string();
     }
 
     trimmed.to_string()
@@ -959,13 +973,15 @@ mod tests {
         let result = bench.to_report_result(&br).unwrap();
 
         // valid_json should be false since not all buildings passed
-        assert!(!result
-            .scores
-            .get("valid_json")
-            .unwrap()
-            .value
-            .display()
-            .contains("✓"));
+        assert!(
+            !result
+                .scores
+                .get("valid_json")
+                .unwrap()
+                .value
+                .display()
+                .contains("✓")
+        );
         assert_eq!(
             result.scores.get("valid_buildings").unwrap().value,
             crate::shared::ScoreValue::Integer(1)

@@ -281,26 +281,25 @@ impl Benchmark for Math500Benchmark {
         }
 
         // Also try legacy format
-        if subject_rows.is_empty() {
-            if let Some(subjects) = raw.get("results_by_subject").and_then(|v| v.as_object()) {
-                for (subject, data) in subjects {
-                    if let Some(obj) = data.as_object() {
-                        let acc = obj.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let correct = obj.get("corr").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let wrong = obj.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let mut row_scores = BTreeMap::new();
-                        row_scores.insert(
-                            "accuracy".to_string(),
-                            Score::float(acc, ScoreUnit::Percent),
-                        );
-                        row_scores.insert(
-                            "correct".to_string(),
-                            Score::integer(correct, ScoreUnit::Count),
-                        );
-                        row_scores
-                            .insert("wrong".to_string(), Score::integer(wrong, ScoreUnit::Count));
-                        subject_rows.insert(subject.clone(), row_scores);
-                    }
+        if subject_rows.is_empty()
+            && let Some(subjects) = raw.get("results_by_subject").and_then(|v| v.as_object())
+        {
+            for (subject, data) in subjects {
+                if let Some(obj) = data.as_object() {
+                    let acc = obj.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let correct = obj.get("corr").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let wrong = obj.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let mut row_scores = BTreeMap::new();
+                    row_scores.insert(
+                        "accuracy".to_string(),
+                        Score::float(acc, ScoreUnit::Percent),
+                    );
+                    row_scores.insert(
+                        "correct".to_string(),
+                        Score::integer(correct, ScoreUnit::Count),
+                    );
+                    row_scores.insert("wrong".to_string(), Score::integer(wrong, ScoreUnit::Count));
+                    subject_rows.insert(subject.clone(), row_scores);
                 }
             }
         }

@@ -2,7 +2,7 @@ use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::docker_runner::{DockerBuildConfig, DockerMount, DockerRunConfig, DockerRunner};
 use crate::shared::{
-    truncate, BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult, truncate,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
@@ -977,11 +977,11 @@ fn batch_evaluate_impl(
     // Build patch_pairs using index-based lookup
     let mut patch_pairs: Vec<(SweBenchInstance, String, String)> = Vec::new();
     for (idx, tr) in task_results.iter().enumerate() {
-        if let Some(patch) = generated_patches.get(&idx) {
-            if idx < items.len() {
-                let instance = &items[idx];
-                patch_pairs.push((instance.clone(), patch.clone(), tr.task_id.clone()));
-            }
+        if let Some(patch) = generated_patches.get(&idx)
+            && idx < items.len()
+        {
+            let instance = &items[idx];
+            patch_pairs.push((instance.clone(), patch.clone(), tr.task_id.clone()));
         }
     }
 
@@ -1585,10 +1585,11 @@ You have {} iterations maximum. Be efficient with your commands.",
     );
 
     // Try git diff from container as first fallback
-    if let Ok(container_diff) = DockerRunner::exec(&container, "git -C /repo diff") {
-        if container_diff.len() > 100 && container_diff.starts_with("--- ") {
-            return Ok(container_diff);
-        }
+    if let Ok(container_diff) = DockerRunner::exec(&container, "git -C /repo diff")
+        && container_diff.len() > 100
+        && container_diff.starts_with("--- ")
+    {
+        return Ok(container_diff);
     }
 
     // Try extracting diff from last response

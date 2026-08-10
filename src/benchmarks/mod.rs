@@ -47,6 +47,8 @@ pub mod ifeval;
 pub mod kld;
 pub mod linux_kernel_security;
 pub mod math500;
+pub mod maze_eval;
+pub mod medqa;
 pub mod minebench;
 pub mod mmlu_pro;
 pub mod mmlu_pro_plus;
@@ -58,6 +60,7 @@ pub mod popqa;
 pub mod race;
 pub mod reverse;
 pub mod ruler;
+pub mod sql_benchmark;
 // pub mod scifact; // DISABLED: primarily for RAG benchmarks
 pub mod snli;
 pub mod squad_v2;
@@ -161,6 +164,8 @@ fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
         bm!(map, "efficient_language" => efficient_language::EfficientLanguageBenchmark);
         bm!(map, "reverse" => reverse::ReverseBenchmark);
         bm!(map, "reverse_tools" => reverse::ReverseToolsBenchmark);
+        bm!(map, "maze_eval" => maze_eval::MazeEvalBenchmark);
+        bm!(map, "medqa" => medqa::MedqaBenchmark);
         bm!(map, "morse_code" => morse_code::MorseCodeBenchmark);
         bm!(map, "morse_code_tools" => morse_code::MorseCodeToolsBenchmark);
         bm!(map, "base64" => base64::Base64Benchmark);
@@ -197,6 +202,7 @@ fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
         bm!(map, "mmlu_pro_plus" => mmlu_pro_plus::MmluProPlusBenchmark);
         bm!(map, "mmlu_prox" => mmlu_prox::MmluProxBenchmark);
         bm!(map, "race" => race::RaceBenchmark);
+        bm!(map, "sql_benchmark" => sql_benchmark::SqlBenchmark);
         bm!(map, "squad_v2" => squad_v2::SquadV2Benchmark);
         bm!(map, "xsum" => xsum::XSumBenchmark);
         bm!(map, "cnn_dailymail" => cnn_dailymail::CnnDailyMailBenchmark);

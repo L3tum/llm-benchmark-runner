@@ -4,9 +4,9 @@ use crate::download::download_with_retry_bytes;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
+use rand::SeedableRng;
 use rand::prelude::SliceRandom;
 use rand::rngs::StdRng;
-use rand::SeedableRng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -331,17 +331,17 @@ impl Benchmark for SuperGpqaBenchmark {
             for dim in &["discipline", "field", "subfield", "difficulty"] {
                 let mut cat_map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
                 for task in per_task {
-                    if let Some(meta) = task.get("metadata").and_then(|v| v.as_object()) {
-                        if let Some(cat) = meta.get(*dim).and_then(|v| v.as_str()) {
-                            let entry = cat_map.entry(cat.to_string()).or_insert((0, 0));
-                            entry.1 += 1;
-                            if task
-                                .get("passed")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                            {
-                                entry.0 += 1;
-                            }
+                    if let Some(meta) = task.get("metadata").and_then(|v| v.as_object())
+                        && let Some(cat) = meta.get(*dim).and_then(|v| v.as_str())
+                    {
+                        let entry = cat_map.entry(cat.to_string()).or_insert((0, 0));
+                        entry.1 += 1;
+                        if task
+                            .get("passed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            entry.0 += 1;
                         }
                     }
                 }
@@ -448,18 +448,16 @@ static RE_SEQUENCE: LazyLock<Regex> =
 
 fn extract_answer(text: &str) -> Option<char> {
     // Scan entire text for answer patterns, use the last match
-    let last = RE_ANSWER_IS.captures_iter(text).last();
-    if let Some(caps) = last {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().chars().next();
-        }
+    if let Some(caps) = RE_ANSWER_IS.captures_iter(text).last()
+        && let Some(m) = caps.get(1)
+    {
+        return m.as_str().chars().next();
     }
 
-    let last = RE_ANSWER_COLON.captures_iter(text).last();
-    if let Some(caps) = last {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().chars().next();
-        }
+    if let Some(caps) = RE_ANSWER_COLON.captures_iter(text).last()
+        && let Some(m) = caps.get(1)
+    {
+        return m.as_str().chars().next();
     }
 
     // Final fallback: find the last single letter from A-J that isn't part of a sequence.

@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use yaml_serde::Value;
 
@@ -178,7 +178,7 @@ fn expand_macro_with_vars(
                             return Err(anyhow::anyhow!(
                                 "Macro arguments must be a mapping, got: {:?}",
                                 other
-                            ))
+                            ));
                         }
                     }
                 } else {
@@ -411,14 +411,14 @@ result:
   !macro [outer, {}]
 "#;
         let result = expand_config(content).unwrap();
-        if let Value::Mapping(map) = result {
-            if let Some(Value::Mapping(inner)) = map.get(Value::String("result".to_string())) {
-                if let Some(Value::String(msg)) = inner.get(Value::String("msg".to_string())) {
-                    assert_eq!(msg, "Hello World!");
-                }
-                if let Some(Value::String(extra)) = inner.get(Value::String("extra".to_string())) {
-                    assert_eq!(extra, "field");
-                }
+        if let Value::Mapping(map) = result
+            && let Some(Value::Mapping(inner)) = map.get(Value::String("result".to_string()))
+        {
+            if let Some(Value::String(msg)) = inner.get(Value::String("msg".to_string())) {
+                assert_eq!(msg, "Hello World!");
+            }
+            if let Some(Value::String(extra)) = inner.get(Value::String("extra".to_string())) {
+                assert_eq!(extra, "field");
             }
         }
     }

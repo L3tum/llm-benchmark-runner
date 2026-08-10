@@ -127,10 +127,10 @@ impl Benchmark for ReverseBenchmark {
         if let Some(words) = custom_words {
             state.words = words;
         }
-        if let Some(n) = num_samples {
-            if n < state.words.len() {
-                state.words.truncate(n);
-            }
+        if let Some(n) = num_samples
+            && n < state.words.len()
+        {
+            state.words.truncate(n);
         }
         state.current_idx = 0;
         drop(state);
@@ -199,10 +199,10 @@ impl Benchmark for ReverseToolsBenchmark {
         if let Some(words) = custom_words {
             state.words = words;
         }
-        if let Some(n) = num_samples {
-            if n < state.words.len() {
-                state.words.truncate(n);
-            }
+        if let Some(n) = num_samples
+            && n < state.words.len()
+        {
+            state.words.truncate(n);
         }
         state.current_idx = 0;
         drop(state);

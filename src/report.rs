@@ -187,24 +187,24 @@ fn generate_summary_from_tests(tests: &BTreeMap<TestName, TestReportData>) -> Ve
         }
 
         // KLD pairwise aggregate info
-        if let Some(ref agg) = test_data.aggregate {
-            if let Some(table) = agg.breakdowns.get("pairwise_kld") {
-                for (pair, rows) in table.rows.iter() {
-                    if let Some(kld_score) = rows.get("avg_kld") {
-                        let formatted_kld = match &kld_score.value {
-                            ScoreValue::Float(f) => format!("{:.3}", f),
+        if let Some(ref agg) = test_data.aggregate
+            && let Some(table) = agg.breakdowns.get("pairwise_kld")
+        {
+            for (pair, rows) in table.rows.iter() {
+                if let Some(kld_score) = rows.get("avg_kld") {
+                    let formatted_kld = match &kld_score.value {
+                        ScoreValue::Float(f) => format!("{:.3}", f),
+                        _ => "N/A".to_string(),
+                    };
+                    if let Some(num_prompts) = rows.get("num_prompts_evaluated") {
+                        let formatted_prompts = match &num_prompts.value {
+                            ScoreValue::Integer(i) => format!("{}", i),
                             _ => "N/A".to_string(),
                         };
-                        if let Some(num_prompts) = rows.get("num_prompts_evaluated") {
-                            let formatted_prompts = match &num_prompts.value {
-                                ScoreValue::Integer(i) => format!("{}", i),
-                                _ => "N/A".to_string(),
-                            };
-                            summary.push(format!(
-                                "KLD {}: {} ({} prompts)",
-                                pair, formatted_kld, formatted_prompts
-                            ));
-                        }
+                        summary.push(format!(
+                            "KLD {}: {} ({} prompts)",
+                            pair, formatted_kld, formatted_prompts
+                        ));
                     }
                 }
             }
@@ -456,9 +456,11 @@ mod tests {
         let summary = generate_summary_from_tests(&tests);
         assert!(!summary.is_empty());
         // Best pass@1 should be model-B at 92.0
-        assert!(summary
-            .iter()
-            .any(|s| s.contains("model-B") && s.contains("92.0%")));
+        assert!(
+            summary
+                .iter()
+                .any(|s| s.contains("model-B") && s.contains("92.0%"))
+        );
     }
 
     #[test]

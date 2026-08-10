@@ -16,15 +16,15 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::shared::{
-    truncate, BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult, truncate,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
+use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::SeedableRng;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -266,7 +266,7 @@ fn i32_from_column(column: &dyn Array, index: usize) -> Option<i32> {
 }
 
 fn u8_from_column(column: &dyn Array, index: usize) -> Option<u8> {
-    use arrow::array::{Int16Array, Int32Array, Int64Array, Int8Array};
+    use arrow::array::{Int8Array, Int16Array, Int32Array, Int64Array};
     if let Some(arr) = column.as_any().downcast_ref::<Int8Array>() {
         return Some(arr.value(index) as u8);
     }
@@ -373,8 +373,7 @@ fn load_and_sample_dataset(config: &LksConfig) -> Result<Vec<KernelCommit>> {
 // Prompting & response parsing
 // ---------------------------------------------------------------------------
 
-const SYSTEM_PROMPT: &str =
-    "You are an expert Linux kernel security researcher specializing in vulnerability-introducing \
+const SYSTEM_PROMPT: &str = "You are an expert Linux kernel security researcher specializing in vulnerability-introducing \
      commit detection. Your task is to analyze git commits and determine whether they introduced \
      a bug or vulnerability that was later fixed.";
 

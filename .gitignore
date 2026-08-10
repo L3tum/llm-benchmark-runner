@@ -39,3 +39,6 @@ desktop.ini
 *.old
 *.log
 tmp/
+
+# ---------- Planning ----------
+plans/

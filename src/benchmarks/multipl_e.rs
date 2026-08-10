@@ -218,15 +218,15 @@ impl Benchmark for MultiPLEBenchmark {
             HashMap::new();
 
         for tr in task_results.iter() {
-            if let Some(code) = state.generated_code.get(&tr.task_id) {
-                if let Some(item) = items_by_id.get(tr.task_id.as_str()) {
-                    let lang = item.language.clone();
-                    lang_batches.entry(lang).or_default().push((
-                        (*item).clone(),
-                        code.clone(),
-                        tr.task_id.clone(),
-                    ));
-                }
+            if let Some(code) = state.generated_code.get(&tr.task_id)
+                && let Some(item) = items_by_id.get(tr.task_id.as_str())
+            {
+                let lang = item.language.clone();
+                lang_batches.entry(lang).or_default().push((
+                    (*item).clone(),
+                    code.clone(),
+                    tr.task_id.clone(),
+                ));
             }
         }
 
@@ -336,10 +336,10 @@ fn download_and_filter(cfg: &MultiPLEConfig) -> Result<Vec<MultiPLEInstance>> {
                 handles.push(s.spawn(move || -> Option<Vec<MultiPLEInstance>> {
                     match download_language_dataset(lang, &config_name) {
                         Ok(mut items) => {
-                            if let Some(n) = num_samples {
-                                if n < items.len() {
-                                    items.truncate(n);
-                                }
+                            if let Some(n) = num_samples
+                                && n < items.len()
+                            {
+                                items.truncate(n);
                             }
                             for item in &mut items {
                                 item.language = lang.clone();
@@ -769,7 +769,7 @@ print(json.dumps(results))
 /// to avoid replacing substrings like `password`, `passenger`, `bypass`, etc.
 fn replace_python_pass(prompt: &str, generated_code: &str) -> String {
     let mut replaced = false;
-    let result = prompt
+    prompt
         .lines()
         .map(|line| {
             if !replaced {
@@ -788,8 +788,7 @@ fn replace_python_pass(prompt: &str, generated_code: &str) -> String {
             line.to_string()
         })
         .collect::<Vec<_>>()
-        .join("\n");
-    result
+        .join("\n")
 }
 
 #[cfg(test)]

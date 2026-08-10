@@ -104,20 +104,62 @@ fn compile_official_renderer() {
     // Pinned to commit f3921316c7025f4c896f4de4d52c5eb0c2a36652 (latest on 2026-07-14)
     // Update this SHA when upgrading to a newer version of the minebench renderer.
     let files: [(&str, &str); 14] = [
-        ("lib/voxel/mesh.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/mesh.ts"),
-        ("lib/voxel/meshPayloadCache.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/meshPayloadCache.ts"),
-        ("lib/voxel/renderVisibility.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/renderVisibility.ts"),
-        ("lib/voxel/types.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/types.ts"),
-        ("lib/voxel/mesh.worker.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/mesh.worker.ts"),
-        ("lib/blocks/palettes.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/palettes.ts"),
-        ("lib/blocks/registry.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/registry.ts"),
-        ("lib/blocks/atlas.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/atlas.ts"),
-        ("lib/blocks/atlas-map.json", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/atlas-map.json"),
-        ("lib/blocks/textures.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/textures.ts"),
-        ("lib/blocks/blockUtils.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/blockUtils.ts"),
-        ("lib/blocks/textureSets.ts", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/textureSets.ts"),
-        ("lib/blocks/palettes.json", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/palettes.json"),
-        ("public/textures/atlas.png", "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/public/textures/atlas.png"),
+        (
+            "lib/voxel/mesh.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/mesh.ts",
+        ),
+        (
+            "lib/voxel/meshPayloadCache.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/meshPayloadCache.ts",
+        ),
+        (
+            "lib/voxel/renderVisibility.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/renderVisibility.ts",
+        ),
+        (
+            "lib/voxel/types.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/types.ts",
+        ),
+        (
+            "lib/voxel/mesh.worker.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/voxel/mesh.worker.ts",
+        ),
+        (
+            "lib/blocks/palettes.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/palettes.ts",
+        ),
+        (
+            "lib/blocks/registry.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/registry.ts",
+        ),
+        (
+            "lib/blocks/atlas.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/atlas.ts",
+        ),
+        (
+            "lib/blocks/atlas-map.json",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/atlas-map.json",
+        ),
+        (
+            "lib/blocks/textures.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/textures.ts",
+        ),
+        (
+            "lib/blocks/blockUtils.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/blockUtils.ts",
+        ),
+        (
+            "lib/blocks/textureSets.ts",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/textureSets.ts",
+        ),
+        (
+            "lib/blocks/palettes.json",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/lib/blocks/palettes.json",
+        ),
+        (
+            "public/textures/atlas.png",
+            "https://raw.githubusercontent.com/Ammaar-Alam/minebench/f3921316c7025f4c896f4de4d52c5eb0c2a36652/public/textures/atlas.png",
+        ),
     ];
 
     for (name, url) in files {
@@ -234,7 +276,9 @@ fn compile_official_renderer() {
             println!("cargo:warning=Official renderer compiled successfully.");
         }
         false => {
-            panic!("Failed to compile official renderer with esbuild. Run `npx esbuild --version` to verify.");
+            panic!(
+                "Failed to compile official renderer with esbuild. Run `npx esbuild --version` to verify."
+            );
         }
     }
 

@@ -1,5 +1,5 @@
-use crate::benchmarks::mmlu_pro::MmluProBenchmark;
 use crate::benchmarks::Benchmark;
+use crate::benchmarks::mmlu_pro::MmluProBenchmark;
 use crate::client::LogprobEntry;
 use crate::config::Model;
 use crate::shared::{
@@ -276,7 +276,7 @@ impl Benchmark for KldBenchmark {
                 return Err(anyhow::anyhow!(
                     "prompt_source '{}' not implemented; use 'mmlu' or set custom_prompts_path",
                     prompt_source
-                ))
+                ));
             }
         };
 
@@ -361,15 +361,13 @@ impl Benchmark for KldBenchmark {
                             for item in lp_arr {
                                 if let (Some(token), Some(logprob)) =
                                     (item.get("token"), item.get("logprob"))
-                                {
-                                    if let (Some(token), Some(logprob)) =
+                                    && let (Some(token), Some(logprob)) =
                                         (token.as_str(), logprob.as_f64())
-                                    {
-                                        logprobs.push(LogprobEntry {
-                                            token: token.to_string(),
-                                            logprob,
-                                        });
-                                    }
+                                {
+                                    logprobs.push(LogprobEntry {
+                                        token: token.to_string(),
+                                        logprob,
+                                    });
                                 }
                             }
                         }
@@ -385,15 +383,13 @@ impl Benchmark for KldBenchmark {
                             for item in inner {
                                 if let (Some(token), Some(logprob)) =
                                     (item.get("token"), item.get("logprob"))
-                                {
-                                    if let (Some(token), Some(logprob)) =
+                                    && let (Some(token), Some(logprob)) =
                                         (token.as_str(), logprob.as_f64())
-                                    {
-                                        logprobs.push(LogprobEntry {
-                                            token: token.to_string(),
-                                            logprob,
-                                        });
-                                    }
+                                {
+                                    logprobs.push(LogprobEntry {
+                                        token: token.to_string(),
+                                        logprob,
+                                    });
                                 }
                             }
                             entries.push(logprobs);

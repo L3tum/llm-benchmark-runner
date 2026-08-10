@@ -102,10 +102,10 @@ impl Benchmark for EfficientLanguageBenchmark {
         };
         instances.shuffle(&mut rng);
 
-        if let Some(n) = num_samples {
-            if n < instances.len() {
-                instances.truncate(n);
-            }
+        if let Some(n) = num_samples
+            && n < instances.len()
+        {
+            instances.truncate(n);
         }
         state.instances = instances;
         state.current_idx = 0;

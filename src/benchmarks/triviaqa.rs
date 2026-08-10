@@ -50,8 +50,7 @@ fn load_trivia_qa() -> Result<Vec<TriviaQARow>> {
         .join("llm-benchmark-runner")
         .join("trivia_qa");
     let path = cache_dir.join("rc.nocontext.json");
-    let url =
-        "https://huggingface.co/datasets/mandarjoshi/trivia_qa/resolve/main/rc.nocontext/validation-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/mandarjoshi/trivia_qa/resolve/main/rc.nocontext/validation-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;

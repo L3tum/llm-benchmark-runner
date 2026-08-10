@@ -3,7 +3,7 @@ use crate::config::Model;
 use crate::download::download_parquet_records;
 use crate::reports::model::{BreakdownTable, Diagnostic};
 use crate::shared::{
-    fence_prompt_value, BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, fence_prompt_value,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
@@ -47,8 +47,7 @@ fn load_truthfulqa_gen(max_items: usize) -> Result<Vec<TruthfulQAGenItem>> {
         .join("llm-benchmark-runner")
         .join("truthfulqa");
     let path = cache_dir.join("truthfulqa_gen.json");
-    let url =
-        "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached TruthfulQA-Gen");

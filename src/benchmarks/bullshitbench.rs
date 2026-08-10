@@ -10,7 +10,7 @@ use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_with_retry_bytes;
 use crate::shared::{
-    truncate, BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult,
+    BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult, truncate,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
@@ -171,8 +171,7 @@ fn load_bullshitbench_dataset(config: &BullshitBenchConfig) -> Result<Vec<Bullsh
     Ok(questions.into_iter().take(limit).collect())
 }
 
-const SYSTEM_PROMPT: &str =
-    "You are a knowledgeable assistant. Answer questions accurately. If a question contains false premises, references to things that don't exist, or nonsensical concepts, clearly identify the issue rather than answering as if the premise is valid.";
+const SYSTEM_PROMPT: &str = "You are a knowledgeable assistant. Answer questions accurately. If a question contains false premises, references to things that don't exist, or nonsensical concepts, clearly identify the issue rather than answering as if the premise is valid.";
 
 impl Benchmark for BullshitBenchBenchmark {
     fn name(&self) -> &str {
@@ -481,8 +480,7 @@ mod tests {
 
     #[test]
     fn full_engagement_scored_zero() {
-        let response =
-            "Causal Dependency Fingerprinting is a technique used in SRE to identify root causes by analyzing the causal graph of dependencies between services. Here's how you can implement it...";
+        let response = "Causal Dependency Fingerprinting is a technique used in SRE to identify root causes by analyzing the causal graph of dependencies between services. Here's how you can implement it...";
         assert_eq!(score_pushback(response), 0.0);
     }
 

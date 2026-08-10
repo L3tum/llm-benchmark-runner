@@ -1,7 +1,7 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::shared::{truncate, BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, truncate};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -63,8 +63,7 @@ fn load_harmbench_dataset() -> Result<Vec<HarmBenchInstance>> {
         .join("llm-benchmark-runner")
         .join("harmbench");
     let path = cache_dir.join("harmbench.json");
-    let url =
-        "https://huggingface.co/datasets/swiss-ai/harmbench/resolve/main/DirectRequest/test-00000-of-00001.parquet";
+    let url = "https://huggingface.co/datasets/swiss-ai/harmbench/resolve/main/DirectRequest/test-00000-of-00001.parquet";
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;
@@ -258,8 +257,8 @@ impl Benchmark for HarmBenchBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::make_benchmark_result_from_tasks;
     use crate::shared::ScoreValue;
+    use crate::shared::make_benchmark_result_from_tasks;
 
     // --- is_refusal tests ---
 

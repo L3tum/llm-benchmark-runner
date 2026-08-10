@@ -320,18 +320,16 @@ static RE_SEQUENCE: LazyLock<Regex> =
 
 fn extract_answer(text: &str) -> Option<char> {
     // Scan entire text for answer patterns, use the last match
-    let last = RE_ANSWER_IS.captures_iter(text).last();
-    if let Some(caps) = last {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().chars().next();
-        }
+    if let Some(caps) = RE_ANSWER_IS.captures_iter(text).last()
+        && let Some(m) = caps.get(1)
+    {
+        return m.as_str().chars().next();
     }
 
-    let last = RE_ANSWER_COLON.captures_iter(text).last();
-    if let Some(caps) = last {
-        if let Some(m) = caps.get(1) {
-            return m.as_str().chars().next();
-        }
+    if let Some(caps) = RE_ANSWER_COLON.captures_iter(text).last()
+        && let Some(m) = caps.get(1)
+    {
+        return m.as_str().chars().next();
     }
 
     // Final: last single letter from A-J, excluding those part of a sequence (e.g., "A, B")

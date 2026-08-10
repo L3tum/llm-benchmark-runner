@@ -345,6 +345,30 @@ pub fn checksum_registry() -> &'static HashMap<String, &'static str> {
             "https://huggingface.co/datasets/jzjiao/halueval-sft/resolve/main/data/test-00000-of-00001-af0f10a1c83a1f93.parquet".to_string(),
             "f6c8a542a13b99b3f2e1a37a088afc5b8b1c5e1e1326b1880f679cc763e5add4",
         );
+        // --- AdventureWorks SQL benchmark CSVs (fetched 2026-08-09) ---
+        let aw = |f: &str| {
+            format!(
+                "https://raw.githubusercontent.com/nlothian/llm-sql-benchmark/main/packages/data-adventureworks/assets/tables/{}",
+                f
+            )
+        };
+        let aw_csvs: &[(&str, &str)] = &[
+            ("Customer.csv", "53099af90e55216a5751b5f1e5805ce417b0fe73425c35d671b94283234ffeaa"),
+            ("Date.csv", "724c0eb0afa91acc3d5e7f2e32276215bc8ac8f3a18ebcdf8ce73d3b7636a4ef"),
+            ("Product.csv", "f2a822d22767ca21555f90fe43c2db5db86b3d2acc45de105661faca6b8ec78b"),
+            ("Reseller.csv", "3b4795ec41491a82f7bc3fcb3ca83097ce62f62c4b69bc9cfea09348195f8c68"),
+            ("Sales.csv", "93e25bb53371b4a538f21671c2b46818c9611c0645bae90ba873d04fd05d621e"),
+            ("Sales_Order.csv", "2fc6ad355dca2b0b62f26e1c839e4195ff61b45edfa95a49313caf7b3d6b9fb9"),
+            ("Sales_Territory.csv", "beb2d08171cdd7bcae09cefee28a4d99092ae4e1de1604ea6bc98fc010f5cb1c"),
+        ];
+        for (fname, sha) in aw_csvs {
+            m.insert(aw(fname).to_string(), sha);
+        }
+        // AdventureWorks SQL questions (fetched 2026-08-09)
+        m.insert(
+            "https://raw.githubusercontent.com/nlothian/llm-sql-benchmark/main/packages/data-adventureworks/questions.json".to_string(),
+            "056cd6aeff5d87997e768ab32e0b13d0702fef4d27baf51824a2d9f155a0dae3",
+        );
         m
     })
 }
@@ -360,80 +384,93 @@ pub fn lookup_checksum(url: &str) -> Option<&'static str> {
 /// moved to HF parquet shards. Consumed by `download_parquet_records`.
 fn arrow_value_to_json(col: &dyn arrow::array::Array, row: usize) -> serde_json::Value {
     use arrow::array::{
-        Array as _, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-        Int8Array, LargeListArray, LargeStringArray, ListArray, StringArray, StructArray,
-        UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+        Array as _, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+        Int64Array, LargeListArray, LargeStringArray, ListArray, StringArray, StructArray,
+        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
     use arrow::datatypes::DataType;
     if col.is_null(row) {
         return serde_json::Value::Null;
     }
     match col.data_type() {
-        DataType::Boolean => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .map(|a| a.value(row))
-            .unwrap_or(false)),
-        DataType::Int8 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<Int8Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::Int16 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<Int16Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::Int32 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::Int64 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::UInt8 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::UInt16 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<UInt16Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::UInt32 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<UInt32Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::UInt64 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0)),
-        DataType::Float32 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<Float32Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0.0)),
-        DataType::Float64 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .map(|a| a.value(row))
-            .unwrap_or(0.0)),
-        DataType::Utf8 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .map(|a| a.value(row))
-            .unwrap_or("")),
-        DataType::LargeUtf8 => serde_json::json!(col
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .map(|a| a.value(row))
-            .unwrap_or("")),
+        DataType::Boolean => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<BooleanArray>()
+                .map(|a| a.value(row))
+                .unwrap_or(false)
+        ),
+        DataType::Int8 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<Int8Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::Int16 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<Int16Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::Int32 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<Int32Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::Int64 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<Int64Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::UInt8 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<UInt8Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::UInt16 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<UInt16Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::UInt32 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<UInt32Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::UInt64 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<UInt64Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0)
+        ),
+        DataType::Float32 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<Float32Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0.0)
+        ),
+        DataType::Float64 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<Float64Array>()
+                .map(|a| a.value(row))
+                .unwrap_or(0.0)
+        ),
+        DataType::Utf8 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<StringArray>()
+                .map(|a| a.value(row))
+                .unwrap_or("")
+        ),
+        DataType::LargeUtf8 => serde_json::json!(
+            col.as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map(|a| a.value(row))
+                .unwrap_or("")
+        ),
         DataType::List(_) => {
             let arr = col.as_any().downcast_ref::<ListArray>().unwrap();
             let vals = arr.value(row);
@@ -672,10 +709,12 @@ mod tests {
     #[test]
     fn test_registry_has_coding_reachable_entries() {
         // The registry should contain the reachable datasets.
-        assert!(lookup_checksum(
-            "https://huggingface.co/datasets/m-a-p/SuperGPQA/resolve/main/SuperGPQA-all.jsonl"
-        )
-        .is_some());
+        assert!(
+            lookup_checksum(
+                "https://huggingface.co/datasets/m-a-p/SuperGPQA/resolve/main/SuperGPQA-all.jsonl"
+            )
+            .is_some()
+        );
         // An unknown URL returns None (warn-and-continue path).
         assert!(lookup_checksum("https://example.invalid/x.json").is_none());
     }

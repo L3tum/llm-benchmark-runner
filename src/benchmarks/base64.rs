@@ -139,10 +139,10 @@ fn load_config(state: &mut Base64State, config: &yaml_serde::Value) {
 
     state.instances = build_instances(&text_list);
 
-    if let Some(n) = num_samples {
-        if n < state.instances.len() {
-            state.instances.truncate(n);
-        }
+    if let Some(n) = num_samples
+        && n < state.instances.len()
+    {
+        state.instances.truncate(n);
     }
     state.current_idx = 0;
 }

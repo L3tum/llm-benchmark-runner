@@ -20,11 +20,8 @@ RUN --mount=type=cache,id=llm-benchmark-runner-cargo-registry,target=/root/.carg
     cargo build --target x86_64-unknown-linux-musl --release --features renderer-official \
     && cp target/x86_64-unknown-linux-musl/release/llm-benchmark-runner /llm-benchmark-runner
 
-# Runtime includes only the Docker CLI and our static binary. To let
-# code/SWE-Bench benchmarks start sandbox/harness containers, run this container with:
-#   -v /var/run/docker.sock:/var/run/docker.sock
-# and set docker.host_repo_path when the host-visible repo path differs from
-# the in-container repo path.
+# Runtime includes only the Docker CLI and our static binary.
+# rusqlite bundles SQLite so no external sqlite3 CLI is needed.
 FROM docker:27-cli
 
 WORKDIR /app

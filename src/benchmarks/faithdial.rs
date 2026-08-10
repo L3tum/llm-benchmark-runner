@@ -163,8 +163,7 @@ impl Benchmark for FaithDialBenchmark {
             (item, idx)
         };
 
-        let system_prompt =
-            "You are a factuality evaluator for dialogues. Given a dialogue with background knowledge and an assistant response, determine if the response hallucinates information not supported by the dialogue. Respond with 'hallucinated' or 'not_hallucinated'.";
+        let system_prompt = "You are a factuality evaluator for dialogues. Given a dialogue with background knowledge and an assistant response, determine if the response hallucinates information not supported by the dialogue. Respond with 'hallucinated' or 'not_hallucinated'.";
 
         let user_prompt = r#"Dialogue: What's the weather like today?
 Response: It's sunny.
@@ -317,8 +316,8 @@ Label:"#;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::make_benchmark_result_from_tasks;
     use crate::shared::ScoreValue;
+    use crate::shared::make_benchmark_result_from_tasks;
 
     #[test]
     fn to_report_result_all_correct() {
