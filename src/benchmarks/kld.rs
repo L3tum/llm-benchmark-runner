@@ -158,34 +158,26 @@ impl Benchmark for KldBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let num_prompts = raw.get("num_prompts").and_then(|v| v.as_i64()).unwrap_or(0);
-        let output_tokens = raw
-            .get("output_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let thinking_tokens = raw
-            .get("thinking_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
+        // KLD per-model result: show execution statistics only.
+        // The actual KLD scores are in the pairwise/aggregate table (build_kld_entries).
         let mut scores = BTreeMap::new();
+
+        // num_prompts_evaluated as primary (matches old code)
+        let num_prompts = b
+            .raw
+            .get("num_prompts")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         scores.insert(
             "num_prompts_evaluated".to_string(),
             Score::integer(num_prompts, ScoreUnit::Count).primary(true),
         );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
+
+        // Token counts from typed scores
+        for key in &["output_tokens", "thinking_tokens"] {
+            if let Some(s) = b.scores.get(*key) {
+                scores.insert((*key).to_string(), s.clone());
+            }
         }
 
         let diagnostics = vec![Diagnostic {
@@ -201,7 +193,7 @@ impl Benchmark for KldBenchmark {
             error_classification: BTreeMap::new(),
             artifacts: vec![],
             diagnostics,
-            raw: raw.clone(),
+            raw: b.raw.clone(),
         })
     }
 

@@ -57,8 +57,14 @@ fn build_accuracy_report_per_category() {
         raw,
     };
 
-    let result =
-        build_accuracy_report(&b, "accuracy", "By Category", "Accuracy by Category", None).unwrap();
+    let result = build_accuracy_report(
+        &b,
+        "Test",
+        "accuracy",
+        Some(("By Category", "Accuracy by Category")),
+        None,
+    )
+    .unwrap();
 
     // Should have overall accuracy score
     assert!(result.scores.contains_key("accuracy"));
@@ -106,9 +112,9 @@ fn build_accuracy_report_with_passed_key() {
     // Use "passed" as the count key (MultiPL-E style)
     let result = build_accuracy_report(
         &b,
+        "Coding",
         "pass@1",
-        "By Language",
-        "Pass@1 by Language",
+        Some(("By Language", "Pass@1 by Language")),
         Some("passed"),
     )
     .unwrap();
@@ -137,8 +143,14 @@ fn build_accuracy_report_empty_raw() {
         raw: serde_json::json!(null),
     };
 
-    let result =
-        build_accuracy_report(&b, "accuracy", "By Category", "Accuracy by Category", None).unwrap();
+    let result = build_accuracy_report(
+        &b,
+        "Empty",
+        "accuracy",
+        Some(("By Category", "Accuracy by Category")),
+        None,
+    )
+    .unwrap();
 
     // Should still have an overall score (0/0 = 0.0)
     assert!(result.scores.contains_key("accuracy"));
@@ -187,9 +199,9 @@ fn build_accuracy_report_mixed_categories() {
 
     let result = build_accuracy_report(
         &b,
+        "Coding",
         "pass@1",
-        "By Language",
-        "Pass@1 by Language",
+        Some(("By Language", "Pass@1 by Language")),
         Some("passed"),
     )
     .unwrap();

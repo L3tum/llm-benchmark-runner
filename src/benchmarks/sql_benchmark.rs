@@ -17,7 +17,6 @@ use rand::prelude::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rusqlite::{Connection, params};
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -673,71 +672,13 @@ Note: Column names with spaces (like "Sales Amount", "Business Type", "Fiscal Ye
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-        use crate::shared::{BreakdownTable, Score, ScoreUnit};
-
-        let mut diff_rows = BTreeMap::new();
-        if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-            let mut diff_map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-            for task in per_task {
-                if let Some(cats) = task.get("categories").and_then(|v| v.as_array()) {
-                    for cat in cats {
-                        if let Some(diff_name) = cat.as_str() {
-                            let entry = diff_map.entry(diff_name.to_string()).or_insert((0, 0));
-                            entry.1 += 1;
-                            if task
-                                .get("passed")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                            {
-                                entry.0 += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for (diff, (corr, total)) in diff_map {
-                let acc = if total > 0 {
-                    corr as f64 / total as f64
-                } else {
-                    0.0
-                };
-                let mut row_scores = BTreeMap::new();
-                row_scores.insert(
-                    "accuracy".to_string(),
-                    Score::float(acc * 100.0, ScoreUnit::Percent),
-                );
-                row_scores.insert(
-                    "correct".to_string(),
-                    Score::integer(corr, ScoreUnit::Count),
-                );
-                row_scores.insert(
-                    "wrong".to_string(),
-                    Score::integer(total - corr, ScoreUnit::Count),
-                );
-                diff_rows.insert(diff, row_scores);
-            }
-        }
-
-        let mut breakdowns = BTreeMap::new();
-        if !diff_rows.is_empty() {
-            breakdowns.insert(
-                "difficulty".to_string(),
-                BreakdownTable {
-                    title: "Accuracy by Difficulty".to_string(),
-                    rows: diff_rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores: b.scores.clone(),
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "SQL Benchmark",
+            "accuracy",
+            Some(("By Difficulty", "Accuracy by Difficulty")),
+            None,
+        )
     }
 }
 

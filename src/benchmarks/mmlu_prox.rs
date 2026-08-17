@@ -1,11 +1,11 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+
 use std::fs;
 use std::sync::Mutex;
 
@@ -229,139 +229,13 @@ Answer:"#;
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        // Read from per_task array
-        let (total, correct, output_tokens, thinking_tokens, lang_stats) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-
-                let mut lang_stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-                for task in per_task {
-                    if let Some(lang) = task
-                        .get("categories")
-                        .and_then(|v| v.as_array())
-                        .and_then(|arr| arr.first())
-                        .and_then(|v| v.as_str())
-                    {
-                        let (p, t) = lang_stats.entry(lang.to_string()).or_insert((0, 0));
-                        *t += 1;
-                        if task
-                            .get("passed")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                        {
-                            *p += 1;
-                        }
-                    }
-                }
-                (total, correct, out, think, lang_stats)
-            } else {
-                // Fallback for deserialized results
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    BTreeMap::new(),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        // Language breakdown
-        let mut breakdowns = BTreeMap::new();
-        for (lang, (lang_correct, lang_total)) in &lang_stats {
-            let lang_str = lang.clone();
-            breakdowns.insert(
-                lang_str.clone(),
-                crate::reports::model::BreakdownTable {
-                    title: lang_str,
-                    rows: BTreeMap::from_iter([
-                        (
-                            "accuracy".to_string(),
-                            BTreeMap::from_iter([(
-                                "accuracy".to_string(),
-                                Score::float(
-                                    *lang_correct as f64 / *lang_total as f64 * 100.0,
-                                    ScoreUnit::Percent,
-                                ),
-                            )]),
-                        ),
-                        (
-                            "count".to_string(),
-                            BTreeMap::from_iter([(
-                                "total".to_string(),
-                                Score::integer(*lang_total, ScoreUnit::Count),
-                            )]),
-                        ),
-                    ]),
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "MMLU-ProX: {}/{} correct ({:.1}%)",
-                    correct,
-                    total,
-                    accuracy * 100.0
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "MMLU-ProX",
+            "accuracy",
+            Some(("By Subject", "Accuracy by Subject")),
+            None,
+        )
     }
 }
 
@@ -369,6 +243,7 @@ Answer:"#;
 mod tests {
     use super::*;
     use crate::shared::ScoreValue;
+    use std::collections::BTreeMap;
 
     #[test]
     fn all_languages_contains_key_langs() {
@@ -445,9 +320,11 @@ mod tests {
             ScoreValue::Integer(n) => assert_eq!(*n, 4),
             _ => panic!("expected integer"),
         }
-        // Should have language-specific breakdowns
-        assert!(result.breakdowns.contains_key("en"));
-        assert!(result.breakdowns.contains_key("zh"));
+        // Should have a single "By Subject" breakdown table with language rows
+        assert!(result.breakdowns.contains_key("By Subject"));
+        let subject_table = result.breakdowns.get("By Subject").unwrap();
+        assert!(subject_table.rows.contains_key("en"));
+        assert!(subject_table.rows.contains_key("zh"));
     }
 
     #[test]
@@ -487,8 +364,10 @@ mod tests {
             raw,
         };
         let result = bench.to_report_result(&input).unwrap();
-        // No language breakdowns when no categories present
-        assert!(result.breakdowns.is_empty());
+        // Helper groups uncategorized tasks under "unknown" row in the breakdown table
+        assert!(result.breakdowns.contains_key("By Subject"));
+        let subject_table = result.breakdowns.get("By Subject").unwrap();
+        assert!(subject_table.rows.contains_key("unknown"));
         // But scores still computed
         match &result.scores.get("accuracy").unwrap().value {
             ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.1),

@@ -1,13 +1,11 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_with_retry_bytes;
-use crate::shared::{
-    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, fence_prompt_value,
-};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult, fence_prompt_value};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+
 use std::fs;
 use std::sync::Mutex;
 
@@ -236,108 +234,7 @@ Answer:"#;
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total, correct, output_tokens, thinking_tokens, skipped) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let skipped = per_task
-                    .iter()
-                    .filter(|t| {
-                        t.get("categories")
-                            .and_then(|v| v.as_array())
-                            .and_then(|arr| arr.first())
-                            .and_then(|v| v.as_str())
-                            == Some("skipped")
-                    })
-                    .count() as i64;
-                (total, correct, out, think, skipped)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    0,
-                )
-            }
-        };
-
-        let effective_total = total.saturating_sub(skipped);
-        let hit_rate = if effective_total > 0 {
-            correct as f64 / effective_total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "hit_rate".to_string(),
-            Score::float(hit_rate * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true)
-                .display(format!("{:.1}% entity match rate", hit_rate * 100.0)),
-        );
-        scores.insert(
-            "total".to_string(),
-            Score::integer(effective_total, ScoreUnit::Count),
-        );
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        if skipped > 0 {
-            scores.insert(
-                "skipped".to_string(),
-                Score::integer(skipped, ScoreUnit::Count)
-                    .display(format!("{} skipped (no answer)", skipped)),
-            );
-        }
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "PopQA: {} entity hits out of {} ({:.1}%)",
-                    correct,
-                    effective_total,
-                    hit_rate * 100.0
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(b, "PopQA", "accuracy", None, None)
     }
 }
 

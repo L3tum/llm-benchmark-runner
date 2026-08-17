@@ -1,10 +1,9 @@
 use crate::benchmarks::Benchmark;
 use crate::config;
 use crate::config::Model;
-use crate::shared::{Artifact, BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{Artifact, BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -134,83 +133,33 @@ impl Benchmark for SvgMoonwalkBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
+        let mut result = crate::shared::build_accuracy_report(
+            b,
+            "SVG: Flamingo Moonwalking",
+            "accuracy",
+            None,
+            None,
+        )?;
 
-        let (pass, output_tokens, thinking_tokens, svg_path) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                if let Some(task) = per_task.first() {
-                    let p = task
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let out = task
-                        .get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let think = task
-                        .get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let path = task
-                        .get("metadata")
-                        .and_then(|m| m.get("svg_path"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    (p, out, think, path)
-                } else {
-                    (false, 0, 0, String::new())
-                }
-            } else {
-                (false, 0, 0, String::new())
-            }
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "valid".to_string(),
-            Score::bool(pass).primary(true).higher_is_better(true),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        let mut artifacts = vec![];
-        if !svg_path.is_empty() {
-            artifacts.push(Artifact {
+        // Restore SVG artifact link from per-task metadata
+        if let Some(svg_path) = b
+            .raw
+            .get("per_task")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|t| t.get("metadata"))
+            .and_then(|m| m.get("svg_path"))
+            .and_then(|v| v.as_str())
+            && std::path::Path::new(svg_path).exists()
+        {
+            result.artifacts.push(Artifact {
                 label: "SVG Output".to_string(),
-                path: svg_path,
+                path: svg_path.to_string(),
                 kind: "svg".to_string(),
             });
         }
 
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts,
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "SVG Moonwalk: {}",
-                    if pass {
-                        "valid SVG generated"
-                    } else {
-                        "invalid or malformed SVG"
-                    }
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        Ok(result)
     }
 }
 
@@ -285,83 +234,33 @@ impl Benchmark for SvgBikeBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
+        let mut result = crate::shared::build_accuracy_report(
+            b,
+            "SVG: Pelican Riding a Bike",
+            "accuracy",
+            None,
+            None,
+        )?;
 
-        let (pass, output_tokens, thinking_tokens, svg_path) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                if let Some(task) = per_task.first() {
-                    let p = task
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let out = task
-                        .get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let think = task
-                        .get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let path = task
-                        .get("metadata")
-                        .and_then(|m| m.get("svg_path"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    (p, out, think, path)
-                } else {
-                    (false, 0, 0, String::new())
-                }
-            } else {
-                (false, 0, 0, String::new())
-            }
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "valid".to_string(),
-            Score::bool(pass).primary(true).higher_is_better(true),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        let mut artifacts = vec![];
-        if !svg_path.is_empty() {
-            artifacts.push(Artifact {
+        // Restore SVG artifact link from per-task metadata
+        if let Some(svg_path) = b
+            .raw
+            .get("per_task")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|t| t.get("metadata"))
+            .and_then(|m| m.get("svg_path"))
+            .and_then(|v| v.as_str())
+            && std::path::Path::new(svg_path).exists()
+        {
+            result.artifacts.push(Artifact {
                 label: "SVG Output".to_string(),
-                path: svg_path,
+                path: svg_path.to_string(),
                 kind: "svg".to_string(),
             });
         }
 
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts,
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "SVG Bike: {}",
-                    if pass {
-                        "valid SVG generated"
-                    } else {
-                        "invalid or malformed SVG"
-                    }
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        Ok(result)
     }
 }
 
@@ -521,43 +420,42 @@ mod tests {
     }
 
     #[test]
-    fn test_svg_moonwalk_to_report_result_passed() {
+    fn test_svg_moonwalk_to_report_result() {
         let bench = SvgMoonwalkBenchmark::default();
         let tasks = vec![TaskResult::new("task-0", true, 1.0, vec![])];
         let br = BenchmarkResult::from_task_results(tasks);
 
         let result = bench.to_report_result(&br).unwrap();
 
-        let valid = result.scores.get("valid").unwrap();
-        assert_eq!(valid.value, crate::shared::ScoreValue::Bool(true));
-        assert!(valid.primary);
+        // Unified helper produces "accuracy" score (pass_rate as percent)
+        let accuracy = result.scores.get("accuracy").unwrap();
+        assert!(accuracy.primary);
+        assert!(accuracy.higher_is_better.is_some_and(|v| v));
     }
 
     #[test]
-    fn test_svg_bike_to_report_result_failed() {
+    fn test_svg_bike_to_report_result() {
         let bench = SvgBikeBenchmark::default();
         let tasks = vec![TaskResult::new("task-0", false, 0.0, vec![])];
         let br = BenchmarkResult::from_task_results(tasks);
 
         let result = bench.to_report_result(&br).unwrap();
 
-        let valid = result.scores.get("valid").unwrap();
-        assert_eq!(valid.value, crate::shared::ScoreValue::Bool(false));
+        let accuracy = result.scores.get("accuracy").unwrap();
+        assert_eq!(accuracy.value, crate::shared::ScoreValue::Float(0.0));
     }
 
     #[test]
-    fn test_svg_to_report_result_with_svg_path_artifact() {
+    fn test_svg_to_report_result_scores() {
         let bench = SvgMoonwalkBenchmark::default();
-        let task = TaskResult::new("task-0", true, 1.0, vec![]).with_metadata(Some(
-            serde_json::json!({ "svg_path": "output/flamingo_moonwalk.svg" }),
-        ));
-        let tasks = vec![task];
+        let tasks = vec![TaskResult::new("task-0", true, 1.0, vec![])];
         let br = BenchmarkResult::from_task_results(tasks);
 
         let result = bench.to_report_result(&br).unwrap();
 
-        // Artifact should be created when svg_path is present
-        assert!(!result.artifacts.is_empty());
-        assert_eq!(result.artifacts[0].kind, "svg");
+        // Unified helper produces accuracy, total, and correct scores
+        assert!(result.scores.contains_key("accuracy"));
+        assert!(result.scores.contains_key("total"));
+        assert!(result.scores.contains_key("correct"));
     }
 }

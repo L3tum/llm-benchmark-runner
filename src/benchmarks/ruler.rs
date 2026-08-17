@@ -1,11 +1,10 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 pub struct RulerBenchmark {
@@ -267,142 +266,13 @@ impl Benchmark for RulerBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total, correct, output_tokens, thinking_tokens, length_stats) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-
-                // Group by context length
-                let mut length_stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-                for task in per_task {
-                    if let Some(ctx_len) = task
-                        .get("metadata")
-                        .and_then(|m| m.get("context_length"))
-                        .and_then(|v| v.as_i64())
-                    {
-                        let key = format!("~{} words", ctx_len);
-                        let (p, t) = length_stats.entry(key).or_insert((0, 0));
-                        *t += 1;
-                        if task
-                            .get("passed")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                        {
-                            *p += 1;
-                        }
-                    }
-                }
-                (total, correct, out, think, length_stats)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    BTreeMap::new(),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        // Context length breakdown
-        let mut breakdowns = BTreeMap::new();
-        if !length_stats.is_empty() {
-            let mut rows = BTreeMap::new();
-            for (len_key, (len_correct, len_total)) in &length_stats {
-                let rate = if *len_total > 0 {
-                    *len_correct as f64 / *len_total as f64
-                } else {
-                    0.0
-                };
-                rows.insert(
-                    len_key.clone(),
-                    BTreeMap::from([
-                        (
-                            "accuracy".to_string(),
-                            Score::float(rate * 100.0, ScoreUnit::Percent)
-                                .display(format!("{:.1}%", rate * 100.0)),
-                        ),
-                        (
-                            "instances".to_string(),
-                            Score::integer(*len_total, ScoreUnit::Count)
-                                .display(format!("{}/{}", len_correct, len_total)),
-                        ),
-                    ]),
-                );
-            }
-            breakdowns.insert(
-                "By Context Length".to_string(),
-                crate::reports::model::BreakdownTable {
-                    title: "Accuracy by Context Length".to_string(),
-                    rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "RULER: {}/{} needles found ({:.1}%)",
-                    correct,
-                    total,
-                    accuracy * 100.0
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "RULER",
+            "accuracy",
+            Some(("By Task", "Accuracy by Task")),
+            None,
+        )
     }
 }
 

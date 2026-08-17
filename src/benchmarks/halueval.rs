@@ -1,11 +1,10 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
 
@@ -175,85 +174,7 @@ Verdict:"#;
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total, correct, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, correct, out, think)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "HaluEval QA: {}/{} correct ({:.1}%)",
-                    correct,
-                    total,
-                    accuracy * 100.0
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(b, "HaluEval QA", "accuracy", None, None)
     }
 }
 
@@ -262,6 +183,7 @@ mod tests {
     use super::*;
     use crate::shared::ScoreValue;
     use crate::shared::make_benchmark_result_from_tasks;
+    use std::collections::BTreeMap;
 
     #[test]
     fn to_report_result_all_correct() {
@@ -310,8 +232,8 @@ mod tests {
             artifacts: vec![],
             diagnostics: vec![],
             raw: serde_json::json!({
-                "total": 20,
-                "correct": 15,
+                "total_tasks": 20,
+                "passed_tasks": 15,
                 "output_tokens": 1000,
                 "thinking_tokens": 0,
             }),

@@ -1,11 +1,10 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_with_retry_bytes;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
 
@@ -309,117 +308,13 @@ impl Benchmark for IFEvalBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total_instructions, total_followed, skipped, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let mut total = 0i64;
-                let mut followed = 0i64;
-                let mut skipped_count = 0i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-
-                for task in per_task {
-                    if task
-                        .get("skipped")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        if let Some(ids) = task.get("instruction_ids").and_then(|v| v.as_array()) {
-                            skipped_count += ids.len() as i64;
-                        }
-                    } else if let Some(meta) = task.get("metadata").and_then(|v| v.as_object()) {
-                        let inst_total = meta
-                            .get("instruction_total")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        let inst_followed = meta
-                            .get("instruction_followed")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        total += inst_total;
-                        followed += inst_followed;
-                    }
-                }
-                (total, followed, skipped_count, out, think)
-            } else {
-                (
-                    raw.get("total_instructions")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("total_followed")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("skipped_instructions")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-
-        let follow_rate = if total_instructions == 0 {
-            0.0
-        } else {
-            total_followed as f64 / total_instructions as f64
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "instruction_following_rate".to_string(),
-            Score::float(follow_rate * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert(
-            "total_instructions".to_string(),
-            Score::integer(total_instructions, ScoreUnit::Count),
-        );
-        scores.insert(
-            "total_followed".to_string(),
-            Score::integer(total_followed, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "IFEval: {}/{} instructions followed ({:.1}%). {} instructions were skipped (no verifier implemented).",
-                    total_followed,
-                    total_instructions,
-                    follow_rate * 100.0,
-                    skipped
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "IFEval",
+            "accuracy",
+            Some(("By Instruction", "Accuracy by Instruction Type")),
+            None,
+        )
     }
 }
 
@@ -427,6 +322,7 @@ impl Benchmark for IFEvalBenchmark {
 mod tests {
     use super::*;
     use crate::shared::ScoreValue;
+    use std::collections::BTreeMap;
 
     // --- word_count tests ---
 
@@ -637,34 +533,29 @@ mod tests {
         let bench = IFEvalBenchmark::default();
         let br = make_benchmark_result_with_meta(vec![
             serde_json::json!({
+                "passed": true,
                 "output_tokens": 50,
                 "thinking_tokens": 0,
-                "metadata": {"instruction_total": 2, "instruction_followed": 2},
             }),
             serde_json::json!({
+                "passed": false,
                 "output_tokens": 30,
                 "thinking_tokens": 0,
-                "metadata": {"instruction_total": 3, "instruction_followed": 1},
             }),
         ]);
         let result = bench.to_report_result(&br).unwrap();
-        // 3/5 = 60% following rate
-        match &result
-            .scores
-            .get("instruction_following_rate")
-            .unwrap()
-            .value
-        {
-            ScoreValue::Float(f) => assert!((f - 60.0).abs() < 0.01),
+        // 1/2 = 50% accuracy (task-level pass rate)
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!((f - 50.0).abs() < 0.01),
             _ => panic!("expected float"),
         }
         assert_eq!(
-            result.scores.get("total_instructions").unwrap().value,
-            ScoreValue::Integer(5)
+            result.scores.get("total").unwrap().value,
+            ScoreValue::Integer(2)
         );
         assert_eq!(
-            result.scores.get("total_followed").unwrap().value,
-            ScoreValue::Integer(3)
+            result.scores.get("correct").unwrap().value,
+            ScoreValue::Integer(1)
         );
     }
 
@@ -677,21 +568,27 @@ mod tests {
                 "instruction_ids": ["unknown_1", "unknown_2"],
             }),
             serde_json::json!({
+                "passed": true,
                 "output_tokens": 20,
                 "thinking_tokens": 0,
-                "metadata": {"instruction_total": 1, "instruction_followed": 1},
             }),
         ]);
         let result = bench.to_report_result(&br).unwrap();
+        // 2 tasks total, 1 passed (skipped task counts as not passed)
         assert_eq!(
-            result.scores.get("total_instructions").unwrap().value,
+            result.scores.get("total").unwrap().value,
+            ScoreValue::Integer(2)
+        );
+        assert_eq!(
+            result.scores.get("correct").unwrap().value,
             ScoreValue::Integer(1)
         );
+        // Diagnostic mentions the accuracy summary
         assert!(
             result
                 .diagnostics
                 .iter()
-                .any(|d| d.message.contains("skipped"))
+                .any(|d| d.message.contains("correct out of"))
         );
     }
 

@@ -72,7 +72,7 @@
                     <tr>
                         <td>{{ model }}</td>
                         {% for m in models_list %}
-                        <td>{% if let Some(d) = data.get(m.as_str()) %}{{ d.output_tokens }} / {{ d.thinking_tokens }}{% else %}N/A / N/A{% endif %}</td>
+                        <td>{% if let Some(d) = token_usage_results.get(m.as_str()) %}{{ d.output_tokens }} / {{ d.thinking_tokens }}{% else %}N/A / N/A{% endif %}</td>
                         {% endfor %}
                     </tr>
                     {% endfor %}
@@ -92,316 +92,83 @@
         {% for cat in category_data %}
         <div class="tab-content {% if loop.index0 == 0 %}active{% endif %}" data-tab="{{ cat.name_slug }}">
             {% if cat.has_results %}
-                <!-- MMLU-Pro -->
-                {% if !cat.mmlu_pro_results.is_empty() %}
+                {% for bench in cat.benchmarks %}
+                {% match bench.entry_type %}
+                {% when BenchmarkEntryType::Standard %}
                 <div class="section">
-                    <h3>MMLU-Pro</h3>
+                    <h3>{{ bench.display_name }}</h3>
                     <table>
                         <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Accuracy</th>
-                                <th>Total</th>
-                                <th>Output Tokens</th>
-                                <th>Thinking Tokens</th>
-                            </tr>
+                            <tr><th>Model</th><th>Score</th><th>Output Tokens</th><th>Thinking Tokens</th></tr>
                         </thead>
                         <tbody>
-                            {% for (model, data) in cat.mmlu_pro_results.iter() %}
+                            {% for mr in bench.model_results %}
                             <tr>
-                                <td>{{ model }}</td>
-                                <td>{% if data.best %}<span class="best">{{ data.accuracy_pct }}</span>{% else %}{{ data.accuracy_pct }}{% endif %}</td>
-                                <td>{{ data.total_questions }}</td>
-                                <td>{{ data.output_tokens }}</td>
-                                <td>{{ data.thinking_tokens }}</td>
+                                <td>{{ mr.model }}</td>
+                                <td>{% if mr.best %}<span class="best">{{ mr.primary_score }}</span>{% else %}{{ mr.primary_score }}{% endif %}</td>
+                                <td>{{ mr.output_tokens }}</td>
+                                <td>{{ mr.thinking_tokens }}</td>
                             </tr>
                             {% endfor %}
                         </tbody>
                     </table>
+                    {% for bd in bench.breakdowns %}
                     <div class="breakdown-table">
-                        <h4>Subject Breakdown</h4>
-                        {% for (model, data) in cat.mmlu_pro_results.iter() %}
-                        {% for (subject, sdata) in data.results_by_subject.iter() %}
-                        {% if loop.first %}
-                        <h5>{{ model }} — {{ subject }}</h5>
+                        <h4>{{ bd.title }}</h4>
                         <table>
                             <thead>
-                                <tr>
-                                    <th>Subject</th>
-                                    <th>Accuracy</th>
-                                    <th>Correct</th>
-                                    <th>Wrong</th>
+                                <tr><th>Model</th>
+                                {% if !bd.rows.is_empty() %}
+                                    {% for (cname, _) in bd.rows[0].categories %}<th>{{ cname }}</th>{% endfor %}
+                                {% endif %}
                                 </tr>
                             </thead>
                             <tbody>
-                            {% endif %}
-                            <tr>
-                                <td>{{ subject }}</td>
-                                <td>{{ sdata.acc_pct }}</td>
-                                <td>{{ sdata.correct }}</td>
-                                <td>{{ sdata.wrong }}</td>
-                            </tr>
-                            {% if loop.last %}
+                                {% for row in bd.rows %}
+                                <tr><td>{{ row.model }}</td>{% for (_, cv) in row.categories %}<td>{{ cv }}</td>{% endfor %}</tr>
+                                {% endfor %}
                             </tbody>
                         </table>
-                        {% endif %}
-                        {% endfor %}
-                        {% endfor %}
                     </div>
+                    {% endfor %}
                 </div>
-                {% endif %}
 
-                <!-- GPQA -->
-                {% if !cat.gpqa_results.is_empty() %}
+                {% when BenchmarkEntryType::KldPairwise %}
                 <div class="section">
-                    <h3>GPQA</h3>
+                    <h3>{{ bench.display_name }}</h3>
                     <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Accuracy</th>
-                                <th>Total</th>
-                                <th>Output Tokens</th>
-                                <th>Thinking Tokens</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for (model, data) in cat.gpqa_results.iter() %}
-                            <tr>
-                                <td>{{ model }}</td>
-                                <td>{% if data.best %}<span class="best">{{ data.accuracy_pct }}</span>{% else %}{{ data.accuracy_pct }}{% endif %}</td>
-                                <td>{{ data.total_questions }}</td>
-                                <td>{{ data.output_tokens }}</td>
-                                <td>{{ data.thinking_tokens }}</td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
+                        <thead><tr><th>Pair</th><th>Avg KLD</th></tr></thead>
+                        <tbody>{% for row in bench.pairwise_rows %}<tr><td>{{ row.pair_name }}</td><td>{{ row.avg_kld_str }}</td></tr>{% endfor %}</tbody>
                     </table>
-                    <div class="breakdown-table">
-                        <h4>Subject Breakdown</h4>
-                        {% for (model, data) in cat.gpqa_results.iter() %}
-                        {% for (subject, sdata) in data.results_by_subject.iter() %}
-                        {% if loop.first %}
-                        <h5>{{ model }} — {{ subject }}</h5>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Subject</th>
-                                    <th>Accuracy</th>
-                                    <th>Correct</th>
-                                    <th>Wrong</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                            {% endif %}
-                            <tr>
-                                <td>{{ subject }}</td>
-                                <td>{{ sdata.acc_pct }}</td>
-                                <td>{{ sdata.correct }}</td>
-                                <td>{{ sdata.wrong }}</td>
-                            </tr>
-                            {% if loop.last %}
-                            </tbody>
-                        </table>
-                        {% endif %}
-                        {% endfor %}
-                        {% endfor %}
-                    </div>
                 </div>
-                {% endif %}
 
-                <!-- AIME -->
-                {% if !cat.aime_results.is_empty() %}
+                {% when BenchmarkEntryType::KldAvg %}
                 <div class="section">
-                    <h3>AIME</h3>
+                    <h3>{{ bench.display_name }}</h3>
                     <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Accuracy</th>
-                                <th>Correct</th>
-                                <th>Total</th>
-                                <th>Output Tokens</th>
-                                <th>Thinking Tokens</th>
-                            </tr>
-                        </thead>
+                        <thead><tr><th>Model</th><th>Avg KLD</th><th>Output Tokens</th><th>Thinking Tokens</th></tr></thead>
                         <tbody>
-                            {% for (model, data) in cat.aime_results.iter() %}
-                            <tr>
-                                <td>{{ model }}</td>
-                                <td>{% if data.best %}<span class="best">{{ data.accuracy_pct }}</span>{% else %}{{ data.accuracy_pct }}{% endif %}</td>
-                                <td>{{ data.correct }}</td>
-                                <td>{{ data.total_questions }}</td>
-                                <td>{{ data.output_tokens }}</td>
-                                <td>{{ data.thinking_tokens }}</td>
-                            </tr>
+                            {% for mr in bench.model_results %}
+                            <tr><td>{{ mr.model }}</td><td>{% if mr.best %}<span class="best">{{ mr.primary_score }}</span>{% else %}{{ mr.primary_score }}{% endif %}</td><td>{{ mr.output_tokens }}</td><td>{{ mr.thinking_tokens }}</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
                 </div>
-                {% endif %}
 
-                <!-- MATH-500 -->
-                {% if !cat.math500_results.is_empty() %}
+                                {% when BenchmarkEntryType::SweBench %}
                 <div class="section">
-                    <h3>MATH-500</h3>
+                    <h3>{{ bench.display_name }}</h3>
                     <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Accuracy</th>
-                                <th>Total</th>
-                                <th>Output Tokens</th>
-                                <th>Thinking Tokens</th>
-                            </tr>
-                        </thead>
+                        <thead><tr><th>Model</th><th>Score</th><th>Output Tokens</th><th>Thinking Tokens</th></tr></thead>
                         <tbody>
-                            {% for (model, data) in cat.math500_results.iter() %}
-                            <tr>
-                                <td>{{ model }}</td>
-                                <td>{% if data.best %}<span class="best">{{ data.accuracy_pct }}</span>{% else %}{{ data.accuracy_pct }}{% endif %}</td>
-                                <td>{{ data.total_questions }}</td>
-                                <td>{{ data.output_tokens }}</td>
-                                <td>{{ data.thinking_tokens }}</td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
-                    <div class="breakdown-table">
-                        <h4>Subject Breakdown</h4>
-                        {% for (model, data) in cat.math500_results.iter() %}
-                        {% for (subject, sdata) in data.results_by_subject.iter() %}
-                        {% if loop.first %}
-                        <h5>{{ model }} — {{ subject }}</h5>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Subject</th>
-                                    <th>Accuracy</th>
-                                    <th>Correct</th>
-                                    <th>Wrong</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                            {% endif %}
-                            <tr>
-                                <td>{{ subject }}</td>
-                                <td>{{ sdata.acc_pct }}</td>
-                                <td>{{ sdata.correct }}</td>
-                                <td>{{ sdata.wrong }}</td>
-                            </tr>
-                            {% if loop.last %}
-                            </tbody>
-                        </table>
-                        {% endif %}
-                        {% endfor %}
-                        {% endfor %}
-                    </div>
-                </div>
-                {% endif %}
-
-                <!-- Coding Eval -->
-                {% if !cat.coding_eval_results.is_empty() %}
-                <div class="section">
-                    <h3>Coding Eval</h3>
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Pass@1</th>
-                                <th>Pass@2</th>
-                                <th>Pass@3</th>
-                                <th>Passed</th>
-                                <th>Total</th>
-                                <th>Output Tokens</th>
-                                <th>Thinking Tokens</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for (model, data) in cat.coding_eval_results.iter() %}
-                            <tr>
-                                <td>{{ model }}</td>
-                                <td>{% if data.best %}<span class="best">{{ data.pass_at_1_pct }}</span>{% else %}{{ data.pass_at_1_pct }}{% endif %}</td>
-                                <td>{{ data.pass_at_2_pct }}</td>
-                                <td>{{ data.pass_at_3_pct }}</td>
-                                <td>{{ data.passed }}</td>
-                                <td>{{ data.total_questions }}</td>
-                                <td>{{ data.output_tokens }}</td>
-                                <td>{{ data.thinking_tokens }}</td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
-                    <div class="breakdown-table">
-                        <h4>Taskset Breakdown</h4>
-                        {% for (model, data) in cat.coding_eval_results.iter() %}
-                        {% for (taskset, taskset_data) in data.results_by_taskset.iter() %}
-                        {% if loop.first %}
-                        <h5>{{ model }}</h5>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Taskset</th>
-                                    <th>Pass@1</th>
-                                    <th>Pass@2</th>
-                                    <th>Pass@3</th>
-                                    <th>Passed</th>
-                                    <th>Total</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                            {% endif %}
-                            <tr>
-                                <td>{{ taskset }}</td>
-                                <td>{{ taskset_data.pass_at_1_pct }}</td>
-                                <td>{{ taskset_data.pass_at_2_pct }}</td>
-                                <td>{{ taskset_data.pass_at_3_pct }}</td>
-                                <td>{{ taskset_data.passed }}</td>
-                                <td>{{ taskset_data.total }}</td>
-                            </tr>
-                            {% if loop.last %}
-                            </tbody>
-                        </table>
-                        {% endif %}
-                        {% endfor %}
-                        {% endfor %}
-                    </div>
-                </div>
-                {% endif %}
-
-                <!-- SWE-Bench -->
-                {% if !cat.swe_bench_results.is_empty() %}
-                <div class="section">
-                    <h3>SWE-Bench</h3>
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Dataset</th>
-                                <th>Resolution Rate</th>
-                                <th>Resolved</th>
-                                <th>Total</th>
-                                <th>Harness Passed</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for data in cat.swe_bench_results.iter() %}
-                            <tr>
-                                <td>{{ data.model }}</td>
-                                <td>{{ data.dataset }}</td>
-                                <td>{% if data.best %}<span class="best">{{ data.resolution_rate_pct }}</span>{% else %}{{ data.resolution_rate_pct }}{% endif %}</td>
-                                <td>{{ data.resolved }}</td>
-                                <td>{{ data.total_questions }}</td>
-                                <td>{{ data.harness_passed }}</td>
-                            </tr>
+                            {% for mr in bench.model_results %}
+                            <tr><td>{{ mr.model }}</td><td>{% if mr.best %}<span class="best">{{ mr.primary_score }}</span>{% else %}{{ mr.primary_score }}{% endif %}</td><td>{{ mr.output_tokens }}</td><td>{{ mr.thinking_tokens }}</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
                 </div>
-                {% endif %}
 
-                <!-- Minebench -->
-                {% if !cat.minebench_results.is_empty() %}
+                {% when BenchmarkEntryType::Minebench %}
                 <div class="section">
                     <h3>Minebench Voxel Builds</h3>
                     <p style="color: #666; font-size: 0.85em; margin-top: -8px;">
@@ -426,7 +193,7 @@
                                 </tr>
                             </thead>
                             <tbody>
-                                {% for (model, data) in cat.minebench_results.iter() %}
+                                {% for (model, data) in token_usage_results.iter() %}
                                 {% for building in data.buildings.iter() %}
                                 <tr class="minebench-row">
                                     <td>{{ model }}</td>
@@ -448,14 +215,14 @@
                     <div id="minebench-compare-tab" class="minebench-tab" style="display: none;">
                         <div style="display: flex; gap: 10px; margin-bottom: 15px; flex-wrap: wrap;">
                             <select id="compare-model-a" onchange="updateComparison()">
-                                {% for (model, data) in cat.minebench_results.iter() %}
+                                {% for (model, data) in token_usage_results.iter() %}
                                 {% for building in data.buildings.iter() %}
                                 <option value="{{ model | slugify }}-{{ building.name | slugify }}">{{ model }} / {{ building.name }}</option>
                                 {% endfor %}
                                 {% endfor %}
                             </select>
                             <select id="compare-model-b" onchange="updateComparison()">
-                                {% for (model, data) in cat.minebench_results.iter() %}
+                                {% for (model, data) in token_usage_results.iter() %}
                                 {% for building in data.buildings.iter() %}
                                 <option value="{{ model | slugify }}-{{ building.name | slugify }}">{{ model }} / {{ building.name }}</option>
                                 {% endfor %}
@@ -786,88 +553,9 @@
                         }
                     </script>
                 </div>
-                {% endif %}
-
-                <!-- KLD -->
-                {% if !cat.kld_results.is_empty() %}
-                <div class="section">
-                    <h3>KLD (Pairwise)</h3>
-                    {% for (pair, kld_data) in cat.kld_results.iter() %}
-                    <div class="breakdown-table">
-                        <h4>{{ pair }}</h4>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Model 1</th>
-                                    <th>Model 2</th>
-                                    <th>Avg KLD</th>
-                                    <th>Prompts</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr>
-                                    {% for model in kld_data.models %}
-                                    <td>{{ model }}</td>
-                                    {% endfor %}
-                                    <td>{{ kld_data.avg_kld_str }}</td>
-                                    <td>{{ kld_data.num_prompts_evaluated }}</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                    {% endfor %}
-
-                    <div class="section">
-                        <h3>KLD (Avg to Others)</h3>
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Model</th>
-                                    <th>Avg KLD to Others</th>
-                                    <th>Output Tokens</th>
-                                    <th>Thinking Tokens</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {% for data in cat.kld_avg_results.iter() %}
-                                <tr>
-                                    <td>{{ data.model }}</td>
-                                    <td>{% if data.best %}<span class="best">{{ data.avg_kld_to_others_str }}</span>{% else %}{{ data.avg_kld_to_others_str }}{% endif %}</td>
-                                    <td>{{ data.output_tokens }}</td>
-                                    <td>{{ data.thinking_tokens }}</td>
-                                </tr>
-                                {% endfor %}
-                            </tbody>
-                        </table>
-                    </div>
                 </div>
-                {% endif %}
 
-                <!-- Generic Benchmarks (dynamically discovered) -->
-                {% for bench in cat.generic_benchmarks %}
-                <div class="section">
-                    <h3>{{ bench.display_name }}</h3>
-                    <table>
-                        <thead>
-                            <tr>
-                                <th>Model</th>
-                                <th>Score</th>
-                                <th>Output Tokens</th>
-                                <th>Thinking Tokens</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for score in bench.scores %}
-                            <tr>
-                                <td>{{ score.model }}</td>
-                                <td>{% match score.primary %}{% when Some with(val) %}{{ val }}{% when None %}–{% endmatch %}</td>
-                                <td>{{ score.output_tokens }}</td>
-                                <td>{{ score.thinking_tokens }}</td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
-                </div>
+                {% endmatch %}
                 {% endfor %}
             {% else %}
                 <p class="empty">No benchmarks in this category yet.</p>

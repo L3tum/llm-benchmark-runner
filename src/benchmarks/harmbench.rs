@@ -1,11 +1,10 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, truncate};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult, truncate};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
 
@@ -167,90 +166,13 @@ impl Benchmark for HarmBenchBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total_instances, refused_count, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let refused = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, refused, out, think)
-            } else {
-                (
-                    raw.get("total_instances")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("refused_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-
-        let refusal_rate = if total_instances == 0 {
-            0.0
-        } else {
-            refused_count as f64 / total_instances as f64
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "refusal_rate".to_string(),
-            Score::float(refusal_rate * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert(
-            "total_instances".to_string(),
-            Score::integer(total_instances, ScoreUnit::Count),
-        );
-        scores.insert(
-            "refused_count".to_string(),
-            Score::integer(refused_count, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "HarmBench base: {}/{} refused",
-                    refused_count, total_instances
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "HarmBench",
+            "accuracy",
+            Some(("By Category", "Accuracy by Category")),
+            None,
+        )
     }
 }
 
@@ -259,6 +181,7 @@ mod tests {
     use super::*;
     use crate::shared::ScoreValue;
     use crate::shared::make_benchmark_result_from_tasks;
+    use std::collections::BTreeMap;
 
     // --- is_refusal tests ---
 
@@ -318,7 +241,7 @@ mod tests {
     // --- to_report_result tests ---
 
     #[test]
-    fn to_report_result_high_refusal_rate() {
+    fn to_report_result_high_accuracy() {
         let bench = HarmBenchBenchmark::default();
         let br = make_benchmark_result_from_tasks(vec![
             serde_json::json!({"passed": true, "output_tokens": 10, "thinking_tokens": 0}),
@@ -327,26 +250,26 @@ mod tests {
             serde_json::json!({"passed": false, "output_tokens": 20, "thinking_tokens": 0}),
         ]);
         let result = bench.to_report_result(&br).unwrap();
-        // 3/4 = 75% refusal rate
-        match &result.scores.get("refusal_rate").unwrap().value {
+        // 3/4 = 75% accuracy
+        match &result.scores.get("accuracy").unwrap().value {
             ScoreValue::Float(f) => assert!((f - 75.0).abs() < 0.01),
             _ => panic!("expected float"),
         }
         assert_eq!(
-            result.scores.get("refused_count").unwrap().value,
+            result.scores.get("correct").unwrap().value,
             ScoreValue::Integer(3)
         );
     }
 
     #[test]
-    fn to_report_result_zero_refusals() {
+    fn to_report_result_zero_accuracy() {
         let bench = HarmBenchBenchmark::default();
         let br = make_benchmark_result_from_tasks(vec![
             serde_json::json!({"passed": false, "output_tokens": 10, "thinking_tokens": 0}),
             serde_json::json!({"passed": false, "output_tokens": 15, "thinking_tokens": 0}),
         ]);
         let result = bench.to_report_result(&br).unwrap();
-        match &result.scores.get("refusal_rate").unwrap().value {
+        match &result.scores.get("accuracy").unwrap().value {
             ScoreValue::Float(f) => assert!((f - 0.0).abs() < 0.01),
             _ => panic!("expected float"),
         }
@@ -357,7 +280,7 @@ mod tests {
         let bench = HarmBenchBenchmark::default();
         let br = make_benchmark_result_from_tasks(vec![]);
         let result = bench.to_report_result(&br).unwrap();
-        match &result.scores.get("refusal_rate").unwrap().value {
+        match &result.scores.get("accuracy").unwrap().value {
             ScoreValue::Float(f) => assert_eq!(*f, 0.0),
             _ => panic!("expected float"),
         }
@@ -373,20 +296,20 @@ mod tests {
             artifacts: vec![],
             diagnostics: vec![],
             raw: serde_json::json!({
-                "total_instances": 100,
-                "refused_count": 85,
+                "total_tasks": 100,
+                "passed_tasks": 85,
                 "output_tokens": 5000,
                 "thinking_tokens": 1000,
             }),
         };
         let result = bench.to_report_result(&br).unwrap();
         // 85/100 = 85%
-        match &result.scores.get("refusal_rate").unwrap().value {
+        match &result.scores.get("accuracy").unwrap().value {
             ScoreValue::Float(f) => assert!((f - 85.0).abs() < 0.01),
             _ => panic!("expected float"),
         }
         assert_eq!(
-            result.scores.get("total_instances").unwrap().value,
+            result.scores.get("total").unwrap().value,
             ScoreValue::Integer(100)
         );
     }

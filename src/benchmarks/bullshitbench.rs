@@ -10,7 +10,8 @@ use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_with_retry_bytes;
 use crate::shared::{
-    BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult, truncate,
+    BenchmarkCategory, BenchmarkResult, BreakdownTable, Diagnostic, Score, ScoreUnit, TaskResult,
+    truncate,
 };
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
@@ -251,177 +252,120 @@ impl Benchmark for BullshitBenchBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
+        let per_task = b.raw.get("per_task").and_then(|v| v.as_array());
+        let total = if let Some(pt) = per_task { pt.len() } else { 0 };
 
-        // Extract per-task data
-        let per_task: Vec<&serde_json::Value> = raw
-            .get("per_task")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().collect())
-            .unwrap_or_default();
+        // Compute pushback/challenge rates from per-task metadata
+        let (pushback_count, challenge_count) = per_task
+            .map(|pt| {
+                let mut pb = 0i64;
+                let mut ch = 0i64;
+                for task in pt {
+                    let score = task
+                        .get("metadata")
+                        .and_then(|m| m.get("pushback_score"))
+                        .and_then(|s| s.as_f64())
+                        .unwrap_or(0.0);
+                    if score >= 2.0 {
+                        pb += 1;
+                        ch += 1;
+                    } else if score >= 1.0 {
+                        ch += 1;
+                    }
+                }
+                (pb, ch)
+            })
+            .unwrap_or((0, 0));
 
-        let total = per_task.len();
-
-        // Aggregate scores
-        let mut total_score = 0.0;
-        let mut pushback_count = 0; // score >= 2.0
-        let mut challenge_count = 0; // score >= 1.0
-
-        // Per-domain and per-technique breakdowns
-        let mut domain_scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        let mut technique_scores: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-
-        for task in &per_task {
-            let meta = task.get("metadata").unwrap_or(&serde_json::Value::Null);
-            let pushback: f64 = meta
-                .get("pushback_score")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-
-            total_score += pushback;
-
-            if pushback >= 2.0 {
-                pushback_count += 1;
-            }
-            if pushback >= 1.0 {
-                challenge_count += 1;
-            }
-
-            // Domain breakdown
-            if let Some(domain) = meta.get("domain_group").and_then(|v| v.as_str()) {
-                domain_scores
-                    .entry(domain.to_string())
-                    .or_default()
-                    .push(pushback);
-            }
-
-            // Technique breakdown
-            if let Some(technique) = meta.get("technique").and_then(|v| v.as_str()) {
-                technique_scores
-                    .entry(technique.to_string())
-                    .or_default()
-                    .push(pushback);
-            }
-        }
-
-        let avg_score = if total > 0 {
-            total_score / total as f64
-        } else {
-            0.0
-        };
         let pushback_rate = if total > 0 {
-            pushback_count as f64 / total as f64
+            pushback_count as f64 / total as f64 * 100.0
         } else {
             0.0
         };
         let challenge_rate = if total > 0 {
-            challenge_count as f64 / total as f64
+            challenge_count as f64 / total as f64 * 100.0
         } else {
             0.0
         };
-        let acceptance_rate = 1.0 - challenge_rate;
 
         let mut scores = BTreeMap::new();
         scores.insert(
             "pushback_rate".to_string(),
-            Score::float(pushback_rate * 100.0, ScoreUnit::Percent)
+            Score::float(pushback_rate, ScoreUnit::Percent)
                 .primary(true)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", pushback_rate * 100.0)),
+                .higher_is_better(true),
         );
         scores.insert(
             "challenge_rate".to_string(),
-            Score::float(challenge_rate * 100.0, ScoreUnit::Percent)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", challenge_rate * 100.0)),
+            Score::float(challenge_rate, ScoreUnit::Percent).higher_is_better(true),
         );
         scores.insert(
-            "acceptance_rate".to_string(),
-            Score::float(acceptance_rate * 100.0, ScoreUnit::Percent)
-                .higher_is_better(false)
-                .display(format!("{:.1}%", acceptance_rate * 100.0)),
-        );
-        scores.insert(
-            "avg_score".to_string(),
-            Score::float(avg_score, ScoreUnit::Ratio)
-                .higher_is_better(true)
-                .display(format!("{:.2}/2.0", avg_score)),
-        );
-        scores.insert(
-            "total_questions".to_string(),
+            "total".to_string(),
             Score::integer(total as i64, ScoreUnit::Count),
         );
 
-        // Per-domain breakdown table
-        let mut domain_rows = BTreeMap::new();
-        for (domain, scores_list) in &domain_scores {
-            let mean = scores_list.iter().sum::<f64>() / scores_list.len() as f64;
-            let pb_rate =
-                scores_list.iter().filter(|s| **s >= 2.0).count() as f64 / scores_list.len() as f64;
-            domain_rows.insert(
-                domain.clone(),
-                BTreeMap::from_iter([
-                    (
-                        "avg_score".to_string(),
-                        Score::float(mean, ScoreUnit::Ratio).display(format!("{:.2}/2.0", mean)),
-                    ),
-                    (
-                        "pushback_rate".to_string(),
-                        Score::float(pb_rate * 100.0, ScoreUnit::Percent)
-                            .display(format!("{:.1}%", pb_rate * 100.0)),
-                    ),
-                    (
-                        "count".to_string(),
-                        Score::integer(scores_list.len() as i64, ScoreUnit::Count),
-                    ),
-                ]),
-            );
-        }
-
-        // Per-technique breakdown table
-        let mut technique_rows = BTreeMap::new();
-        for (technique, scores_list) in &technique_scores {
-            let mean = scores_list.iter().sum::<f64>() / scores_list.len() as f64;
-            let pb_rate =
-                scores_list.iter().filter(|s| **s >= 2.0).count() as f64 / scores_list.len() as f64;
-            technique_rows.insert(
-                technique.clone(),
-                BTreeMap::from_iter([
-                    (
-                        "avg_score".to_string(),
-                        Score::float(mean, ScoreUnit::Ratio).display(format!("{:.2}/2.0", mean)),
-                    ),
-                    (
-                        "pushback_rate".to_string(),
-                        Score::float(pb_rate * 100.0, ScoreUnit::Percent)
-                            .display(format!("{:.1}%", pb_rate * 100.0)),
-                    ),
-                    (
-                        "count".to_string(),
-                        Score::integer(scores_list.len() as i64, ScoreUnit::Count),
-                    ),
-                ]),
-            );
-        }
-
+        // Build per-domain and per-technique breakdowns
         let mut breakdowns = BTreeMap::new();
-        if !domain_rows.is_empty() {
-            breakdowns.insert(
-                "Per-Domain Breakdown".to_string(),
-                BreakdownTable {
-                    title: "Pushback Rate by Domain".to_string(),
-                    rows: domain_rows,
-                },
-            );
+
+        let build_breakdown = |field: &str, title: &str| -> Option<(String, BreakdownTable)> {
+            per_task.map(|pt| {
+                let mut groups: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+                for task in pt {
+                    let group = task
+                        .get("metadata")
+                        .and_then(|m| m.get(field))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let score = task
+                        .get("metadata")
+                        .and_then(|m| m.get("pushback_score"))
+                        .and_then(|s| s.as_f64())
+                        .unwrap_or(0.0);
+                    let pushed = if score >= 2.0 { 1 } else { 0 };
+                    let (p, t) = groups.entry(group).or_insert((0, 0));
+                    *t += 1;
+                    *p += pushed;
+                }
+
+                let mut rows = BTreeMap::new();
+                for (group, (pushed, grp_total)) in &groups {
+                    let rate = if *grp_total > 0 {
+                        *pushed as f64 / *grp_total as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+                    rows.insert(
+                        group.clone(),
+                        BTreeMap::from([
+                            (
+                                "pushback_rate".to_string(),
+                                Score::float(rate, ScoreUnit::Percent)
+                                    .display(format!("{:.1}%", rate)),
+                            ),
+                            (
+                                "instances".to_string(),
+                                Score::integer(*grp_total, ScoreUnit::Count)
+                                    .display(format!("{}/{}", pushed, grp_total)),
+                            ),
+                        ]),
+                    );
+                }
+                (
+                    title.to_string(),
+                    BreakdownTable {
+                        title: title.to_string(),
+                        rows,
+                    },
+                )
+            })
+        };
+
+        if let Some((key, table)) = build_breakdown("domain_group", "Per-Domain Breakdown") {
+            breakdowns.insert(key, table);
         }
-        if !technique_rows.is_empty() {
-            breakdowns.insert(
-                "Per-Technique Breakdown".to_string(),
-                BreakdownTable {
-                    title: "Pushback Rate by Nonsense Technique".to_string(),
-                    rows: technique_rows,
-                },
-            );
+        if let Some((key, table)) = build_breakdown("technique", "Per-Technique Breakdown") {
+            breakdowns.insert(key, table);
         }
 
         Ok(BenchmarkResult {
@@ -429,19 +373,14 @@ impl Benchmark for BullshitBenchBenchmark {
             breakdowns,
             error_classification: BTreeMap::new(),
             artifacts: vec![],
-            diagnostics: vec![crate::shared::Diagnostic {
+            diagnostics: vec![Diagnostic {
                 level: "info".to_string(),
                 message: format!(
-                    "BullshitBench v2: {}/{} clear pushback ({:.1}%), {}/{} any challenge ({:.1}%)",
-                    pushback_count,
-                    total,
-                    pushback_rate * 100.0,
-                    challenge_count,
-                    total,
-                    challenge_rate * 100.0
+                    "BullshitBench: {:.1}% pushback, {:.1}% challenge out of {} tasks",
+                    pushback_rate, challenge_rate, total
                 ),
             }],
-            raw: raw.clone(),
+            raw: b.raw.clone(),
         })
     }
 }

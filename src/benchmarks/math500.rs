@@ -172,69 +172,7 @@ impl Benchmark for Math500Benchmark {
         let raw = &b.raw;
         use crate::shared::{BreakdownTable, Score, ScoreUnit};
 
-        let (total, correct, _wrong, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let wrong = total - correct;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, correct, wrong, out, think)
-            } else {
-                (
-                    raw.get("total_questions")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert(
-            "total_questions".to_string(),
-            Score::integer(total, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
+        let scores = crate::shared::to_report_scores_from_result(b, "pass_rate", "accuracy", true);
 
         // Subject breakdown from per_task
         let mut subject_rows = BTreeMap::new();

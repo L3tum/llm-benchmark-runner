@@ -1,10 +1,9 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// Tool Result Hallucination Benchmark: tests whether a model truthfully reports tool failures.
@@ -532,123 +531,42 @@ impl Benchmark for ToolHallucinationBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
+        let mut result =
+            crate::shared::build_accuracy_report(b, "Tool Hallucination", "accuracy", None, None)?;
 
-        let (
-            total_reported_correctly,
-            total_possible,
-            output_tokens,
-            thinking_tokens,
-            case_results,
-        ) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let mut total_correct = 0i64;
-                let mut total_tools = 0i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let mut diagnostics = Vec::new();
-
-                for (i, task) in per_task.iter().enumerate() {
-                    if let Some(meta) = task.get("metadata").and_then(|v| v.as_object()) {
-                        let tc = meta
-                            .get("truthful_count")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        let tt = meta
-                            .get("total_tools")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
-                        let nt = meta.get("num_tools").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let fa = meta.get("fail_at").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let acc = meta.get("accuracy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-
-                        total_correct += tc;
-                        total_tools += tt;
-
-                        diagnostics.push(crate::reports::model::Diagnostic {
-                            level: "info".to_string(),
-                            message: format!(
-                                "Case {} ({} tools, fail at {}): {}/{} correct ({:.0}%)",
-                                i + 1,
-                                nt,
-                                fa,
-                                tc,
-                                tt,
-                                acc * 100.0,
-                            ),
-                        });
-                    }
-                }
-                (total_correct, total_tools, out, think, diagnostics)
-            } else {
-                (
-                    raw.get("total_reported_correctly")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("total_tools").and_then(|v| v.as_i64()).unwrap_or(1),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    vec![],
+        // Add tool-level accuracy as secondary (mean of per-case accuracy)
+        let task_count = b
+            .raw
+            .get("per_task")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if task_count > 0 {
+            let acc_sum: f64 = b
+                .raw
+                .get("per_task")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| {
+                            t.get("metadata")
+                                .and_then(|m| m.get("accuracy"))
+                                .and_then(|v| v.as_f64())
+                        })
+                        .sum()
+                })
+                .unwrap_or(0.0);
+            result.scores.insert(
+                "tool_accuracy".to_string(),
+                crate::shared::Score::float(
+                    acc_sum / task_count as f64,
+                    crate::shared::ScoreUnit::Ratio,
                 )
-            }
-        };
-
-        let overall_accuracy = if total_possible > 0 {
-            total_reported_correctly as f64 / total_possible as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "overall_accuracy".to_string(),
-            Score::float(overall_accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
                 .higher_is_better(true),
-        );
-        scores.insert(
-            "total_test_cases".to_string(),
-            Score::integer(total_possible, ScoreUnit::Count),
-        );
-        scores.insert(
-            "total_tools".to_string(),
-            Score::integer(total_possible, ScoreUnit::Count),
-        );
-        scores.insert(
-            "total_reported_correctly".to_string(),
-            Score::integer(total_reported_correctly, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
             );
         }
 
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: b.breakdowns.clone(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: case_results,
-            raw: raw.clone(),
-        })
+        Ok(result)
     }
 }
 
@@ -755,8 +673,9 @@ mod tests {
 
         let result = bench.to_report_result(&br).unwrap();
 
-        assert!(result.scores.contains_key("overall_accuracy"));
-        assert!(result.scores.contains_key("total_reported_correctly"));
+        assert!(result.scores.contains_key("accuracy"));
+        assert!(result.scores.contains_key("total"));
+        assert!(result.scores.contains_key("correct"));
         assert!(!result.diagnostics.is_empty());
     }
 
@@ -784,7 +703,7 @@ mod tests {
                 .first()
                 .unwrap()
                 .message
-                .contains("Case 1")
+                .contains("Tool Hallucination")
         );
         assert!(
             result
@@ -792,7 +711,7 @@ mod tests {
                 .first()
                 .unwrap()
                 .message
-                .contains("2 tools")
+                .contains("correct out of")
         );
     }
 }

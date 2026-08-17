@@ -167,23 +167,14 @@ Label:"#;
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         let raw = &b.raw;
 
-        let (total, correct, output_tokens, thinking_tokens, label_stats) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
+        // Standard metrics from typed b.scores (pass_rate → accuracy, tokens)
+        let mut scores =
+            crate::shared::to_report_scores_from_result(b, "pass_rate", "accuracy", false);
 
-                let mut label_stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        // Custom: extract label breakdown from per_task
+        let label_stats = {
+            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
+                let mut stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
                 for task in per_task {
                     if let Some(label) = task
                         .get("categories")
@@ -191,7 +182,7 @@ Label:"#;
                         .and_then(|arr| arr.first())
                         .and_then(|v| v.as_str())
                     {
-                        let (p, t) = label_stats.entry(label.to_string()).or_insert((0, 0));
+                        let (p, t) = stats.entry(label.to_string()).or_insert((0, 0));
                         *t += 1;
                         if task
                             .get("passed")
@@ -202,52 +193,14 @@ Label:"#;
                         }
                     }
                 }
-                (total, correct, out, think, label_stats)
+                stats
             } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    BTreeMap::new(),
-                )
+                BTreeMap::new()
             }
         };
 
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
+        let total = raw.get("total_tasks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let correct = raw.get("passed_tasks").and_then(|v| v.as_i64()).unwrap_or(0);
 
         // Label breakdown
         let mut breakdowns = BTreeMap::new();
@@ -283,6 +236,12 @@ Label:"#;
                 },
             );
         }
+
+        let accuracy = if total > 0 {
+            correct as f64 / total as f64
+        } else {
+            0.0
+        };
 
         Ok(BenchmarkResult {
             scores,

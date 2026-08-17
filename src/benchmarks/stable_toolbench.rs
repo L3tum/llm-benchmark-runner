@@ -165,10 +165,12 @@ impl Benchmark for StableToolBenchBenchmark {
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         let raw = &b.raw;
 
-        // Both execute() and execute_one() paths now emit per_task format.
-        // Extract metrics from the per_task array and the aggregate raw fields.
+        // Standard metrics from typed b.scores (pass_rate → simulated_pass_rate, tokens)
+        let mut scores =
+            crate::shared::to_report_scores_from_result(b, "pass_rate", "simulated_pass_rate", false);
+
+        // Custom metrics: extract tool/API evaluation data from per_task
         let (
-            pass_rate,
             tool_selection_accuracy,
             precision,
             recall,
@@ -176,8 +178,6 @@ impl Benchmark for StableToolBenchBenchmark {
             param_completeness,
             total_instances,
             passed_instances,
-            output_tokens,
-            thinking_tokens,
             per_task_array,
         ) = {
             let per_task = raw.get("per_task").and_then(|v| v.as_array());
@@ -188,14 +188,6 @@ impl Benchmark for StableToolBenchBenchmark {
                     .iter()
                     .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
                     .count() as i64;
-                let total_out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let total_think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
 
                 let mut total_tp = 0usize;
                 let mut total_fp = 0usize;
@@ -252,11 +244,6 @@ impl Benchmark for StableToolBenchBenchmark {
 
                 (
                     if total > 0 {
-                        passed as f64 / total as f64
-                    } else {
-                        0.0
-                    },
-                    if total > 0 {
                         tool_correct as f64 / total as f64
                     } else {
                         0.0
@@ -271,14 +258,11 @@ impl Benchmark for StableToolBenchBenchmark {
                     },
                     total,
                     passed,
-                    total_out,
-                    total_think,
                     Some(per_task),
                 )
             } else {
                 // Fallback: read aggregate fields directly from raw (e.g., deserialized results)
                 (
-                    raw.get("pass_rate").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     raw.get("tool_selection_accuracy")
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0),
@@ -298,25 +282,12 @@ impl Benchmark for StableToolBenchBenchmark {
                     raw.get("passed_instances")
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
                     None,
                 )
             }
         };
 
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "simulated_pass_rate".to_string(),
-            Score::float(pass_rate, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", pass_rate * 100.0)),
-        );
+        // Add custom scores on top
         scores.insert(
             "tool_selection_accuracy".to_string(),
             Score::float(tool_selection_accuracy, ScoreUnit::Percent)
@@ -352,19 +323,6 @@ impl Benchmark for StableToolBenchBenchmark {
             Score::integer(passed_instances, ScoreUnit::Count)
                 .display(format!("{}/{}", passed_instances, total_instances)),
         );
-
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
 
         // Domain breakdown
         let mut breakdowns = BTreeMap::new();

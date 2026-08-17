@@ -7,6 +7,123 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 mod filters;
+
+// ─── Unified category data types ────────────────────────────────────────────
+
+/// Unified benchmark entry for the HTML report.
+/// Replaces the 12 dedicated result structs.
+#[derive(Serialize, Clone)]
+pub struct CategoryBenchmarkEntry {
+    pub name: String,
+    pub display_name: String,
+    /// Type of benchmark for template rendering decisions.
+    pub entry_type: BenchmarkEntryType,
+    /// Per-model results for this benchmark.
+    pub model_results: Vec<CategoryModelResult>,
+    /// Breakdown tables for this benchmark (e.g., "By Subject", "By Difficulty").
+    pub breakdowns: Vec<BreakdownTableEntry>,
+    /// Pairwise rows for KLD pairwise comparison.
+    pub pairwise_rows: Vec<CategoryPairwiseRow>,
+}
+
+/// Type of benchmark entry — determines how the template renders it.
+#[derive(Serialize, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkEntryType {
+    /// Standard accuracy/pass-rate benchmark with optional breakdowns.
+    Standard,
+    /// KLD pairwise comparison table.
+    KldPairwise,
+    /// KLD average-to-others ranking.
+    KldAvg,
+    /// Minebench — has building viewer.
+    Minebench,
+    /// SWE-Bench — has resolution tracking.
+    SweBench,
+}
+
+/// Single model result within a benchmark.
+#[derive(Serialize, Clone)]
+pub struct CategoryModelResult {
+    pub model: String,
+    pub primary_score: String,
+    pub primary_score_raw: f64,
+    pub output_tokens: String,
+    pub thinking_tokens: String,
+    /// Per-category breakdown values (e.g., "Physics: 42%").
+    pub breakdown_rows: Vec<(String, String)>,
+    /// Whether this model is the best for this benchmark.
+    pub best: bool,
+}
+
+/// A breakdown table (e.g., "By Subject") for a single benchmark.
+#[derive(Serialize, Clone)]
+pub struct BreakdownTableEntry {
+    pub title: String,
+    /// Per-model rows in this table.
+    pub rows: Vec<BreakdownTableRow>,
+}
+
+/// A single row in a breakdown table for a specific model.
+#[derive(Serialize, Clone)]
+pub struct BreakdownTableRow {
+    pub model: String,
+    /// Per-category values (e.g., "Mathematics: 65.0%").
+    pub categories: Vec<(String, String)>,
+}
+
+/// A pairwise comparison row for KLD.
+#[derive(Serialize, Clone)]
+pub struct CategoryPairwiseRow {
+    pub pair_name: String,
+    pub avg_kld: f64,
+    pub avg_kld_str: String,
+}
+
+/// Minebench building result (kept for template compatibility).
+#[derive(Serialize, Clone)]
+pub struct Building {
+    pub name: String,
+    pub valid_json: bool,
+    pub json_content: String,
+}
+
+/// Minebench result with building data.
+#[derive(Serialize, Clone)]
+pub struct MinebenchResult {
+    pub model: String,
+    pub buildings: Vec<Building>,
+    pub output_tokens: String,
+    pub thinking_tokens: String,
+}
+
+// ─── Mark best helper ───────────────────────────────────────────────────────
+
+/// Generic "mark the best model" helper.
+///
+/// # Arguments
+/// * `results` — The vector of model results to annotate
+/// * `higher_is_better` — If false, the *minimum* score is best (e.g., KLD)
+fn mark_best(results: &mut [CategoryModelResult], higher_is_better: bool) {
+    let best_score = if higher_is_better {
+        results
+            .iter()
+            .map(|r| r.primary_score_raw)
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    } else {
+        results
+            .iter()
+            .map(|r| r.primary_score_raw)
+            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    };
+    let Some(best_score) = best_score else {
+        return;
+    };
+    for r in results {
+        r.best = (r.primary_score_raw - best_score).abs() < 1e-9;
+    }
+}
+
 pub struct HtmlReportGenerator;
 
 impl ReportGenerator for HtmlReportGenerator {
@@ -25,6 +142,7 @@ impl ReportGenerator for HtmlReportGenerator {
         let generated_at = &input.generated_at;
         let models = &input.models.join(", ");
         let models_list = &input.models;
+        // Minebench token usage matrix (kept for template compatibility)
         let minebench_data = input.tests.get(&TestName::new_unchecked("minebench"));
         let minebench_map: HashMap<String, MinebenchResult> = minebench_data
             .map(|td| {
@@ -34,17 +152,7 @@ impl ReportGenerator for HtmlReportGenerator {
                     .collect()
             })
             .unwrap_or_default();
-        // Build 2D token usage matrix (model x model)
-        let token_usage_results: HashMap<String, HashMap<String, MinebenchResult>> = models_list
-            .iter()
-            .map(|model| {
-                let inner = minebench_map
-                    .iter()
-                    .map(|(m, d)| (m.clone(), d.clone()))
-                    .collect();
-                (model.clone(), inner)
-            })
-            .collect();
+        let token_usage_results: HashMap<String, MinebenchResult> = minebench_map;
 
         #[cfg(feature = "renderer-official")]
         let atlas_data_uri = include_str!("../reports/templates/atlas_data_uri.txt");
@@ -63,275 +171,270 @@ impl ReportGenerator for HtmlReportGenerator {
     }
 }
 
-fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> CategoryData {
-    // Extract per-benchmark test data
-    let mmlu_pro_data = input.tests.get(&TestName::new_unchecked("mmlu_pro"));
-    let gpqa_data = input.tests.get(&TestName::new_unchecked("gpqa"));
-    let aime_data = input.tests.get(&TestName::new_unchecked("aime"));
-    let math500_data = input.tests.get(&TestName::new_unchecked("math500"));
-    let minebench_data = input.tests.get(&TestName::new_unchecked("minebench"));
-    let supergpqa_data = input.tests.get(&TestName::new_unchecked("supergpqa"));
-    let coding_eval_data = input.tests.get(&TestName::new_unchecked("coding_eval"));
-    let swe_bench_data = input.tests.get(&TestName::new_unchecked("swe_bench"));
-    let kld_data = input.tests.get(&TestName::new_unchecked("kld"));
+/// Determine the entry type for a benchmark name.
+fn entry_type_for(name: &str) -> BenchmarkEntryType {
+    match name {
+        "kld" => BenchmarkEntryType::KldPairwise,
+        "minebench" => BenchmarkEntryType::Minebench,
+        "swe_bench" | "swebench_verified" | "swebench_pro" | "swebench_multilingual" => {
+            BenchmarkEntryType::SweBench
+        }
+        _ => BenchmarkEntryType::Standard,
+    }
+}
 
-    // Helper: convert generic model results into MMLU-Pro results
-    let mmlu_results: Option<Vec<(String, MmluProResult)>> = mmlu_pro_data.map(|td| {
-        let mut all_results: Vec<(String, MmluProResult)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| (m.clone(), to_mmlu_result(br)))
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.accuracy
-                .partial_cmp(&b.1.accuracy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_accuracy = best.accuracy;
-            for (_, r) in &mut all_results {
-                r.best = r.accuracy == best_accuracy;
-            }
-        }
-        all_results
-    });
-    // GPQA — build with best=false, then mark the best
-    let gpqa_results: Option<Vec<(String, GpqaResult)>> = gpqa_data.map(|td| {
-        let mut all_results: Vec<(String, GpqaResult)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| {
-                let mut r = to_gpqa_result(br);
-                r.best = false;
-                (m.clone(), r)
-            })
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.accuracy
-                .partial_cmp(&b.1.accuracy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_accuracy = best.accuracy;
-            for (_, r) in &mut all_results {
-                r.best = r.accuracy == best_accuracy;
-            }
-        }
-        all_results
-    });
-    // SuperGPQA — same logic
-    let supergpqa_results: Option<Vec<(String, SuperGpqaResult)>> = supergpqa_data.map(|td| {
-        let mut all_results: Vec<(String, SuperGpqaResult)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| {
-                let mut r = to_supergpqa_result(br);
-                r.best = false;
-                (m.clone(), r)
-            })
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.accuracy
-                .partial_cmp(&b.1.accuracy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_accuracy = best.accuracy;
-            for (_, r) in &mut all_results {
-                r.best = r.accuracy == best_accuracy;
-            }
-        }
-        all_results
-    });
-    // AIME — mark the best
-    let aime_results: Option<Vec<(String, AimeResult)>> = aime_data.map(|td| {
-        let mut all_results: Vec<(String, AimeResult)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| (m.clone(), to_aime_result(br)))
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.accuracy
-                .partial_cmp(&b.1.accuracy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_accuracy = best.accuracy;
-            for (_, r) in &mut all_results {
-                r.best = r.accuracy == best_accuracy;
-            }
-        }
-        all_results
-    });
-    // MATH-500 — mark the best
-    let math500_results: Option<Vec<(String, Math500Result)>> = math500_data.map(|td| {
-        let mut all_results: Vec<(String, Math500Result)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| (m.clone(), to_math500_result(br)))
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.accuracy
-                .partial_cmp(&b.1.accuracy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_accuracy = best.accuracy;
-            for (_, r) in &mut all_results {
-                r.best = r.accuracy == best_accuracy;
-            }
-        }
-        all_results
-    });
-    // Minebench
-    let minebench_results: Option<Vec<(String, MinebenchResult)>> = minebench_data.map(|td| {
-        td.model_results
-            .iter()
-            .map(|(m, br)| (m.clone(), to_minebench_result(m.clone(), br)))
-            .collect()
-    });
-    // Coding Eval
-    let coding_eval_results: Option<Vec<(String, CodingEvalResult)>> = coding_eval_data.map(|td| {
-        let mut all_results: Vec<(String, CodingEvalResult)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| (m.clone(), to_coding_eval_result(m.clone(), br)))
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.pass_score
-                .partial_cmp(&b.1.pass_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_score = best.pass_score;
-            for (_, r) in &mut all_results {
-                r.best = r.pass_score == best_score;
-            }
-        }
-        all_results
-    });
-    // SWE-Bench
-    let swe_bench_results: Option<Vec<(String, SweBenchResult)>> = swe_bench_data.map(|td| {
-        let mut all_results: Vec<(String, SweBenchResult)> = td
-            .model_results
-            .iter()
-            .map(|(m, br)| (m.clone(), to_swe_bench_result(m.clone(), br)))
-            .collect();
-        if let Some((_, best)) = all_results.iter().max_by(|a, b| {
-            a.1.resolution_rate
-                .partial_cmp(&b.1.resolution_rate)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_rate = best.resolution_rate;
-            for (_, r) in &mut all_results {
-                r.best = r.resolution_rate == best_rate;
-            }
-        }
-        all_results
-    });
-    // KLD: pairwise + avg
-    let kld_pairwise: HashMap<String, KldPairResult> = if let Some(td) = kld_data {
-        td.aggregate
-            .as_ref()
-            .and_then(|agg| agg.breakdowns.get("pairwise_kld"))
-            .map(|table| {
-                let mut pairs = HashMap::new();
-                for (row, metrics) in &table.rows {
-                    if let Some(kld_score) = metrics.get("avg_kld") {
-                        pairs.insert(
-                            row.clone(),
-                            KldPairResult {
-                                models: vec!["Model A".into(), "Model B".into()],
-                                avg_kld: match &kld_score.value {
-                                    ScoreValue::Float(f) => *f,
-                                    _ => 0.0,
-                                },
-                                avg_kld_str: kld_score.display_value(),
-                                num_prompts_evaluated: 0,
-                            },
-                        );
-                    }
+/// Build per-model results from a TestReportData for standard benchmarks.
+fn build_standard_model_results(td: &TestReportData) -> Vec<CategoryModelResult> {
+    let mut results: Vec<CategoryModelResult> = td
+        .model_results
+        .iter()
+        .map(|(model, br)| {
+            let (primary_score, primary_raw, _) = br
+                .scores
+                .iter()
+                .find(|(_, s)| s.primary)
+                .map(|(_, s)| {
+                    let raw = match &s.value {
+                        ScoreValue::Float(f) => *f,
+                        ScoreValue::Integer(i) => *i as f64,
+                        _ => 0.0,
+                    };
+                    (s.display_value(), raw, s.higher_is_better.unwrap_or(true))
+                })
+                .unwrap_or_else(|| ("–".to_string(), 0.0, true));
+
+            let output_tokens = br
+                .scores
+                .get("output_tokens")
+                .map(|s| s.display_value())
+                .unwrap_or_else(|| "–".into());
+            let thinking_tokens = br
+                .scores
+                .get("thinking_tokens")
+                .map(|s| s.display_value())
+                .unwrap_or_else(|| "–".into());
+
+            // Extract per-category breakdown rows from breakdowns
+            let mut breakdown_rows = Vec::new();
+            for table in br.breakdowns.values() {
+                for (cat, metrics) in &table.rows {
+                    let primary = metrics
+                        .iter()
+                        .find(|(_, s)| s.primary)
+                        .map(|(_, s)| s.display_value());
+                    let val = primary.unwrap_or_else(|| {
+                        metrics
+                            .values()
+                            .map(|s| s.display_value())
+                            .next()
+                            .unwrap_or("–".into())
+                    });
+                    breakdown_rows.push((cat.clone(), val));
                 }
-                pairs
-            })
-            .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
-    let kld_avg_results: Vec<KldAvgResult> = if let Some(td) = kld_data {
-        let mut all_results: Vec<KldAvgResult> = td
+            }
+
+            CategoryModelResult {
+                model: model.clone(),
+                primary_score,
+                primary_score_raw: primary_raw,
+                output_tokens,
+                thinking_tokens,
+                breakdown_rows,
+                best: false,
+            }
+        })
+        .collect();
+
+    // Mark best
+    let higher = td
+        .model_results
+        .values()
+        .next()
+        .and_then(|br| {
+            br.scores
+                .iter()
+                .find(|(_, s)| s.primary)
+                .map(|(_, s)| s.higher_is_better.unwrap_or(true))
+        })
+        .unwrap_or(true);
+    mark_best(&mut results, higher);
+    results
+}
+
+/// Build breakdown table entries from a TestReportData.
+fn build_breakdown_tables(td: &TestReportData) -> Vec<BreakdownTableEntry> {
+    let mut tables = Vec::new();
+
+    // Collect unique breakdown keys across all models
+    let mut all_keys: HashMap<String, String> = HashMap::new(); // key → title
+    for br in td.model_results.values() {
+        for (bk, table) in &br.breakdowns {
+            all_keys
+                .entry(bk.clone())
+                .or_insert_with(|| table.title.clone());
+        }
+    }
+
+    for (bk, title) in &all_keys {
+        let mut table_entry = BreakdownTableEntry {
+            title: title.clone(),
+            rows: Vec::new(),
+        };
+
+        for (model, br) in &td.model_results {
+            if let Some(table) = br.breakdowns.get(bk) {
+                let categories: Vec<(String, String)> = table
+                    .rows
+                    .iter()
+                    .map(|(cat, metrics)| {
+                        let val = metrics
+                            .values()
+                            .map(|s| s.display_value())
+                            .next()
+                            .unwrap_or("–".into());
+                        (cat.clone(), val)
+                    })
+                    .collect();
+                table_entry.rows.push(BreakdownTableRow {
+                    model: model.clone(),
+                    categories,
+                });
+            }
+        }
+
+        if !table_entry.rows.is_empty() {
+            tables.push(table_entry);
+        }
+    }
+
+    tables
+}
+
+/// Build KLD-specific entries.
+fn build_kld_entries(kld_td: Option<&TestReportData>) -> Vec<CategoryBenchmarkEntry> {
+    let mut entries = Vec::new();
+
+    // KLD pairwise
+    if let Some(td) = kld_td
+        && let Some(agg) = &td.aggregate
+        && let Some(table) = agg.breakdowns.get("pairwise_kld")
+    {
+        let mut pairwise_rows = Vec::new();
+        for (row, metrics) in &table.rows {
+            if let Some(kld_score) = metrics.get("avg_kld") {
+                pairwise_rows.push(CategoryPairwiseRow {
+                    pair_name: row.clone(),
+                    avg_kld: match &kld_score.value {
+                        ScoreValue::Float(f) => *f,
+                        _ => 0.0,
+                    },
+                    avg_kld_str: kld_score.display_value(),
+                });
+            }
+        }
+        if !pairwise_rows.is_empty() {
+            entries.push(CategoryBenchmarkEntry {
+                name: "kld_pairwise".to_string(),
+                display_name: "KLD Pairwise Comparison".to_string(),
+                entry_type: BenchmarkEntryType::KldPairwise,
+                model_results: vec![],
+                breakdowns: vec![],
+                pairwise_rows,
+            });
+        }
+    }
+
+    // KLD avg (per-model)
+    if let Some(td) = kld_td {
+        let mut results: Vec<CategoryModelResult> = td
             .model_results
             .iter()
             .filter_map(|(m, br)| {
                 br.scores.get("avg_kld_to_others").map(|score| {
-                    let output_tokens = br
-                        .scores
-                        .get("output_tokens")
-                        .map(|s| s.display_value())
-                        .unwrap_or_else(|| "–".into());
-                    let thinking_tokens = br
-                        .scores
-                        .get("thinking_tokens")
-                        .map(|s| s.display_value())
-                        .unwrap_or_else(|| "–".into());
                     let avg_kld = match &score.value {
                         ScoreValue::Float(f) => *f,
                         _ => 0.0,
                     };
-                    KldAvgResult {
+                    CategoryModelResult {
                         model: m.clone(),
-                        klds: vec![],
-                        avg_kld_to_others: avg_kld,
-                        avg_kld_to_others_str: score.display_value(),
-                        output_tokens,
-                        thinking_tokens,
-                        best: false, // will be marked below
+                        primary_score: score.display_value(),
+                        primary_score_raw: avg_kld,
+                        output_tokens: br
+                            .scores
+                            .get("output_tokens")
+                            .map(|s| s.display_value())
+                            .unwrap_or_else(|| "–".into()),
+                        thinking_tokens: br
+                            .scores
+                            .get("thinking_tokens")
+                            .map(|s| s.display_value())
+                            .unwrap_or_else(|| "–".into()),
+                        breakdown_rows: vec![],
+                        best: false,
                     }
                 })
             })
             .collect();
-        // For KLD, lower is better — mark the minimum
-        if let Some(best) = all_results.iter().min_by(|a, b| {
-            a.avg_kld_to_others
-                .partial_cmp(&b.avg_kld_to_others)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            let best_kld = best.avg_kld_to_others;
-            for r in &mut all_results {
-                r.best = r.avg_kld_to_others == best_kld;
-            }
-        }
-        all_results
-    } else {
-        vec![]
-    };
 
-    // Collect dynamic generic benchmarks for this category (any test whose category
-    // matches but is not handled by the special-case types above).
-    let generic_benchmarks: Vec<CategoryGenericBenchmark> = input
-        .tests
-        .values()
-        .filter_map(|td| {
-            if td.category == *cat {
-                let name = td.name.0.clone();
-                // Skip benchmarks that have their own dedicated struct
-                if matches!(
-                    name.as_str(),
-                    "mmlu_pro"
-                        | "gpqa"
-                        | "supergpqa"
-                        | "aime"
-                        | "math500"
-                        | "minebench"
-                        | "coding_eval"
-                        | "swe_bench"
-                        | "kld"
-                ) {
-                    return None;
+        if !results.is_empty() {
+            // KLD: lower is better
+            mark_best(&mut results, false);
+            entries.push(CategoryBenchmarkEntry {
+                name: "kld_avg".to_string(),
+                display_name: "KLD Average to Others".to_string(),
+                entry_type: BenchmarkEntryType::KldAvg,
+                model_results: results,
+                breakdowns: vec![],
+                pairwise_rows: vec![],
+            });
+        }
+    }
+
+    entries
+}
+
+fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> CategoryData {
+    // Iterate over ALL tests matching this category dynamically
+    let mut benchmarks: Vec<CategoryBenchmarkEntry> = Vec::new();
+
+    for td in input.tests.values() {
+        if td.category != *cat {
+            continue;
+        }
+
+        let name = &td.name.0;
+        let display_name = &td.display_name;
+
+        // Special handling for KLD
+        if name == "kld" {
+            benchmarks.extend(build_kld_entries(Some(td)));
+            continue;
+        }
+
+        // Standard/dynamic path
+        let etype = entry_type_for(name);
+
+        match etype {
+            BenchmarkEntryType::Standard => {
+                let model_results = build_standard_model_results(td);
+                let breakdowns = build_breakdown_tables(td);
+                if !model_results.is_empty() {
+                    benchmarks.push(CategoryBenchmarkEntry {
+                        name: name.clone(),
+                        display_name: display_name.clone(),
+                        entry_type: etype,
+                        model_results,
+                        breakdowns,
+                        pairwise_rows: vec![],
+                    });
                 }
-                let scores = td
+            }
+            BenchmarkEntryType::Minebench => {
+                // Keep the existing Minebench handling for building viewer
+                let model_results: Vec<CategoryModelResult> = td
                     .model_results
                     .iter()
-                    .map(|(model, br)| {
-                        let primary = br
-                            .scores
-                            .iter()
-                            .find(|(_, s)| s.primary)
-                            .map(|(_, s)| s.display_value());
+                    .map(|(m, br)| {
                         let output_tokens = br
                             .scores
                             .get("output_tokens")
@@ -342,661 +445,65 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                             .get("thinking_tokens")
                             .map(|s| s.display_value())
                             .unwrap_or_else(|| "–".into());
-                        CategoryGenericScore {
-                            model: model.clone(),
-                            primary,
+                        CategoryModelResult {
+                            model: m.clone(),
+                            primary_score: "–".to_string(),
+                            primary_score_raw: 0.0,
                             output_tokens,
                             thinking_tokens,
+                            breakdown_rows: vec![],
+                            best: false,
                         }
                     })
                     .collect();
-                Some(CategoryGenericBenchmark {
-                    name,
-                    display_name: td.display_name.clone(),
-                    scores,
-                })
-            } else {
-                None
+                benchmarks.push(CategoryBenchmarkEntry {
+                    name: name.clone(),
+                    display_name: display_name.clone(),
+                    entry_type: etype,
+                    model_results,
+                    breakdowns: vec![],
+                    pairwise_rows: vec![],
+                });
             }
-        })
-        .collect();
+            BenchmarkEntryType::SweBench => {
+                let model_results = build_standard_model_results(td);
+                if !model_results.is_empty() {
+                    benchmarks.push(CategoryBenchmarkEntry {
+                        name: name.clone(),
+                        display_name: display_name.clone(),
+                        entry_type: etype,
+                        model_results,
+                        breakdowns: vec![],
+                        pairwise_rows: vec![],
+                    });
+                }
+            }
+            BenchmarkEntryType::KldPairwise => {
+                // Shouldn't reach here for non-KLD
+            }
+            BenchmarkEntryType::KldAvg => {
+                // Shouldn't reach here for non-KLD
+            }
+        }
+    }
 
-    match cat {
-        BenchmarkCategory::Knowledge => {
-            let has_results = mmlu_results.is_some()
-                || gpqa_results.is_some()
-                || supergpqa_results.is_some()
-                || !generic_benchmarks.is_empty();
-            let model_count = mmlu_results
-                .as_ref()
-                .map(|v: &Vec<(String, MmluProResult)>| v.len())
-                .unwrap_or(0)
-                .max(
-                    gpqa_results
-                        .as_ref()
-                        .map(|v: &Vec<(String, GpqaResult)>| v.len())
-                        .unwrap_or(0),
-                )
-                .max(supergpqa_results.as_ref().map(|v| v.len()).unwrap_or(0))
-                .max(
-                    generic_benchmarks
-                        .iter()
-                        .map(|b| b.scores.len())
-                        .max()
-                        .unwrap_or(0),
-                );
-            CategoryData {
-                name: cat.display().to_string(),
-                name_slug: slugify_name(cat.display()),
-                has_results,
-                mmlu_pro_results: mmlu_results.unwrap_or_default(),
-                gpqa_results: gpqa_results.unwrap_or_default(),
-                supergpqa_results: supergpqa_results.unwrap_or_default(),
-                aime_results: vec![],
-                math500_results: vec![],
-                minebench_results: vec![],
-                coding_eval_results: vec![],
-                swe_bench_results: vec![],
-                kld_results: HashMap::new(),
-                kld_avg_results: vec![],
-                model_count,
-                generic_benchmarks,
-            }
-        }
-        BenchmarkCategory::Math => {
-            let has_results = aime_results.is_some()
-                || math500_results.is_some()
-                || !generic_benchmarks.is_empty();
-            let model_count = aime_results
-                .as_ref()
-                .map(|v: &Vec<(String, AimeResult)>| v.len())
-                .unwrap_or(0)
-                .max(
-                    math500_results
-                        .as_ref()
-                        .map(|v: &Vec<(String, Math500Result)>| v.len())
-                        .unwrap_or(0),
-                )
-                .max(
-                    generic_benchmarks
-                        .iter()
-                        .map(|b| b.scores.len())
-                        .max()
-                        .unwrap_or(0),
-                );
-            CategoryData {
-                name: cat.display().to_string(),
-                name_slug: slugify_name(cat.display()),
-                has_results,
-                mmlu_pro_results: vec![],
-                gpqa_results: vec![],
-                supergpqa_results: vec![],
-                aime_results: aime_results.unwrap_or_default(),
-                math500_results: math500_results.unwrap_or_default(),
-                minebench_results: vec![],
-                coding_eval_results: vec![],
-                swe_bench_results: vec![],
-                kld_results: HashMap::new(),
-                kld_avg_results: vec![],
-                model_count,
-                generic_benchmarks,
-            }
-        }
-        BenchmarkCategory::ShortContextCoding => {
-            let has_results = coding_eval_results.is_some() || !generic_benchmarks.is_empty();
-            let model_count = coding_eval_results
-                .as_ref()
-                .map(|v| v.len())
-                .unwrap_or(0)
-                .max(
-                    generic_benchmarks
-                        .iter()
-                        .map(|b| b.scores.len())
-                        .max()
-                        .unwrap_or(0),
-                );
-            CategoryData {
-                name: cat.display().to_string(),
-                name_slug: slugify_name(cat.display()),
-                has_results,
-                mmlu_pro_results: vec![],
-                gpqa_results: vec![],
-                supergpqa_results: vec![],
-                aime_results: vec![],
-                math500_results: vec![],
-                minebench_results: vec![],
-                coding_eval_results: coding_eval_results.unwrap_or_default(),
-                swe_bench_results: vec![],
-                kld_results: HashMap::new(),
-                kld_avg_results: vec![],
-                model_count,
-                generic_benchmarks,
-            }
-        }
-        BenchmarkCategory::LongContextCoding => {
-            let has_results = swe_bench_results.is_some() || !generic_benchmarks.is_empty();
-            let model_count = swe_bench_results
-                .as_ref()
-                .map(|v| v.len())
-                .unwrap_or(0)
-                .max(
-                    generic_benchmarks
-                        .iter()
-                        .map(|b| b.scores.len())
-                        .max()
-                        .unwrap_or(0),
-                );
-            CategoryData {
-                name: cat.display().to_string(),
-                name_slug: slugify_name(cat.display()),
-                has_results,
-                mmlu_pro_results: vec![],
-                gpqa_results: vec![],
-                supergpqa_results: vec![],
-                aime_results: vec![],
-                math500_results: vec![],
-                minebench_results: vec![],
-                coding_eval_results: vec![],
-                swe_bench_results: swe_bench_results
-                    .map(|v| v.into_iter().map(|(_, r)| r).collect())
-                    .unwrap_or_default(),
-                kld_results: HashMap::new(),
-                kld_avg_results: vec![],
-                model_count,
-                generic_benchmarks,
-            }
-        }
-        BenchmarkCategory::Creative => {
-            let has_results = minebench_results.is_some() || !generic_benchmarks.is_empty();
-            let model_count = minebench_results
-                .as_ref()
-                .map(|v| v.len())
-                .unwrap_or(0)
-                .max(
-                    generic_benchmarks
-                        .iter()
-                        .map(|b| b.scores.len())
-                        .max()
-                        .unwrap_or(0),
-                );
-            CategoryData {
-                name: cat.display().to_string(),
-                name_slug: slugify_name(cat.display()),
-                has_results,
-                mmlu_pro_results: vec![],
-                gpqa_results: vec![],
-                supergpqa_results: vec![],
-                aime_results: vec![],
-                math500_results: vec![],
-                minebench_results: minebench_results.unwrap_or_default(),
-                coding_eval_results: vec![],
-                swe_bench_results: vec![],
-                kld_results: HashMap::new(),
-                kld_avg_results: vec![],
-                model_count,
-                generic_benchmarks,
-            }
-        }
-        BenchmarkCategory::Similarity => {
-            let has_results = !kld_pairwise.is_empty()
-                || !kld_avg_results.is_empty()
-                || !generic_benchmarks.is_empty();
-            let model_count = kld_avg_results.len().max(
-                generic_benchmarks
-                    .iter()
-                    .map(|b| b.scores.len())
-                    .max()
-                    .unwrap_or(0),
-            );
-            CategoryData {
-                name: cat.display().to_string(),
-                name_slug: slugify_name(cat.display()),
-                has_results,
-                mmlu_pro_results: vec![],
-                gpqa_results: vec![],
-                supergpqa_results: vec![],
-                aime_results: vec![],
-                math500_results: vec![],
-                minebench_results: vec![],
-                coding_eval_results: vec![],
-                swe_bench_results: vec![],
-                kld_results: kld_pairwise,
-                kld_avg_results,
-                model_count,
-                generic_benchmarks,
-            }
-        }
-        BenchmarkCategory::Reasoning
-        | BenchmarkCategory::Research
-        | BenchmarkCategory::InstructionFollowing
-        | BenchmarkCategory::Hallucination
-        | BenchmarkCategory::Translation
-        | BenchmarkCategory::Safety
-        | BenchmarkCategory::Security
-        | BenchmarkCategory::ToolUse
-        | BenchmarkCategory::StringManipulation => CategoryData {
-            name: cat.display().to_string(),
-            name_slug: slugify_name(cat.display()),
-            has_results: !generic_benchmarks.is_empty(),
-            mmlu_pro_results: vec![],
-            gpqa_results: vec![],
-            supergpqa_results: vec![],
-            aime_results: vec![],
-            math500_results: vec![],
-            minebench_results: vec![],
-            coding_eval_results: vec![],
-            swe_bench_results: vec![],
-            kld_results: HashMap::new(),
-            kld_avg_results: vec![],
-            model_count: generic_benchmarks
-                .iter()
-                .map(|b| b.scores.len())
-                .max()
-                .unwrap_or(0),
-            generic_benchmarks,
-        },
-        BenchmarkCategory::Other(_) => CategoryData {
-            name: cat.display().to_string(),
-            name_slug: slugify_name(cat.display()),
-            has_results: !generic_benchmarks.is_empty(),
-            mmlu_pro_results: vec![],
-            gpqa_results: vec![],
-            supergpqa_results: vec![],
-            aime_results: vec![],
-            math500_results: vec![],
-            minebench_results: vec![],
-            coding_eval_results: vec![],
-            swe_bench_results: vec![],
-            kld_results: HashMap::new(),
-            kld_avg_results: vec![],
-            model_count: generic_benchmarks
-                .iter()
-                .map(|b| b.scores.len())
-                .max()
-                .unwrap_or(0),
-            generic_benchmarks,
-        },
+    let has_results = !benchmarks.is_empty();
+    let model_count = benchmarks
+        .iter()
+        .map(|b| b.model_results.len())
+        .max()
+        .unwrap_or(0);
+
+    CategoryData {
+        name: cat.display().to_string(),
+        name_slug: slugify_name(cat.display()),
+        has_results,
+        benchmarks,
+        model_count,
     }
 }
 
-// Conversion helpers
-
-fn to_mmlu_result(br: &BenchmarkResult) -> MmluProResult {
-    let accuracy = br
-        .scores
-        .get("accuracy")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let results_by_subject = br
-        .breakdowns
-        .get("subjects")
-        .map(|table| {
-            table
-                .rows
-                .iter()
-                .map(|(name, metrics)| {
-                    let acc = metrics
-                        .get("accuracy")
-                        .map(|s| match &s.value {
-                            ScoreValue::Float(f) => *f,
-                            _ => 0.0,
-                        })
-                        .unwrap_or(0.0);
-                    let correct = metrics
-                        .get("correct")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    let wrong = metrics
-                        .get("wrong")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    (
-                        name.clone(),
-                        SubjectResult {
-                            acc,
-                            acc_pct: format!("{:.2}", acc),
-                            correct,
-                            wrong,
-                        },
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    MmluProResult {
-        accuracy,
-        accuracy_pct: format!("{:.2}", accuracy),
-        total_questions,
-        output_tokens,
-        thinking_tokens,
-        results_by_subject,
-        best: false,
-    }
-}
-
-fn to_gpqa_result(br: &BenchmarkResult) -> GpqaResult {
-    let accuracy = br
-        .scores
-        .get("accuracy")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let results_by_subject = br
-        .breakdowns
-        .get("subjects")
-        .map(|table| {
-            table
-                .rows
-                .iter()
-                .map(|(name, metrics)| {
-                    let acc = metrics
-                        .get("accuracy")
-                        .map(|s| match &s.value {
-                            ScoreValue::Float(f) => *f,
-                            _ => 0.0,
-                        })
-                        .unwrap_or(0.0);
-                    let correct = metrics
-                        .get("correct")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    let wrong = metrics
-                        .get("wrong")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    (
-                        name.clone(),
-                        SubjectResult {
-                            acc,
-                            acc_pct: format!("{:.2}", acc),
-                            correct,
-                            wrong,
-                        },
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    GpqaResult {
-        accuracy,
-        accuracy_pct: format!("{:.2}", accuracy),
-        total_questions,
-        output_tokens,
-        thinking_tokens,
-        results_by_subject,
-        best: false,
-    }
-}
-
-fn to_supergpqa_result(br: &BenchmarkResult) -> SuperGpqaResult {
-    let accuracy = br
-        .scores
-        .get("accuracy")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-
-    // Extract all four breakdown tables
-    let build_table = |table_opt: Option<&BreakdownTable>| {
-        table_opt
-            .map(|table| {
-                table
-                    .rows
-                    .iter()
-                    .map(|(name, metrics)| {
-                        let acc = metrics
-                            .get("accuracy")
-                            .map(|s| match &s.value {
-                                ScoreValue::Float(f) => *f,
-                                _ => 0.0,
-                            })
-                            .unwrap_or(0.0);
-                        let correct = metrics
-                            .get("correct")
-                            .map(|s| match &s.value {
-                                ScoreValue::Integer(i) => *i,
-                                _ => 0,
-                            })
-                            .unwrap_or(0);
-                        let wrong = metrics
-                            .get("wrong")
-                            .map(|s| match &s.value {
-                                ScoreValue::Integer(i) => *i,
-                                _ => 0,
-                            })
-                            .unwrap_or(0);
-                        (
-                            name.clone(),
-                            SubjectResult {
-                                acc,
-                                acc_pct: format!("{:.2}", acc),
-                                correct,
-                                wrong,
-                            },
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
-    let results_by_discipline = build_table(br.breakdowns.get("discipline"));
-    let results_by_field = build_table(br.breakdowns.get("field"));
-    let results_by_subfield = build_table(br.breakdowns.get("subfield"));
-    let results_by_difficulty = build_table(br.breakdowns.get("difficulty"));
-
-    SuperGpqaResult {
-        accuracy,
-        accuracy_pct: format!("{:.2}", accuracy),
-        total_questions,
-        output_tokens,
-        thinking_tokens,
-        results_by_discipline,
-        results_by_field,
-        results_by_subfield,
-        results_by_difficulty,
-        best: false,
-    }
-}
-
-fn to_aime_result(br: &BenchmarkResult) -> AimeResult {
-    let accuracy = br
-        .scores
-        .get("accuracy")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let correct = br
-        .scores
-        .get("correct")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    AimeResult {
-        accuracy,
-        accuracy_pct: format!("{:.2}", accuracy),
-        total_questions,
-        output_tokens,
-        thinking_tokens,
-        correct,
-        best: false,
-    }
-}
-
-fn to_math500_result(br: &BenchmarkResult) -> Math500Result {
-    let accuracy = br
-        .scores
-        .get("accuracy")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let results_by_subject = br
-        .breakdowns
-        .get("subjects")
-        .map(|table| {
-            table
-                .rows
-                .iter()
-                .map(|(name, metrics)| {
-                    let acc = metrics
-                        .get("accuracy")
-                        .map(|s| match &s.value {
-                            ScoreValue::Float(f) => *f,
-                            _ => 0.0,
-                        })
-                        .unwrap_or(0.0);
-                    let correct = metrics
-                        .get("correct")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    let wrong = metrics
-                        .get("wrong")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    (
-                        name.clone(),
-                        SubjectResult {
-                            acc,
-                            acc_pct: format!("{:.2}", acc),
-                            correct,
-                            wrong,
-                        },
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Math500Result {
-        accuracy,
-        accuracy_pct: format!("{:.2}", accuracy),
-        total_questions,
-        output_tokens,
-        thinking_tokens,
-        results_by_subject,
-        best: false,
-    }
-}
+// ─── Minebench-specific helper (kept for template compat) ───────────────────
 
 fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
     let output_tokens = br
@@ -1020,7 +527,6 @@ fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
     let buildings = if !output_file.is_empty() && std::path::Path::new(&output_file).exists() {
         let raw = std::fs::read_to_string(&output_file).unwrap_or_default();
         if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) {
-            // Expected structure: models -> model_name -> buildings -> building_name -> {version, blocks}
             root.get("models")
                 .and_then(|m| m.as_object())
                 .unwrap_or(&serde_json::Map::new())
@@ -1036,7 +542,6 @@ fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
                 })
                 .collect()
         } else {
-            // Invalid JSON — one building with nothing
             vec![Building {
                 name: "invalid".to_string(),
                 valid_json: false,
@@ -1059,363 +564,6 @@ fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
     }
 }
 
-fn to_coding_eval_result(model: String, br: &BenchmarkResult) -> CodingEvalResult {
-    let pass_score = br
-        .scores
-        .get("pass_at_1")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let passed = br
-        .scores
-        .get("passed")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let timeout_count = br
-        .scores
-        .get("timeout_count")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let results_by_taskset = br
-        .breakdowns
-        .get("tasksets")
-        .map(|table| {
-            table
-                .rows
-                .iter()
-                .map(|(taskset, metrics)| {
-                    let pass_at_1 = metrics
-                        .get("pass@1")
-                        .map(|s| s.display_value())
-                        .unwrap_or_else(|| "–".into());
-                    let pass_at_2 = metrics
-                        .get("pass@2")
-                        .map(|s| s.display_value())
-                        .unwrap_or_else(|| "–".into());
-                    let pass_at_3 = metrics
-                        .get("pass@3")
-                        .map(|s| s.display_value())
-                        .unwrap_or_else(|| "–".into());
-                    let passed = metrics
-                        .get("passed")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    let total = metrics
-                        .get("total")
-                        .map(|s| match &s.value {
-                            ScoreValue::Integer(i) => *i,
-                            _ => 0,
-                        })
-                        .unwrap_or(0);
-                    (
-                        taskset.clone(),
-                        CodingEvalTasksetResult {
-                            pass_at_1_pct: pass_at_1,
-                            pass_at_2_pct: pass_at_2,
-                            pass_at_3_pct: pass_at_3,
-                            passed,
-                            total,
-                            timeout_count: 0,
-                            skipped_later_attempts: 0,
-                        },
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let failures: Vec<FailureResult> = br
-        .diagnostics
-        .iter()
-        .map(|d| {
-            let mut parts = d.message.split(": ");
-            let (taskset, rest) = (
-                parts.next().unwrap_or("").to_string(),
-                parts.next().unwrap_or("").to_string(),
-            );
-            let (task_id, error) = if let Some(idx) = rest.find(" (") {
-                (rest[..idx].to_string(), rest[idx..].to_string())
-            } else {
-                (rest.clone(), rest)
-            };
-            FailureResult {
-                taskset,
-                task_id: task_id.trim().to_string(),
-                entry_point: String::new(),
-                error_summary: error.trim().to_string(),
-            }
-        })
-        .collect();
-    CodingEvalResult {
-        model,
-        pass_score,
-        pass_at_1_pct: format!("{:.2}", pass_score * 100.0),
-        pass_at_2_pct: String::new(),
-        pass_at_3_pct: String::new(),
-        passed,
-        total_questions,
-        timeout_count,
-        skipped_later_attempts: 0,
-        output_tokens,
-        thinking_tokens,
-        results_by_taskset,
-        failures,
-        best: false,
-    }
-}
-
-fn to_swe_bench_result(model: String, br: &BenchmarkResult) -> SweBenchResult {
-    let resolution_rate = br
-        .scores
-        .get("resolution_rate")
-        .map(|s| match &s.value {
-            ScoreValue::Float(f) => *f,
-            _ => 0.0,
-        })
-        .unwrap_or(0.0);
-    let resolved = br
-        .scores
-        .get("resolved")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let total_questions = br
-        .scores
-        .get("total_questions")
-        .map(|s| match &s.value {
-            ScoreValue::Integer(i) => *i,
-            _ => 0,
-        })
-        .unwrap_or(0);
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let error_summary = br
-        .diagnostics
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    SweBenchResult {
-        model,
-        dataset: String::new(), // not available from generic model
-        resolved,
-        total_questions,
-        resolution_rate,
-        resolution_rate_pct: format!("{:.2}", resolution_rate),
-        output_tokens,
-        thinking_tokens,
-        harness_passed: true,
-        error_summary,
-        best: false,
-    }
-}
-
-// Struct definitions below
-
-/// Per-subject result breakdown
-#[derive(Serialize, Clone)]
-struct SubjectResult {
-    acc: f64,
-    acc_pct: String,
-    correct: i64,
-    wrong: i64,
-}
-
-/// Strongly-typed MMLU-Pro result for template
-#[derive(Serialize, Clone)]
-struct MmluProResult {
-    accuracy: f64,
-    accuracy_pct: String,
-    total_questions: i64,
-    output_tokens: String,
-    thinking_tokens: String,
-    results_by_subject: HashMap<String, SubjectResult>,
-    best: bool,
-}
-
-/// Strongly-typed GPQA result
-#[derive(Serialize, Clone)]
-struct GpqaResult {
-    accuracy: f64,
-    accuracy_pct: String,
-    total_questions: i64,
-    output_tokens: String,
-    thinking_tokens: String,
-    results_by_subject: HashMap<String, SubjectResult>,
-    best: bool,
-}
-
-/// Strongly-typed SuperGPQA result with multiple breakdown tables
-#[derive(Serialize, Clone)]
-struct SuperGpqaResult {
-    accuracy: f64,
-    accuracy_pct: String,
-    total_questions: i64,
-    output_tokens: String,
-    thinking_tokens: String,
-    results_by_discipline: HashMap<String, SubjectResult>,
-    results_by_field: HashMap<String, SubjectResult>,
-    results_by_subfield: HashMap<String, SubjectResult>,
-    results_by_difficulty: HashMap<String, SubjectResult>,
-    best: bool,
-}
-
-/// Strongly-typed AIME result
-#[derive(Serialize, Clone)]
-struct AimeResult {
-    accuracy: f64,
-    accuracy_pct: String,
-    total_questions: i64,
-    output_tokens: String,
-    thinking_tokens: String,
-    correct: i64,
-    best: bool,
-}
-
-/// Strongly-typed MATH-500 result
-#[derive(Serialize, Clone)]
-struct Math500Result {
-    accuracy: f64,
-    accuracy_pct: String,
-    total_questions: i64,
-    output_tokens: String,
-    thinking_tokens: String,
-    results_by_subject: HashMap<String, SubjectResult>,
-    best: bool,
-}
-
-/// KLD pairwise result
-#[derive(Serialize, Clone)]
-struct KldPairResult {
-    models: Vec<String>,
-    avg_kld: f64,
-    avg_kld_str: String,
-    num_prompts_evaluated: i64,
-}
-
-/// KLD average-to-others result
-#[derive(Serialize, Clone)]
-struct KldAvgResult {
-    model: String,
-    klds: Vec<f64>,
-    avg_kld_to_others: f64,
-    avg_kld_to_others_str: String,
-    output_tokens: String,
-    thinking_tokens: String,
-    best: bool,
-}
-
-/// Single building within a minebench result
-#[derive(Serialize, Clone)]
-struct Building {
-    name: String,
-    valid_json: bool,
-    json_content: String,
-}
-
-/// Strongly-typed Minebench result
-#[derive(Serialize, Clone)]
-struct MinebenchResult {
-    model: String,
-    buildings: Vec<Building>,
-    output_tokens: String,
-    thinking_tokens: String,
-}
-
-/// Coding eval taskset-level result
-#[derive(Serialize, Clone)]
-struct CodingEvalTasksetResult {
-    pass_at_1_pct: String,
-    pass_at_2_pct: String,
-    pass_at_3_pct: String,
-    passed: i64,
-    total: i64,
-    timeout_count: i64,
-    skipped_later_attempts: i64,
-}
-
-/// Strongly-typed Coding Eval result
-#[derive(Serialize, Clone)]
-struct CodingEvalResult {
-    model: String,
-    pass_score: f64,
-    pass_at_1_pct: String,
-    pass_at_2_pct: String,
-    pass_at_3_pct: String,
-    passed: i64,
-    total_questions: i64,
-    timeout_count: i64,
-    skipped_later_attempts: i64,
-    output_tokens: String,
-    thinking_tokens: String,
-    results_by_taskset: HashMap<String, CodingEvalTasksetResult>,
-    failures: Vec<FailureResult>,
-    best: bool,
-}
-
-/// Failure summary
-#[derive(Serialize, Clone)]
-struct FailureResult {
-    taskset: String,
-    task_id: String,
-    entry_point: String,
-    error_summary: String,
-}
-
-/// SWE-Bench result
-#[derive(Serialize, Clone)]
-struct SweBenchResult {
-    model: String,
-    dataset: String,
-    resolved: i64,
-    total_questions: i64,
-    resolution_rate: f64,
-    resolution_rate_pct: String,
-    output_tokens: String,
-    thinking_tokens: String,
-    harness_passed: bool,
-    error_summary: String,
-    best: bool,
-}
-
 /// Per-category data for the template.
 #[derive(Serialize)]
 struct CategoryData {
@@ -1423,35 +571,8 @@ struct CategoryData {
     name_slug: String,
     has_results: bool,
     model_count: usize,
-    mmlu_pro_results: Vec<(String, MmluProResult)>,
-    gpqa_results: Vec<(String, GpqaResult)>,
-    supergpqa_results: Vec<(String, SuperGpqaResult)>,
-    aime_results: Vec<(String, AimeResult)>,
-    math500_results: Vec<(String, Math500Result)>,
-    minebench_results: Vec<(String, MinebenchResult)>,
-    coding_eval_results: Vec<(String, CodingEvalResult)>,
-    swe_bench_results: Vec<SweBenchResult>,
-    kld_results: HashMap<String, KldPairResult>,
-    kld_avg_results: Vec<KldAvgResult>,
-    /// Dynamically-discovered benchmarks that don't have dedicated template structs.
-    generic_benchmarks: Vec<CategoryGenericBenchmark>,
-}
-
-/// Generic benchmark entry for categories without a dedicated template struct.
-#[derive(Serialize, Clone)]
-struct CategoryGenericBenchmark {
-    name: String,
-    display_name: String,
-    scores: Vec<CategoryGenericScore>,
-}
-
-/// Generic per-model score for dynamically-discovered benchmarks.
-#[derive(Serialize, Clone)]
-struct CategoryGenericScore {
-    model: String,
-    primary: Option<String>,
-    output_tokens: String,
-    thinking_tokens: String,
+    /// Unified list of benchmark entries for this category.
+    benchmarks: Vec<CategoryBenchmarkEntry>,
 }
 
 /// Report template with category data.
@@ -1462,7 +583,7 @@ struct ReportTemplate<'a> {
     generated_at: &'a str,
     models: &'a str,
     models_list: &'a [String],
-    token_usage_results: &'a HashMap<String, HashMap<String, MinebenchResult>>,
+    token_usage_results: &'a HashMap<String, MinebenchResult>,
     summary: &'a [String],
     category_data: Vec<CategoryData>,
 }
@@ -1475,7 +596,7 @@ struct ReportTemplate<'a> {
     generated_at: &'a str,
     models: &'a str,
     models_list: &'a [String],
-    token_usage_results: &'a HashMap<String, HashMap<String, MinebenchResult>>,
+    token_usage_results: &'a HashMap<String, MinebenchResult>,
     summary: &'a [String],
     category_data: Vec<CategoryData>,
     atlas_data_uri: &'a str,
@@ -1483,7 +604,7 @@ struct ReportTemplate<'a> {
 
 impl HtmlReport for HtmlReportGenerator {}
 
-#[cfg(all(test, not(feature = "renderer-official")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
@@ -1491,6 +612,7 @@ mod tests {
     /// Renders the report template with a minebench `json_content` payload that tries to
     /// break out of the `<template>` element and inject a script. Askama's default `{{ }}`
     /// HTML-escaping must prevent the raw breakout from appearing in the output.
+    #[cfg(not(feature = "renderer-official"))]
     #[test]
     fn json_content_is_html_escaped_in_template() {
         let malicious = "{\"name\":\"</template><script>alert(1)</script>\"}";
@@ -1505,7 +627,8 @@ mod tests {
             output_tokens: "0".into(),
             thinking_tokens: "0".into(),
         };
-        let token_usage = HashMap::new();
+        let mut token_usage = HashMap::new();
+        token_usage.insert("m".to_string(), mr);
 
         let tpl = ReportTemplate {
             generated_at: "2026-01-01",
@@ -1514,21 +637,18 @@ mod tests {
             token_usage_results: &token_usage,
             summary: &["s".to_string()],
             category_data: vec![CategoryData {
-                name: "minebench".into(),
-                name_slug: "minebench".into(),
+                name: "Creative".into(),
+                name_slug: "creative".into(),
                 has_results: true,
                 model_count: 1,
-                mmlu_pro_results: vec![],
-                gpqa_results: vec![],
-                supergpqa_results: vec![],
-                aime_results: vec![],
-                math500_results: vec![],
-                minebench_results: vec![("m".to_string(), mr)],
-                coding_eval_results: vec![],
-                swe_bench_results: vec![],
-                kld_results: HashMap::new(),
-                kld_avg_results: vec![],
-                generic_benchmarks: vec![],
+                benchmarks: vec![CategoryBenchmarkEntry {
+                    name: "minebench".into(),
+                    display_name: "Minebench".into(),
+                    entry_type: BenchmarkEntryType::Minebench,
+                    model_results: vec![],
+                    breakdowns: vec![],
+                    pairwise_rows: vec![],
+                }],
             }],
         };
         let html = tpl.render().expect("render");
@@ -1552,6 +672,59 @@ mod tests {
         assert!(
             html.contains("&#60;script&#62;"),
             "script open tag was not HTML-escaped"
+        );
+    }
+
+    #[test]
+    fn minebench_token_usage_map_has_one_entry_per_model() {
+        // H1 regression: token_usage_results must be a flat
+        // HashMap<model, MinebenchResult>. It used to be
+        // HashMap<model, HashMap<model, MinebenchResult>> where every outer
+        // key mapped to the SAME full inner map, so the template triple-loop
+        // produced N² rows and N duplicate DOM ids.
+        let input = make_test_report_input(
+            "minebench",
+            "Minebench",
+            BenchmarkCategory::Creative,
+            vec![("model-A", 1.0), ("model-B", 2.0)],
+        );
+
+        // The same transformation used by HtmlReportGenerator::generate
+        let td = input
+            .tests
+            .get(&TestName::new_unchecked("minebench"))
+            .unwrap();
+        let token_usage_results: HashMap<String, MinebenchResult> = td
+            .model_results
+            .iter()
+            .map(|(m, br)| (m.clone(), to_minebench_result(m.clone(), br)))
+            .collect();
+
+        assert_eq!(
+            token_usage_results.len(),
+            2,
+            "flat map must have exactly one entry per model, got {}",
+            token_usage_results.len()
+        );
+        assert!(token_usage_results.contains_key("model-A"));
+        assert!(token_usage_results.contains_key("model-B"));
+
+        // The category entry itself must appear exactly once
+        let cat_data = build_category_data_for_cat(&BenchmarkCategory::Creative, &input);
+        let minebench_entries: Vec<_> = cat_data
+            .benchmarks
+            .iter()
+            .filter(|b| b.name == "minebench")
+            .collect();
+        assert_eq!(
+            minebench_entries.len(),
+            1,
+            "minebench entry must appear once"
+        );
+        assert_eq!(
+            minebench_entries[0].model_results.len(),
+            2,
+            "each model must appear exactly once in the entry"
         );
     }
 
@@ -1604,7 +777,7 @@ mod tests {
 
     #[test]
     fn category_with_results_has_results_true() {
-        // Place a benchmark in the Reasoning category (uses generic path only)
+        // Place a benchmark in the Reasoning category
         let input = make_test_report_input(
             "reasoning_bench",
             "Reasoning Bench",
@@ -1619,16 +792,13 @@ mod tests {
             "category with benchmarks should have has_results=true"
         );
         assert!(
-            !cat_data.generic_benchmarks.is_empty(),
-            "should populate generic benchmarks list"
+            !cat_data.benchmarks.is_empty(),
+            "should populate benchmarks list"
         );
-        assert_eq!(cat_data.generic_benchmarks.len(), 1);
-        assert_eq!(cat_data.generic_benchmarks[0].name, "reasoning_bench");
-        assert_eq!(
-            cat_data.generic_benchmarks[0].display_name,
-            "Reasoning Bench"
-        );
-        assert_eq!(cat_data.generic_benchmarks[0].scores.len(), 2);
+        assert_eq!(cat_data.benchmarks.len(), 1);
+        assert_eq!(cat_data.benchmarks[0].name, "reasoning_bench");
+        assert_eq!(cat_data.benchmarks[0].display_name, "Reasoning Bench");
+        assert_eq!(cat_data.benchmarks[0].model_results.len(), 2);
     }
 
     #[test]
@@ -1648,9 +818,64 @@ mod tests {
             !cat_data.has_results,
             "category with no results should have has_results=false"
         );
-        assert!(
-            cat_data.generic_benchmarks.is_empty(),
-            "generic benchmarks should be empty"
+        assert!(cat_data.benchmarks.is_empty(), "benchmarks should be empty");
+    }
+
+    #[test]
+    fn kld_not_duplicated_in_similarity_category() {
+        // Build a ReportInput with a kld test in the Similarity category
+        let mut input = ReportInput {
+            generated_at: "2026-01-01".to_string(),
+            models: vec!["model-A".to_string(), "model-B".to_string()],
+            tests: BTreeMap::new(),
+            summary: vec![],
+            raw_results: serde_json::json!({}),
+        };
+
+        // Create a minimal TestReportData for kld
+        let mut model_results = BTreeMap::new();
+        for model in &["model-A", "model-B"] {
+            let mut scores = std::collections::BTreeMap::new();
+            scores.insert(
+                "avg_kld_to_others".to_string(),
+                crate::shared::Score::float(0.5, crate::shared::ScoreUnit::Ratio),
+            );
+            model_results.insert(
+                model.to_string(),
+                crate::shared::BenchmarkResult {
+                    scores,
+                    breakdowns: std::collections::BTreeMap::new(),
+                    error_classification: std::collections::BTreeMap::new(),
+                    artifacts: vec![],
+                    diagnostics: vec![],
+                    raw: serde_json::json!({}),
+                },
+            );
+        }
+        let td = TestReportData {
+            name: TestName::new_unchecked("kld"),
+            display_name: "KLD".to_string(),
+            category: BenchmarkCategory::Similarity,
+            model_results,
+            aggregate: None,
+        };
+        input.tests.insert(TestName::new_unchecked("kld"), td);
+
+        let cat_data = build_category_data_for_cat(&BenchmarkCategory::Similarity, &input);
+
+        // KLD should produce exactly 1 entry (kld_avg only, since aggregate is None).
+        // Before the C1 fix, the trailing `if *cat == Similarity` block would call
+        // build_kld_entries a SECOND time, producing 2 kld_avg entries.
+        let kld_entries: Vec<_> = cat_data
+            .benchmarks
+            .iter()
+            .filter(|b| b.name.starts_with("kld"))
+            .collect();
+        assert_eq!(
+            kld_entries.len(),
+            1,
+            "KLD should produce exactly 1 entry (no duplicate), got {}",
+            kld_entries.len()
         );
     }
 }

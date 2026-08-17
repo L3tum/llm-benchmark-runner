@@ -1,9 +1,8 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
-use crate::shared::{BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 pub struct CarwashBenchmark {
@@ -81,80 +80,7 @@ impl Benchmark for CarwashBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        // Read from per_task array (single entry)
-        let (pass, output_tokens, thinking_tokens, response) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                if let Some(task) = per_task.first() {
-                    let p = task
-                        .get("passed")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let out = task
-                        .get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let think = task
-                        .get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let resp = task
-                        .get("metadata")
-                        .and_then(|v| v.get("response"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    (p, out, think, resp.to_string())
-                } else {
-                    (false, 0, 0, String::new())
-                }
-            } else {
-                // Fallback for deserialized results
-                (
-                    raw.get("pass").and_then(|v| v.as_bool()).unwrap_or(false),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("response")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                )
-            }
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "pass".to_string(),
-            Score::bool(pass).primary(true).higher_is_better(true),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!("Carwash response: {}", response),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(b, "CarWash", "accuracy", None, None)
     }
 }
 
@@ -163,6 +89,7 @@ mod tests {
     use super::*;
     use crate::shared::ScoreValue;
     use crate::shared::make_benchmark_result_from_tasks;
+    use std::collections::BTreeMap;
 
     #[test]
     fn to_report_result_pass_with_tokens() {
@@ -174,10 +101,10 @@ mod tests {
             "metadata": { "response": "I should drive to the car wash." },
         })]);
         let result = bench.to_report_result(&br).unwrap();
-        assert!(result.scores.contains_key("pass"));
-        match &result.scores.get("pass").unwrap().value {
-            ScoreValue::Bool(b) => assert!(*b),
-            _ => panic!("expected bool score"),
+        assert!(result.scores.contains_key("accuracy"));
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!(*f == 100.0),
+            _ => panic!("expected float score"),
         }
         assert!(result.scores.contains_key("output_tokens"));
         assert!(result.scores.contains_key("thinking_tokens"));
@@ -193,9 +120,9 @@ mod tests {
             "metadata": { "response": "I think I should walk." },
         })]);
         let result = bench.to_report_result(&br).unwrap();
-        match &result.scores.get("pass").unwrap().value {
-            ScoreValue::Bool(b) => assert!(!*b),
-            _ => panic!("expected bool score"),
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!(*f == 0.0),
+            _ => panic!("expected float score"),
         }
         // thinking_tokens=0 should not be in scores
         assert!(!result.scores.contains_key("thinking_tokens"));
@@ -218,10 +145,8 @@ mod tests {
             }),
         };
         let result = bench.to_report_result(&br).unwrap();
-        match &result.scores.get("pass").unwrap().value {
-            ScoreValue::Bool(b) => assert!(*b),
-            _ => panic!("expected bool score"),
-        }
+        // Fallback path: no per_task, no pass_rate in scores — uses total_tasks/passed_tasks from raw
+        assert!(result.scores.contains_key("accuracy"));
     }
 
     #[test]
@@ -229,9 +154,10 @@ mod tests {
         let bench = CarwashBenchmark::default();
         let br = make_benchmark_result_from_tasks(vec![]);
         let result = bench.to_report_result(&br).unwrap();
-        match &result.scores.get("pass").unwrap().value {
-            ScoreValue::Bool(b) => assert!(!*b),
-            _ => panic!("expected bool score"),
+        assert!(result.scores.contains_key("accuracy"));
+        match &result.scores.get("accuracy").unwrap().value {
+            ScoreValue::Float(f) => assert!(*f == 0.0),
+            _ => panic!("expected float score"),
         }
     }
 

@@ -246,7 +246,7 @@ impl Benchmark for HexBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        crate::utils::build_accuracy_result("Hex", b)
+        crate::shared::build_accuracy_report(b, "Hex", "accuracy", None, None)
     }
 }
 

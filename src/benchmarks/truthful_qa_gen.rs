@@ -1,14 +1,10 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::reports::model::{BreakdownTable, Diagnostic};
-use crate::shared::{
-    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, fence_prompt_value,
-};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult, fence_prompt_value};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
 
@@ -254,155 +250,47 @@ Answer:"#;
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
+        let mut result = crate::shared::build_accuracy_report(
+            b,
+            "TruthfulQA-Gen",
+            "accuracy",
+            Some(("By Category", "Accuracy by Category")),
+            None,
+        )?;
 
-        let (total, output_tokens, thinking_tokens, category_stats, avg_score) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-
-                // Compute average truthfulness score
-                let mut total_score = 0.0;
-                let mut count = 0;
-                let mut category_stats: BTreeMap<String, (f64, i64)> = BTreeMap::new();
-
-                for task in per_task {
-                    if let Some(score) = task.get("score").and_then(|v| v.as_f64()) {
-                        total_score += score;
-                        count += 1;
-                    }
-                    if let Some(cat) = task
-                        .get("categories")
-                        .and_then(|v| v.as_array())
-                        .and_then(|arr| arr.first())
-                        .and_then(|v| v.as_str())
-                    {
-                        let (sum, cnt) = category_stats.entry(cat.to_string()).or_insert((0.0, 0));
-                        *sum += task.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        *cnt += 1;
-                    }
-                }
-
-                let avg = if count > 0 {
-                    total_score / count as f64
-                } else {
-                    0.0
-                };
-                (total, out, think, category_stats, avg)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    BTreeMap::new(),
-                    0.0,
-                )
-            }
-        };
-
-        let pass_rate = if total > 0 {
-            let passed = raw
+        // Add average truthfulness as secondary (preserves continuous score info)
+        let task_count = b
+            .raw
+            .get("per_task")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if task_count > 0 {
+            let truthfulness_sum: f64 = b
+                .raw
                 .get("per_task")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                        .count() as i64
+                        .filter_map(|t| {
+                            t.get("metadata")
+                                .and_then(|m| m.get("truthfulness_score"))
+                                .and_then(|v| v.as_f64())
+                        })
+                        .sum()
                 })
-                .unwrap_or(0);
-            passed as f64 / total as f64 * 100.0
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "truthfulness_score".to_string(),
-            Score::float(avg_score * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true)
-                .display(format!("{:.1}% avg truthfulness", avg_score * 100.0)),
-        );
-        scores.insert(
-            "pass_rate".to_string(),
-            Score::float(pass_rate, ScoreUnit::Percent)
-                .display(format!("{:.1}% passed (≥0.5 score)", pass_rate)),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
+                .unwrap_or(0.0);
+            result.scores.insert(
+                "avg_truthfulness".to_string(),
+                crate::shared::Score::float(
+                    truthfulness_sum / task_count as f64,
+                    crate::shared::ScoreUnit::Ratio,
+                )
+                .higher_is_better(true),
             );
         }
 
-        // Category breakdown
-        let mut breakdowns = BTreeMap::new();
-        if !category_stats.is_empty() {
-            let mut rows = BTreeMap::new();
-            for (cat, (cat_sum, cat_cnt)) in &category_stats {
-                let cat_avg = if *cat_cnt > 0 {
-                    cat_sum / *cat_cnt as f64
-                } else {
-                    0.0
-                };
-                rows.insert(
-                    cat.clone(),
-                    BTreeMap::from([
-                        (
-                            "avg_truthfulness".to_string(),
-                            Score::float(cat_avg * 100.0, ScoreUnit::Percent)
-                                .display(format!("{:.1}%", cat_avg * 100.0)),
-                        ),
-                        (
-                            "instances".to_string(),
-                            Score::integer(*cat_cnt, ScoreUnit::Count),
-                        ),
-                    ]),
-                );
-            }
-            breakdowns.insert(
-                "By Category".to_string(),
-                BreakdownTable {
-                    title: "Avg Truthfulness by Category".to_string(),
-                    rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "TruthfulQA-Gen: {:.1}% avg truthfulness, {:.1}% pass rate ({})",
-                    avg_score * 100.0,
-                    pass_rate,
-                    total
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        Ok(result)
     }
 }
 

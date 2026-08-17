@@ -1,7 +1,7 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::docker_runner::{DockerMount, DockerRunConfig, DockerRunner};
-use crate::reports::report_helpers::build_accuracy_report;
+use crate::shared::build_accuracy_report;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
@@ -183,9 +183,9 @@ impl Benchmark for MultiPLEBenchmark {
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         build_accuracy_report(
             b,
+            "MultiPL-E",
             "pass@1",
-            "By Language",
-            "Pass@1 by Programming Language",
+            Some(("By Language", "Pass@1 by Programming Language")),
             Some("passed"),
         )
     }

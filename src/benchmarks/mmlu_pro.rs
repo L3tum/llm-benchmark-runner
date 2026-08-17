@@ -6,7 +6,6 @@ use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -178,135 +177,13 @@ impl Benchmark for MmluProBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        use crate::shared::{BreakdownTable, Score, ScoreUnit};
-
-        let raw = &b.raw;
-
-        let (total, correct, _wrong, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let wrong = total - correct;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, correct, wrong, out, think)
-            } else {
-                (
-                    raw.get("total_questions")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert(
-            "total_questions".to_string(),
-            Score::integer(total, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        let mut category_rows = BTreeMap::new();
-        if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-            let mut cat_map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-            for task in per_task {
-                if let Some(cats) = task.get("categories").and_then(|v| v.as_array()) {
-                    for cat in cats {
-                        if let Some(cat_name) = cat.as_str() {
-                            let entry = cat_map.entry(cat_name.to_string()).or_insert((0, 0));
-                            entry.1 += 1;
-                            if task
-                                .get("passed")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                            {
-                                entry.0 += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            for (cat, (corr, t)) in cat_map {
-                let acc = if t > 0 { corr as f64 / t as f64 } else { 0.0 };
-                category_rows.insert(
-                    cat,
-                    BTreeMap::from([
-                        (
-                            "accuracy".to_string(),
-                            Score::float(acc * 100.0, ScoreUnit::Percent),
-                        ),
-                        (
-                            "correct".to_string(),
-                            Score::integer(corr, ScoreUnit::Count),
-                        ),
-                        (
-                            "wrong".to_string(),
-                            Score::integer(t - corr, ScoreUnit::Count),
-                        ),
-                    ]),
-                );
-            }
-        }
-
-        let mut breakdowns = BTreeMap::new();
-        if !category_rows.is_empty() {
-            breakdowns.insert(
-                "categories".to_string(),
-                BreakdownTable {
-                    title: "Category Breakdown".to_string(),
-                    rows: category_rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "MMLU-Pro",
+            "accuracy",
+            Some(("By Subject", "Accuracy by Subject")),
+            None,
+        )
     }
 }
 

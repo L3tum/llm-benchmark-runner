@@ -271,7 +271,7 @@ impl Benchmark for MorseCodeBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        crate::utils::build_accuracy_result("Morse Code", b)
+        crate::shared::build_accuracy_report(b, "Morse Code", "accuracy", None, None)
     }
 }
 

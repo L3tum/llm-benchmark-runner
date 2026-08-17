@@ -12,7 +12,7 @@ use anyhow::Result;
 use rand::prelude::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 /// Difficulty levels that scale maze size.
@@ -487,116 +487,13 @@ impl Benchmark for MazeEvalBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-        use crate::shared::{BreakdownTable, Score, ScoreUnit};
-
-        // Build difficulty breakdown
-        let mut diff_rows = BTreeMap::new();
-        let mut total_steps = 0i64;
-        let mut total_wall_hits = 0i64;
-        let mut total_efficiency = 0.0;
-        let mut total_count = 0i64;
-
-        if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-            let mut diff_map: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-            for task in per_task {
-                if let Some(cats) = task.get("categories").and_then(|v| v.as_array()) {
-                    for cat in cats {
-                        if let Some(diff_name) = cat.as_str() {
-                            let entry = diff_map.entry(diff_name.to_string()).or_insert((0, 0));
-                            entry.1 += 1;
-                            if task
-                                .get("passed")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false)
-                            {
-                                entry.0 += 1;
-                            }
-                        }
-                    }
-                }
-                // Aggregate metrics from metadata
-                if let Some(meta) = task.get("metadata").and_then(|v| v.as_object()) {
-                    total_steps += meta.get("steps").and_then(|v| v.as_i64()).unwrap_or(0);
-                    total_wall_hits += meta.get("wall_hits").and_then(|v| v.as_i64()).unwrap_or(0);
-                    total_efficiency += meta
-                        .get("efficiency")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0);
-                    total_count += 1;
-                }
-            }
-            for (diff, (corr, total)) in diff_map {
-                let acc = if total > 0 {
-                    corr as f64 / total as f64
-                } else {
-                    0.0
-                };
-                let mut row_scores = BTreeMap::new();
-                row_scores.insert(
-                    "success_rate".to_string(),
-                    Score::float(acc * 100.0, ScoreUnit::Percent),
-                );
-                row_scores.insert(
-                    "successes".to_string(),
-                    Score::integer(corr, ScoreUnit::Count),
-                );
-                row_scores.insert(
-                    "attempts".to_string(),
-                    Score::integer(total, ScoreUnit::Count),
-                );
-                diff_rows.insert(diff, row_scores);
-            }
-        }
-
-        let mut scores = b.scores.clone();
-        // Add average metrics
-        if total_count > 0 {
-            scores.insert(
-                "avg_steps".to_string(),
-                Score::float(
-                    (total_steps as f64 / total_count as f64).round() / 10.0 * 10.0,
-                    ScoreUnit::None,
-                )
-                .higher_is_better(false),
-            );
-            scores.insert(
-                "avg_wall_hits".to_string(),
-                Score::float(
-                    (total_wall_hits as f64 / total_count as f64).round() / 10.0 * 10.0,
-                    ScoreUnit::None,
-                )
-                .higher_is_better(false),
-            );
-            scores.insert(
-                "avg_efficiency".to_string(),
-                Score::float(
-                    (total_efficiency / total_count as f64 * 100.0).round() / 100.0 * 100.0,
-                    ScoreUnit::Percent,
-                )
-                .higher_is_better(true),
-            );
-        }
-
-        let mut breakdowns = BTreeMap::new();
-        if !diff_rows.is_empty() {
-            breakdowns.insert(
-                "difficulty".to_string(),
-                BreakdownTable {
-                    title: "Success Rate by Difficulty".to_string(),
-                    rows: diff_rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "MazeEval",
+            "accuracy",
+            Some(("By Difficulty", "Accuracy by Difficulty")),
+            None,
+        )
     }
 }
 

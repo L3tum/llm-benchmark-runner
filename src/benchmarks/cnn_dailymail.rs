@@ -153,7 +153,8 @@ impl Benchmark for CnnDailyMailBenchmark {
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         let raw = &b.raw;
 
-        let (total, rouge1_total, rouge2_total, rouge_l_total, output_tokens, thinking_tokens) = {
+        // Extract ROUGE averages from raw per-task data
+        let (total, rouge1_total, rouge2_total, rouge_l_total) = {
             if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
                 let total = per_task.len() as i64;
                 let r1: f64 = per_task
@@ -168,27 +169,13 @@ impl Benchmark for CnnDailyMailBenchmark {
                     .iter()
                     .filter_map(|t| t.get("rouge_l").and_then(|v| v.as_f64()))
                     .sum();
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, r1, r2, rl, out, think)
+                (total, r1, r2, rl)
             } else {
                 (
                     raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
                     raw.get("rouge1").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     raw.get("rouge2").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     raw.get("rouge_l").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
                 )
             }
         };
@@ -209,7 +196,15 @@ impl Benchmark for CnnDailyMailBenchmark {
             0.0
         };
 
-        let mut scores = BTreeMap::new();
+        // Standard metrics from typed b.scores (accuracy, tokens, etc.)
+        let mut scores =
+            crate::shared::to_report_scores_from_result(b, "pass_rate", "accuracy", false);
+        // ROUGE-1 is the headline metric for CNN/DM, not pass_rate
+        if let Some(acc) = scores.get_mut("accuracy") {
+            acc.primary = false;
+        }
+
+        // Add ROUGE scores and task count on top
         scores.insert(
             "rouge1".to_string(),
             Score::float(rouge1 * 100.0, ScoreUnit::Percent)
@@ -225,18 +220,6 @@ impl Benchmark for CnnDailyMailBenchmark {
             Score::float(rouge_l * 100.0, ScoreUnit::Percent),
         );
         scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
 
         Ok(BenchmarkResult {
             scores,
@@ -523,5 +506,40 @@ mod tests {
             ScoreValue::Float(f) => assert_eq!(*f, 0.0),
             _ => panic!("expected float"),
         }
+    }
+
+    #[test]
+    fn cnn_dm_primary_score_is_rouge1() {
+        let bench = CnnDailyMailBenchmark::default();
+        let input = BenchmarkResult {
+            scores: BTreeMap::from([(
+                "pass_rate".to_string(),
+                Score::float(0.0, ScoreUnit::Percent),
+            )]),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total_tasks": 2,
+                "passed_tasks": 0,
+                "per_task": [
+                    {"task_id": "t1", "passed": false, "metadata": {"rouge1": 0.5, "rouge2": 0.3, "rouge_l": 0.4, "reference": "ref1", "prediction": "pred1"}},
+                    {"task_id": "t2", "passed": false, "metadata": {"rouge1": 0.7, "rouge2": 0.5, "rouge_l": 0.6, "reference": "ref2", "prediction": "pred2"}}
+                ]
+            }),
+        };
+        let result = bench.to_report_result(&input).unwrap();
+        let primaries: Vec<&str> = result
+            .scores
+            .iter()
+            .filter(|(_, s)| s.primary)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            primaries,
+            vec!["rouge1"],
+            "rouge1 should be the only primary score"
+        );
     }
 }

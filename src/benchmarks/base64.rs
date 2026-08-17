@@ -230,7 +230,7 @@ impl Benchmark for Base64Benchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        crate::utils::build_accuracy_result("Base64", b)
+        crate::shared::build_accuracy_report(b, "Base64", "accuracy", None, None)
     }
 }
 

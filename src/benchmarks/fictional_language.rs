@@ -1,8 +1,8 @@
 use crate::benchmarks::Benchmark;
 use crate::benchmarks::{Difficulty, TranslationState};
 use crate::config::Model;
-use crate::reports::report_helpers::build_accuracy_report;
 use crate::reports::translation_benchmark::fuzzy_match;
+use crate::shared::build_accuracy_report;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
@@ -205,9 +205,9 @@ impl Benchmark for FictionalLanguageBenchmark {
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         build_accuracy_report(
             b,
+            "Fictional Language Translation",
             "accuracy",
-            "By Difficulty",
-            "Accuracy by Difficulty Level",
+            Some(("By Difficulty", "Accuracy by Difficulty Level")),
             None,
         )
     }

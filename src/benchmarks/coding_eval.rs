@@ -386,47 +386,17 @@ impl Benchmark for CodingEvalBenchmark {
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         let raw = &b.raw;
-        let (total, passed, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let passed = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, passed, out, think)
-            } else {
-                (
-                    raw.get("total_tasks").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("passed").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-        let pass_rate = if total > 0 {
-            passed as f64 / total as f64 * 100.0
-        } else {
-            0.0
-        };
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "pass_rate".to_string(),
-            Score::float(pass_rate, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
+
+        // Standard metrics from typed b.scores (pass@1, tokens, etc.)
+        let mut scores =
+            crate::shared::to_report_scores_from_result(b, "pass_rate", "pass@1", false);
+
+        // Custom fields: passed count and total tasks
+        let total = raw.get("total_tasks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let passed = raw
+            .get("passed_tasks")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         scores.insert(
             "passed".to_string(),
             Score::integer(passed, ScoreUnit::Count),
@@ -435,18 +405,7 @@ impl Benchmark for CodingEvalBenchmark {
             "total_tasks".to_string(),
             Score::integer(total, ScoreUnit::Count),
         );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
+
         Ok(BenchmarkResult {
             scores,
             breakdowns: BTreeMap::new(),

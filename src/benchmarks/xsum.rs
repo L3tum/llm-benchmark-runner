@@ -1,7 +1,9 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{
+    BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, to_report_scores_from_result,
+};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -152,44 +154,38 @@ impl Benchmark for XSumBenchmark {
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
         let raw = &b.raw;
 
-        let (total, rouge1_total, rouge2_total, rouge_l_total, output_tokens, thinking_tokens) = {
+        // Standard metrics from typed b.scores
+        let mut scores = to_report_scores_from_result(b, "pass_rate", "accuracy", false);
+        // ROUGE-1 is the headline metric for XSum, not pass_rate
+        if let Some(acc) = scores.get_mut("accuracy") {
+            acc.primary = false;
+        }
+
+        // ROUGE scores are custom — compute from per-task metadata
+        let total = raw.get("total_tasks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let (rouge1_total, rouge2_total, rouge_l_total) = {
+            let mut r1 = 0.0;
+            let mut r2 = 0.0;
+            let mut rl = 0.0;
             if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let r1: f64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("rouge1").and_then(|v| v.as_f64()))
-                    .sum();
-                let r2: f64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("rouge2").and_then(|v| v.as_f64()))
-                    .sum();
-                let rl: f64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("rouge_l").and_then(|v| v.as_f64()))
-                    .sum();
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, r1, r2, rl, out, think)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("rouge1").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    raw.get("rouge2").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    raw.get("rouge_l").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
+                for t in per_task {
+                    if let Some(metadata) = t.get("metadata").and_then(|v| v.as_object()) {
+                        r1 += metadata
+                            .get("rouge1")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        r2 += metadata
+                            .get("rouge2")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                        rl += metadata
+                            .get("rouge_l")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0);
+                    }
+                }
             }
+            (r1, r2, rl)
         };
 
         let rouge1 = if total > 0 {
@@ -208,7 +204,7 @@ impl Benchmark for XSumBenchmark {
             0.0
         };
 
-        let mut scores = BTreeMap::new();
+        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
         scores.insert(
             "rouge1".to_string(),
             Score::float(rouge1 * 100.0, ScoreUnit::Percent)
@@ -223,19 +219,6 @@ impl Benchmark for XSumBenchmark {
             "rouge_l".to_string(),
             Score::float(rouge_l * 100.0, ScoreUnit::Percent),
         );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
 
         Ok(BenchmarkResult {
             scores,
@@ -373,5 +356,42 @@ mod tests {
     fn ngrams_produces_windows() {
         let toks: Vec<&str> = vec!["a", "b", "c"];
         assert_eq!(ngrams(&toks, 2), vec![vec!["a", "b"], vec!["b", "c"]]);
+    }
+
+    #[test]
+    fn xsum_primary_score_is_rouge1() {
+        // Build a result simulating ROUGE-based tasks (all passed=false)
+        let b = BenchmarkResult {
+            scores: BTreeMap::from([(
+                "pass_rate".to_string(),
+                Score::float(0.0, ScoreUnit::Percent),
+            )]),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total_tasks": 2,
+                "passed_tasks": 0,
+                "per_task": [
+                    {"task_id": "t1", "passed": false, "metadata": {"rouge1": 0.5, "rouge2": 0.3, "rouge_l": 0.4, "reference": "ref1", "prediction": "pred1"}},
+                    {"task_id": "t2", "passed": false, "metadata": {"rouge1": 0.7, "rouge2": 0.5, "rouge_l": 0.6, "reference": "ref2", "prediction": "pred2"}}
+                ]
+            }),
+        };
+        let bm = XSumBenchmark::default();
+        let result = bm.to_report_result(&b).unwrap();
+
+        let primaries: Vec<&str> = result
+            .scores
+            .iter()
+            .filter(|(_, s)| s.primary)
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            primaries,
+            vec!["rouge1"],
+            "rouge1 should be the only primary score"
+        );
     }
 }

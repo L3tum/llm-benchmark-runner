@@ -15,9 +15,7 @@
 
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
-use crate::shared::{
-    BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult, truncate,
-};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult, truncate};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use arrow::array::Array;
@@ -26,7 +24,6 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -505,6 +502,7 @@ fn parse_classification_response(response: &str) -> (bool, String) {
 // Metrics computation
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn compute_metrics(results: &[TaskResult]) -> (f64, f64, f64, f64, usize, usize, usize, usize) {
     let mut tp = 0;
     let mut tn = 0;
@@ -651,209 +649,7 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let per_task: Vec<&serde_json::Value> = b
-            .raw
-            .get("per_task")
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().collect())
-            .unwrap_or_default();
-
-        // Reconstruct TaskResults with metadata preserved for compute_metrics
-        let results: Vec<TaskResult> = per_task
-            .iter()
-            .map(|t| {
-                let meta = t.get("metadata").unwrap_or(&serde_json::Value::Null);
-                let actual = meta
-                    .get("actual_label")
-                    .and_then(|l| l.as_u64())
-                    .unwrap_or(0)
-                    == 1;
-                let predicted = meta
-                    .get("predicted_positive")
-                    .and_then(|p| p.as_bool())
-                    .unwrap_or(false);
-                let correct = predicted == actual;
-                TaskResult::new(
-                    meta.get("commit_hash")
-                        .and_then(|h| h.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    correct,
-                    if correct { 1.0 } else { 0.0 },
-                    vec![],
-                )
-                .with_metadata(Some(meta.clone()))
-            })
-            .collect();
-
-        let (accuracy, precision, recall, f1, tp, tn, fp, fn_) = compute_metrics(&results);
-        let total = results.len();
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", accuracy * 100.0)),
-        );
-        scores.insert(
-            "precision".to_string(),
-            Score::float(precision * 100.0, ScoreUnit::Percent)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", precision * 100.0)),
-        );
-        scores.insert(
-            "recall".to_string(),
-            Score::float(recall * 100.0, ScoreUnit::Percent)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", recall * 100.0)),
-        );
-        scores.insert(
-            "f1_score".to_string(),
-            Score::float(f1 * 100.0, ScoreUnit::Percent)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", f1 * 100.0)),
-        );
-        scores.insert(
-            "total_samples".to_string(),
-            Score::integer(total as i64, ScoreUnit::Count),
-        );
-
-        let diagnostics = vec![crate::shared::Diagnostic {
-            level: "info".to_string(),
-            message: format!(
-                "Confusion Matrix: TP={}, FP={}, FN={}, TN={}",
-                tp, fp, fn_, tn
-            ),
-        }];
-
-        // Per-subsystem breakdown
-        let mut subsystem_data: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for task in &per_task {
-            let meta = task.get("metadata").unwrap_or(&serde_json::Value::Null);
-            let subsystem = meta
-                .get("subsystem")
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown");
-            let actual = meta
-                .get("actual_label")
-                .and_then(|l| l.as_u64())
-                .unwrap_or(0)
-                == 1;
-            let predicted = meta
-                .get("predicted_positive")
-                .and_then(|p| p.as_bool())
-                .unwrap_or(false);
-            let correct = predicted == actual;
-            let entry = subsystem_data
-                .entry(subsystem.to_string())
-                .or_insert((0, 0));
-            entry.1 += 1;
-            if correct {
-                entry.0 += 1;
-            }
-        }
-
-        let mut breakdowns = BTreeMap::new();
-        if !subsystem_data.is_empty() {
-            let mut rows = BTreeMap::new();
-            for (subsystem, (correct, total)) in &subsystem_data {
-                let acc = *correct as f64 / *total as f64;
-                rows.insert(
-                    subsystem.clone(),
-                    BTreeMap::from_iter([
-                        (
-                            "accuracy".to_string(),
-                            Score::float(acc * 100.0, ScoreUnit::Percent)
-                                .display(format!("{:.1}%", acc * 100.0)),
-                        ),
-                        (
-                            "correct".to_string(),
-                            Score::integer(*correct as i64, ScoreUnit::Count),
-                        ),
-                        (
-                            "total".to_string(),
-                            Score::integer(*total as i64, ScoreUnit::Count),
-                        ),
-                    ]),
-                );
-            }
-            breakdowns.insert(
-                "Per-Subsystem Breakdown".to_string(),
-                BreakdownTable {
-                    title: "Accuracy by Kernel Subsystem".to_string(),
-                    rows,
-                },
-            );
-        }
-
-        // Per-class breakdown
-        let mut label_data: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-        for task in &per_task {
-            let meta = task.get("metadata").unwrap_or(&serde_json::Value::Null);
-            let label = meta
-                .get("actual_label")
-                .and_then(|l| l.as_u64())
-                .unwrap_or(0);
-            let label_str = if label == 1 {
-                "positive (vuln)"
-            } else {
-                "negative (clean)"
-            };
-            let actual = label == 1;
-            let predicted = meta
-                .get("predicted_positive")
-                .and_then(|p| p.as_bool())
-                .unwrap_or(false);
-            let correct = predicted == actual;
-            let entry = label_data.entry(label_str.to_string()).or_insert((0, 0));
-            entry.1 += 1;
-            if correct {
-                entry.0 += 1;
-            }
-        }
-
-        if !label_data.is_empty() {
-            let mut rows = BTreeMap::new();
-            for (label, (correct, total)) in &label_data {
-                let acc = *correct as f64 / *total as f64;
-                rows.insert(
-                    label.clone(),
-                    BTreeMap::from_iter([
-                        (
-                            "accuracy".to_string(),
-                            Score::float(acc * 100.0, ScoreUnit::Percent)
-                                .display(format!("{:.1}%", acc * 100.0)),
-                        ),
-                        (
-                            "correct".to_string(),
-                            Score::integer(*correct as i64, ScoreUnit::Count),
-                        ),
-                        (
-                            "total".to_string(),
-                            Score::integer(*total as i64, ScoreUnit::Count),
-                        ),
-                    ]),
-                );
-            }
-            breakdowns.insert(
-                "Per-Class Breakdown".to_string(),
-                BreakdownTable {
-                    title: "Accuracy by Label Class".to_string(),
-                    rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics,
-            raw: b.raw.clone(),
-        })
+        crate::shared::build_accuracy_report(b, "Linux Kernel Security", "accuracy", None, None)
     }
 }
 

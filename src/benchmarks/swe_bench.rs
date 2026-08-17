@@ -685,49 +685,28 @@ fn prepare_swebench(cfg: &SweBenchConfig) -> Result<()> {
 /// If `include_total_instances` is true, adds a "total_instances" score.
 fn build_swe_bench_report(b: &BenchmarkResult, include_total_instances: bool) -> BenchmarkResult {
     let raw = &b.raw;
-    let (total, resolved, output_tokens, thinking_tokens) = {
-        if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-            let total = per_task.len() as i64;
-            let resolved = per_task
-                .iter()
-                .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                .count() as i64;
-            let out: u64 = per_task
-                .iter()
-                .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_u64()))
-                .sum();
-            let think: u64 = per_task
-                .iter()
-                .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_u64()))
-                .sum();
-            (total, resolved, out, think)
-        } else {
-            (
-                raw.get("total_instances")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-                raw.get("resolved").and_then(|v| v.as_i64()).unwrap_or(0),
-                raw.get("output_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-                raw.get("thinking_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0),
-            )
-        }
-    };
-    let pass_rate = if total > 0 {
-        resolved as f64 / total as f64 * 100.0
+
+    // Standard metrics from typed b.scores (pass_rate → resolution_rate, tokens, etc.)
+    let mut scores =
+        crate::shared::to_report_scores_from_result(b, "pass_rate", "resolution_rate", false);
+
+    // Custom SWE-Bench resolution tracking: resolved count from per_task data
+    let (total, resolved) = if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
+        let total = per_task.len() as i64;
+        let resolved = per_task
+            .iter()
+            .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count() as i64;
+        (total, resolved)
     } else {
-        0.0
+        (
+            raw.get("total_instances")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            raw.get("resolved").and_then(|v| v.as_i64()).unwrap_or(0),
+        )
     };
-    let mut scores = BTreeMap::new();
-    scores.insert(
-        "pass_rate".to_string(),
-        Score::float(pass_rate, ScoreUnit::Percent)
-            .primary(true)
-            .higher_is_better(true),
-    );
+
     scores.insert(
         "resolved".to_string(),
         Score::integer(resolved, ScoreUnit::Count),
@@ -738,18 +717,7 @@ fn build_swe_bench_report(b: &BenchmarkResult, include_total_instances: bool) ->
             Score::integer(total, ScoreUnit::Count),
         );
     }
-    if output_tokens > 0 {
-        scores.insert(
-            "output_tokens".to_string(),
-            Score::integer(output_tokens as i64, ScoreUnit::Tokens),
-        );
-    }
-    if thinking_tokens > 0 {
-        scores.insert(
-            "thinking_tokens".to_string(),
-            Score::integer(thinking_tokens as i64, ScoreUnit::Tokens),
-        );
-    }
+
     BenchmarkResult {
         scores,
         breakdowns: BTreeMap::new(),

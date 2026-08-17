@@ -1,12 +1,11 @@
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
-use crate::reports::model::{BreakdownTable, Diagnostic};
-use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+
 use std::fs;
 use std::sync::Mutex;
 
@@ -319,142 +318,13 @@ impl Benchmark for BbhBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total, correct, output_tokens, thinking_tokens, task_stats) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-
-                let mut task_stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-                for task in per_task {
-                    if let Some(task_name) = task
-                        .get("categories")
-                        .and_then(|v| v.as_array())
-                        .and_then(|arr| arr.first())
-                        .and_then(|v| v.as_str())
-                    {
-                        let (p, t) = task_stats.entry(task_name.to_string()).or_insert((0, 0));
-                        *t += 1;
-                        if task
-                            .get("passed")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                        {
-                            *p += 1;
-                        }
-                    }
-                }
-                (total, correct, out, think, task_stats)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    BTreeMap::new(),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        // Per-task breakdown
-        let mut breakdowns = BTreeMap::new();
-        if !task_stats.is_empty() {
-            let mut rows = BTreeMap::new();
-            for (task_name, (task_correct, task_total)) in &task_stats {
-                let rate = if *task_total > 0 {
-                    *task_correct as f64 / *task_total as f64
-                } else {
-                    0.0
-                };
-                rows.insert(
-                    task_name.clone(),
-                    BTreeMap::from([
-                        (
-                            "accuracy".to_string(),
-                            Score::float(rate * 100.0, ScoreUnit::Percent)
-                                .display(format!("{:.1}%", rate * 100.0)),
-                        ),
-                        (
-                            "instances".to_string(),
-                            Score::integer(*task_total, ScoreUnit::Count)
-                                .display(format!("{}/{}", task_correct, task_total)),
-                        ),
-                    ]),
-                );
-            }
-            breakdowns.insert(
-                "By Task".to_string(),
-                BreakdownTable {
-                    title: "Accuracy by BBH Task".to_string(),
-                    rows,
-                },
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "BBH: {}/{} correct ({:.1}%) across {} task types",
-                    correct,
-                    total,
-                    accuracy * 100.0,
-                    task_stats.len()
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "Big-Bench-Hard",
+            "accuracy",
+            Some(("By Task", "Accuracy by Task")),
+            None,
+        )
     }
 }
 

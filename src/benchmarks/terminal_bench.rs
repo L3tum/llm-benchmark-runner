@@ -1,13 +1,10 @@
 use crate::benchmarks::Benchmark;
 use crate::config::{self, Model};
 use crate::docker_runner::{DockerRunConfig, DockerRunner};
-use crate::shared::{
-    BenchmarkCategory, BenchmarkResult, BreakdownTable, Score, ScoreUnit, TaskResult,
-};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -182,120 +179,7 @@ impl Benchmark for TerminalBenchBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-        let pass_rate = raw.get("pass_rate").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let total_tasks = raw.get("total_tasks").and_then(|v| v.as_i64()).unwrap_or(0);
-        let passed_tasks = raw
-            .get("passed_tasks")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let output_tokens = raw
-            .get("output_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let thinking_tokens = raw
-            .get("thinking_tokens")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "pass_rate".to_string(),
-            Score::float(pass_rate, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true)
-                .display(format!("{:.1}%", pass_rate * 100.0)),
-        );
-        scores.insert(
-            "tasks_passed".to_string(),
-            Score::integer(passed_tasks, ScoreUnit::Count)
-                .display(format!("{}/{}", passed_tasks, total_tasks)),
-        );
-
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        // Category breakdown
-        let mut breakdowns = BTreeMap::new();
-        if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-            let mut category_counts: BTreeMap<String, (i64, i64)> = BTreeMap::new(); // (passed, total)
-
-            for task in per_task {
-                let categories: Vec<String> = task
-                    .get("categories")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let passed = task
-                    .get("passed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                for cat in &categories {
-                    let (p, t) = category_counts.entry(cat.clone()).or_insert((0, 0));
-                    *t += 1;
-                    if passed {
-                        *p += 1;
-                    }
-                }
-            }
-
-            if !category_counts.is_empty() {
-                let mut rows = BTreeMap::new();
-                for (cat, (passed, total)) in &category_counts {
-                    let rate = if *total > 0 {
-                        *passed as f64 / *total as f64
-                    } else {
-                        0.0
-                    };
-                    rows.insert(
-                        cat.clone(),
-                        BTreeMap::from([
-                            (
-                                "pass_rate".to_string(),
-                                Score::float(rate, ScoreUnit::Percent)
-                                    .display(format!("{:.1}%", rate * 100.0)),
-                            ),
-                            (
-                                "tasks".to_string(),
-                                Score::integer(*total, ScoreUnit::Count)
-                                    .display(format!("{}/{}", passed, total)),
-                            ),
-                        ]),
-                    );
-                }
-                breakdowns.insert(
-                    "By Category".to_string(),
-                    BreakdownTable {
-                        title: "Pass Rate by Category".to_string(),
-                        rows,
-                    },
-                );
-            }
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns,
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(b, "TerminalBench", "accuracy", None, None)
     }
 }
 

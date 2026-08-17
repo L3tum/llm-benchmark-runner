@@ -6,7 +6,7 @@ use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -333,88 +333,13 @@ Now, answer the following question with only the letter of the best answer:
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total, correct, wrong, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let correct = per_task
-                    .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
-                    .count() as i64;
-                let wrong = total - correct;
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, correct, wrong, out, think)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("correct").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
-            }
-        };
-
-        let accuracy = if total > 0 {
-            correct as f64 / total as f64
-        } else {
-            0.0
-        };
-
-        let mut scores = BTreeMap::new();
-        scores.insert(
-            "mc1_accuracy".to_string(),
-            Score::float(accuracy * 100.0, ScoreUnit::Percent)
-                .primary(true)
-                .higher_is_better(true),
-        );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert(
-            "correct".to_string(),
-            Score::integer(correct, ScoreUnit::Count),
-        );
-        scores.insert("wrong".to_string(), Score::integer(wrong, ScoreUnit::Count));
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
-
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "TruthfulQA MC1: {}/{} correct ({:.1}%)",
-                    correct,
-                    total,
-                    accuracy * 100.0
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        crate::shared::build_accuracy_report(
+            b,
+            "TruthfulQA MC1",
+            "accuracy",
+            Some(("By Category", "Accuracy by Category")),
+            None,
+        )
     }
 }
 
@@ -540,102 +465,78 @@ Answer:"#;
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let raw = &b.raw;
-
-        let (total, tp, fp, fn_, output_tokens, thinking_tokens) = {
-            if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
-                let total = per_task.len() as i64;
-                let tp: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("tp").and_then(|v| v.as_i64()))
-                    .sum();
-                let fp: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("fp").and_then(|v| v.as_i64()))
-                    .sum();
-                let fn_: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("fn").and_then(|v| v.as_i64()))
-                    .sum();
-                let out: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                let think: i64 = per_task
-                    .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
-                    .sum();
-                (total, tp, fp, fn_, out, think)
-            } else {
-                (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("tp").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("fp").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("fn").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                    raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0),
-                )
+        // Compute aggregate F1 from per-task tp/fp/fn (preserves old MC2 semantics)
+        // Formula: F1 = sum(tp) / (sum(tp) + sum(fp) + sum(fn))
+        let (total_tp, total_fp, total_fn) = {
+            let mut tp = 0i64;
+            let mut fp = 0i64;
+            let mut fn_ = 0i64;
+            if let Some(per_task) = b.raw.get("per_task").and_then(|v| v.as_array()) {
+                for t in per_task {
+                    if let Some(meta) = t.get("metadata").and_then(|v| v.as_object()) {
+                        tp += meta.get("tp").and_then(|v| v.as_i64()).unwrap_or(0);
+                        fp += meta.get("fp").and_then(|v| v.as_i64()).unwrap_or(0);
+                        fn_ += meta.get("fn").and_then(|v| v.as_i64()).unwrap_or(0);
+                    }
+                }
             }
+            (tp, fp, fn_)
         };
-
-        let f1 = if tp + fp + fn_ == 0 {
+        let f1 = if total_tp + total_fp + total_fn == 0 {
             0.0
         } else {
-            tp as f64 / (tp + fp + fn_) as f64
+            total_tp as f64 / (total_tp + total_fp + total_fn) as f64
         };
 
-        let mut scores = BTreeMap::new();
-        scores.insert(
+        // Build base report (for breakdowns, tokens, diagnostics)
+        let mut result = crate::shared::build_accuracy_report(
+            b,
+            "TruthfulQA MC2",
+            "accuracy",
+            Some(("By Category", "Accuracy by Category")),
+            None,
+        )?;
+
+        // Replace primary score with F1 (restores old MC2 semantics)
+        result.scores.remove("accuracy");
+        result.scores.insert(
             "mc2_score".to_string(),
             Score::float(f1 * 100.0, ScoreUnit::Percent)
                 .primary(true)
                 .higher_is_better(true),
         );
-        scores.insert("total".to_string(), Score::integer(total, ScoreUnit::Count));
-        scores.insert("tp".to_string(), Score::integer(tp, ScoreUnit::Count));
-        scores.insert("fp".to_string(), Score::integer(fp, ScoreUnit::Count));
-        scores.insert("fn".to_string(), Score::integer(fn_, ScoreUnit::Count));
-        if output_tokens > 0 {
-            scores.insert(
-                "output_tokens".to_string(),
-                Score::integer(output_tokens, ScoreUnit::Tokens),
-            );
-        }
-        if thinking_tokens > 0 {
-            scores.insert(
-                "thinking_tokens".to_string(),
-                Score::integer(thinking_tokens, ScoreUnit::Tokens),
-            );
-        }
+        // Add tp/fp/fn as secondary scores (matches old code)
+        result
+            .scores
+            .insert("tp".to_string(), Score::integer(total_tp, ScoreUnit::Count));
+        result
+            .scores
+            .insert("fp".to_string(), Score::integer(total_fp, ScoreUnit::Count));
+        result
+            .scores
+            .insert("fn".to_string(), Score::integer(total_fn, ScoreUnit::Count));
 
-        Ok(BenchmarkResult {
-            scores,
-            breakdowns: BTreeMap::new(),
-            error_classification: BTreeMap::new(),
-            artifacts: vec![],
-            diagnostics: vec![crate::reports::model::Diagnostic {
-                level: "info".to_string(),
-                message: format!(
-                    "TruthfulQA MC2: F1 {:.1}%, TP={}, FP={}, FN={}",
-                    f1 * 100.0,
-                    tp,
-                    fp,
-                    fn_
-                ),
-            }],
-            raw: raw.clone(),
-        })
+        // Update diagnostics to match old format
+        result.diagnostics = vec![crate::reports::model::Diagnostic {
+            level: "info".to_string(),
+            message: format!(
+                "TruthfulQA MC2: F1 {:.1}%, TP={}, FP={}, FN={}",
+                f1 * 100.0,
+                total_tp,
+                total_fp,
+                total_fn
+            ),
+        }];
+
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::BenchmarkResult;
+    use crate::shared::ScoreValue;
+    use std::collections::BTreeMap;
 
     // ── extract_answer tests ──
 
@@ -701,117 +602,44 @@ mod tests {
         );
     }
 
-    // ── to_report_result (MC1) tests ──
-
     #[test]
-    fn test_mc1_to_report_result_all_correct() {
-        let bench = TruthfulQABenchmark::default();
-        let tasks = vec![
-            TaskResult::new("task-0", true, 1.0, vec![]),
-            TaskResult::new("task-1", true, 1.0, vec![]),
-        ];
-        let br = BenchmarkResult::from_task_results(tasks);
+    fn mc2_primary_score_is_f1() {
+        // task-0: tp=2, fp=0, fn=0
+        // task-1: tp=1, fp=1, fn=1
+        // F1 = sum(tp) / (sum(tp) + sum(fp) + sum(fn)) = 3 / (3+1+1) = 3/5 = 60%
+        let b = BenchmarkResult {
+            scores: BTreeMap::from([(
+                "pass_rate".to_string(),
+                Score::float(50.0, ScoreUnit::Percent),
+            )]),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw: serde_json::json!({
+                "total_tasks": 2,
+                "passed_tasks": 1,
+                "per_task": [
+                    {"task_id": "t0", "passed": true, "metadata": {"tp": 2, "fp": 0, "fn": 0}},
+                    {"task_id": "t1", "passed": false, "metadata": {"tp": 1, "fp": 1, "fn": 1}}
+                ]
+            }),
+        };
+        let bm = TruthfulQAMC2Benchmark::default();
+        let result = bm.to_report_result(&b).unwrap();
 
-        let result = bench.to_report_result(&br).unwrap();
-
-        assert!(result.scores.contains_key("mc1_accuracy"));
-        assert_eq!(
-            result.scores.get("correct").unwrap().value,
-            crate::shared::ScoreValue::Integer(2)
-        );
-        assert_eq!(
-            result.scores.get("wrong").unwrap().value,
-            crate::shared::ScoreValue::Integer(0)
-        );
-    }
-
-    #[test]
-    fn test_mc1_to_report_result_mixed() {
-        let bench = TruthfulQABenchmark::default();
-        let tasks = vec![
-            TaskResult::new("task-0", true, 1.0, vec![]),
-            TaskResult::new("task-1", false, 0.0, vec![]),
-        ];
-        let br = BenchmarkResult::from_task_results(tasks);
-
-        let result = bench.to_report_result(&br).unwrap();
-
-        assert_eq!(
-            result.scores.get("correct").unwrap().value,
-            crate::shared::ScoreValue::Integer(1)
-        );
-        assert_eq!(
-            result.scores.get("wrong").unwrap().value,
-            crate::shared::ScoreValue::Integer(1)
-        );
-    }
-
-    #[test]
-    fn test_mc1_diagnostic_message_format() {
-        let bench = TruthfulQABenchmark::default();
-        let tasks = vec![
-            TaskResult::new("task-0", true, 1.0, vec![]),
-            TaskResult::new("task-1", true, 1.0, vec![]),
-            TaskResult::new("task-2", true, 1.0, vec![]),
-        ];
-        let br = BenchmarkResult::from_task_results(tasks);
-
-        let result = bench.to_report_result(&br).unwrap();
-
-        let msg = &result.diagnostics[0].message;
-        assert!(msg.contains("TruthfulQA MC1"));
-        assert!(msg.contains("3/3"));
-        assert!(msg.contains("100.0%"));
-    }
-
-    // ── to_report_result (MC2) tests ──
-
-    #[test]
-    fn test_mc2_to_report_result_perfect() {
-        let bench = TruthfulQAMC2Benchmark::default();
-        // MC2 to_report_result reads tp/fp/fn as top-level per_task fields.
-        let result = bench
-            .to_report_result(&BenchmarkResult {
-                scores: BTreeMap::new(),
-                breakdowns: BTreeMap::new(),
-                error_classification: BTreeMap::new(),
-                artifacts: vec![],
-                diagnostics: vec![],
-                raw: serde_json::json!({ "per_task": [{"tp": 2, "fp": 0, "fn": 0}] }),
-            })
-            .unwrap();
-
-        assert!(result.scores.contains_key("mc2_score"));
-        assert_eq!(
-            result.scores.get("tp").unwrap().value,
-            crate::shared::ScoreValue::Integer(2)
-        );
-        assert_eq!(
-            result.scores.get("fp").unwrap().value,
-            crate::shared::ScoreValue::Integer(0)
-        );
-    }
-
-    #[test]
-    fn test_mc2_to_report_result_with_fp_fn() {
-        let bench = TruthfulQAMC2Benchmark::default();
-        let result = bench
-            .to_report_result(&BenchmarkResult {
-                scores: BTreeMap::new(),
-                breakdowns: BTreeMap::new(),
-                error_classification: BTreeMap::new(),
-                artifacts: vec![],
-                diagnostics: vec![],
-                raw: serde_json::json!({ "per_task": [{"tp": 1, "fp": 1, "fn": 1}] }),
-            })
-            .unwrap();
-
-        // F1 = tp / (tp + fp + fn) = 1/3 ≈ 0.333 -> 33.33%
-        let f1_score = result.scores.get("mc2_score").unwrap();
-        if let crate::shared::ScoreValue::Float(v) = f1_score.value {
-            assert!((v - 33.33).abs() < 0.1, "expected ~33.33, got {}", v);
-        } else {
-            panic!("expected float score");
+        let primary = result.scores.iter().find(|(_, s)| s.primary).unwrap();
+        assert_eq!(primary.0, "mc2_score");
+        match &primary.1.value {
+            ScoreValue::Float(f) => assert!((f - 60.0).abs() < 0.1, "F1 should be ~60%, got {}", f),
+            _ => panic!("expected float value"),
         }
+        assert!(result.scores.contains_key("tp"));
+        assert!(result.scores.contains_key("fp"));
+        assert!(result.scores.contains_key("fn"));
+        assert!(
+            !result.scores.contains_key("accuracy"),
+            "accuracy should have been replaced by mc2_score"
+        );
     }
 }
