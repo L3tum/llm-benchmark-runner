@@ -255,14 +255,10 @@ impl Benchmark for KldBenchmark {
             None if prompt_source == "mmlu" => {
                 println!("  Using MMLU-Pro test prompts for KLD");
                 let mmlu = MmluProBenchmark::default();
-                mmlu.pre_execute(&yaml_serde::Value::Null)?;
                 let test_path = mmlu.download_dataset("test")?;
-                let items = mmlu.load_dataset(&test_path)?;
-                items
-                    .into_iter()
-                    .take(num_prompts)
-                    .map(|i| i.question)
-                    .collect()
+                // Row-capped load: only deserialize the first N items (P4.5a)
+                let items = mmlu.load_dataset_capped(&test_path, num_prompts)?;
+                items.into_iter().map(|i| i.question).collect()
             }
             None => {
                 return Err(anyhow::anyhow!(
@@ -503,6 +499,21 @@ impl Benchmark for KldBenchmark {
             diagnostics: vec![],
             raw: serde_json::json!(pairwise),
         })
+    }
+}
+
+/// Strip per-task logprobs from the raw data to reduce persisted file size.
+/// Call this after `post_execute` has computed the KLD values from the logprobs.
+pub fn strip_logprobs(result: &mut BenchmarkResult) {
+    let Some(obj) = result.raw.as_object_mut() else {
+        return;
+    };
+    if let Some(per_task) = obj.get_mut("per_task").and_then(|v| v.as_array_mut()) {
+        for task in per_task.iter_mut() {
+            if let Some(task_obj) = task.as_object_mut() {
+                task_obj.remove("logprobs");
+            }
+        }
     }
 }
 

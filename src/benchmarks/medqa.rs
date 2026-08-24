@@ -79,8 +79,10 @@ fn download_dataset(config: &yaml_serde::Value) -> Result<Vec<MedqaItem>> {
         // Use HuggingFace datasets-server API (JSON, no Xet/parquet needed)
         let dataset_name = "GBaker/MedQA-USMLE-4-options";
         let api_url = format!(
-            "https://datasets-server.huggingface.co/rows?dataset={}&config=default&split={}",
-            dataset_name, split
+            "{}?dataset={}&config=default&split={}",
+            crate::datasets::HF_DATASETS_API,
+            dataset_name,
+            split
         );
         println!(
             "  Downloading MedQA {} data from HuggingFace datasets-server API...",

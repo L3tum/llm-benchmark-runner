@@ -29,10 +29,16 @@ Modules `factbench.rs`, `scifact.rs`, `hdm_bench.rs`, and `stable_toolbench.rs` 
 
 **Decision:** Leave as-is. Moving them to a `disabled/` directory adds organizational overhead without functional benefit.
 
-### Mutex Poisoning Pattern
+**Deferred issue (hdm_bench):** The `hdm_bench.rs` grader has a known correctness bug (Bug B7) in its scoring logic that would need fixing before the module can be re-enabled. This is tracked here so it is not lost if the benchmark is ever re-enabled.
 
-All benchmark implementations use `.lock().expect(MUTEX_PANIC_MSG)` for interior mutability. If a task panics while holding the lock, the mutex is permanently poisoned. The plan includes replacing this with `unwrap_or_else(|e| e.into_inner())` for graceful recovery (see C7).
+### Mutex Poisoning Recovery
+
+Benchmark state uses `std::sync::Mutex` with `unwrap_or_else(|e| e.into_inner())` for graceful recovery from poisoned locks (if a task panics while holding the lock, the guard is recovered and execution continues).
 
 ### Benchmark Copy-Paste
 
-SWE-Bench (4 variants × ~200 lines) and string transformation benchmarks (4 × ~345 lines) have significant code duplication. See C2 for the deduplication plan.
+SWE-Bench (4 variants × ~200 lines) has significant code duplication. The string
+transformation benchmarks (base64, hex, morse_code, reverse) were consolidated
+into a single parameterized `EncodeDecodeBenchmark` in `benchmarks/encode_decode.rs`
+(Phase 7.6); the original per-benchmark files remain in the tree but are no
+longer declared in `mod.rs`.

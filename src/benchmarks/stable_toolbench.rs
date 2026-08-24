@@ -19,17 +19,13 @@ pub struct StableToolBenchBenchmark {
 struct StableToolBenchState {
     instances: Vec<SolvableQuery>,
     current_idx: usize,
-    config: StableToolBenchConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // query_id kept for schema alignment
 struct SolvableQuery {
     #[serde(rename = "api_list")]
     api_list: Vec<ToolDefinition>,
     query: String,
-    #[serde(rename = "query_id")]
-    query_id: u64,
     #[serde(rename = "relevant APIs")]
     relevant_apis: Vec<Vec<String>>, // [[tool_name, api_name], ...]
     #[serde(default)]
@@ -40,10 +36,7 @@ struct SolvableQuery {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // category_name, method, template_response kept for schema alignment
 struct ToolDefinition {
-    #[serde(default)]
-    category_name: String,
     #[serde(default)]
     tool_name: String,
     #[serde(default)]
@@ -54,14 +47,9 @@ struct ToolDefinition {
     required_parameters: Vec<ParamDef>,
     #[serde(default, rename = "optional_parameters")]
     optional_parameters: Vec<ParamDef>,
-    #[serde(default)]
-    method: String,
-    #[serde(default, rename = "template response")]
-    template_response: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // default field kept for schema alignment
 struct ParamDef {
     #[serde(default)]
     name: String,
@@ -69,16 +57,6 @@ struct ParamDef {
     param_type: String,
     #[serde(default)]
     description: String,
-    #[serde(default)]
-    default: String,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)] // num_samples, subsets, categories reserved for future filtering
-struct StableToolBenchConfig {
-    num_samples: Option<usize>,
-    subsets: Option<Vec<String>>,
-    categories: Option<Vec<String>>,
 }
 
 impl Default for StableToolBenchBenchmark {
@@ -87,11 +65,6 @@ impl Default for StableToolBenchBenchmark {
             state: Mutex::new(StableToolBenchState {
                 instances: Vec::new(),
                 current_idx: 0,
-                config: StableToolBenchConfig {
-                    num_samples: None,
-                    subsets: None,
-                    categories: None,
-                },
             }),
         }
     }
@@ -126,11 +99,6 @@ impl Benchmark for StableToolBenchBenchmark {
 
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.instances = filter_instances(instances, &subsets, &categories, num_samples);
-        state.config = StableToolBenchConfig {
-            num_samples,
-            subsets,
-            categories,
-        };
         state.current_idx = 0;
 
         println!(
@@ -157,7 +125,7 @@ impl Benchmark for StableToolBenchBenchmark {
             (instance, idx)
         };
 
-        let (result, _) = evaluate_instance(&instance, idx, model, tracker)?;
+        let result = evaluate_instance(&instance, idx, model, tracker)?;
         // Token counts populated by runner.rs from tracker delta
         Ok(Some(result))
     }
@@ -518,19 +486,6 @@ fn cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Per-instance evaluation results
-#[derive(Debug)]
-#[allow(dead_code)] // fields tracked for future detailed reporting
-struct InstanceResult {
-    passed: bool,
-    tool_selection_correct: bool,
-    api_true_positives: usize,
-    api_false_positives: usize,
-    api_false_negatives: usize,
-    param_complete: bool,
-    domain: String,
-}
-
 /// Evaluate a single instance.
 ///
 /// This uses a **simulation-based** evaluation: we check whether the model selected
@@ -544,7 +499,7 @@ fn evaluate_instance(
     idx: usize,
     model: &Model,
     tracker: &mut TokenTracker,
-) -> Result<(TaskResult, InstanceResult)> {
+) -> Result<TaskResult> {
     // Build tool definitions for the API
     let tools: Vec<serde_json::Value> = instance
         .api_list
@@ -632,17 +587,7 @@ fn evaluate_instance(
         "domain": domain,
     })));
 
-    let instance_result = InstanceResult {
-        passed,
-        tool_selection_correct,
-        api_true_positives: true_positives,
-        api_false_positives: false_positives,
-        api_false_negatives: false_negatives,
-        param_complete,
-        domain,
-    };
-
-    Ok((task_result, instance_result))
+    Ok(task_result)
 }
 
 fn tool_definition_to_json_schema(api: &ToolDefinition) -> serde_json::Value {
@@ -699,7 +644,6 @@ mod tests {
         SolvableQuery {
             api_list: vec![],
             query: format!("q{}", id),
-            query_id: id,
             relevant_apis: vec![],
             domain: domain.map(|s| s.into()),
             subset: subset.map(|s| s.into()),
@@ -716,7 +660,6 @@ mod tests {
     #[test]
     fn tool_definition_to_json_schema_minimal() {
         let api = ToolDefinition {
-            category_name: "test".into(),
             tool_name: "weather".into(),
             api_name: "get_weather".into(),
             api_description: "Get weather info".into(),
@@ -724,11 +667,8 @@ mod tests {
                 name: "city".into(),
                 param_type: "string".into(),
                 description: "City name".into(),
-                default: "".into(),
             }],
             optional_parameters: vec![],
-            method: "GET".into(),
-            template_response: None,
         };
         let schema = tool_definition_to_json_schema(&api);
         assert_eq!(schema["function"]["name"], "get_weather");
@@ -742,14 +682,11 @@ mod tests {
     #[test]
     fn tool_definition_uses_tool_name_when_api_name_empty() {
         let api = ToolDefinition {
-            category_name: "".into(),
             tool_name: "my_tool".into(),
             api_name: "".into(),
             api_description: "".into(),
             required_parameters: vec![],
             optional_parameters: vec![],
-            method: "".into(),
-            template_response: None,
         };
         let schema = tool_definition_to_json_schema(&api);
         assert_eq!(schema["function"]["name"], "my_tool");
@@ -763,7 +700,7 @@ mod tests {
         ];
         let filtered = filter_instances(instances, &None, &Some(vec!["finance".into()]), None);
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].query_id, 1);
+        assert_eq!(filtered[0].query, "q1");
     }
 
     #[test]
@@ -776,8 +713,8 @@ mod tests {
         let filtered =
             filter_instances(instances, &Some(vec!["G1_instruction".into()]), &None, None);
         assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].query_id, 1);
-        assert_eq!(filtered[1].query_id, 3);
+        assert_eq!(filtered[0].query, "q1");
+        assert_eq!(filtered[1].query, "q3");
     }
 
     #[test]
@@ -813,6 +750,6 @@ mod tests {
             None,
         );
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].query_id, 1);
+        assert_eq!(filtered[0].query, "q1");
     }
 }

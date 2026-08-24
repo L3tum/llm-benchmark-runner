@@ -278,8 +278,7 @@ impl SuperGpqaBenchmark {
             return Ok(path);
         }
 
-        let url =
-            "https://huggingface.co/datasets/m-a-p/SuperGPQA/resolve/main/SuperGPQA-all.jsonl";
+        let url = crate::datasets::SUPERGPQA.url;
         println!("  Downloading SuperGPQA dataset (with retry + timeout)...");
 
         // Use shared download utility with retry and timeout

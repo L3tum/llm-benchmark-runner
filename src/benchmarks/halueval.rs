@@ -43,7 +43,7 @@ fn load_halueval_dataset() -> Vec<HaluEvalItem> {
         .join("llm-benchmark-runner")
         .join("halueval");
     let path = cache_dir.join("qa.json");
-    let url = "https://huggingface.co/datasets/jzjiao/halueval-sft/resolve/main/data/test-00000-of-00001-af0f10a1c83a1f93.parquet";
+    let url = crate::datasets::HALUEVAL.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached HaluEval");

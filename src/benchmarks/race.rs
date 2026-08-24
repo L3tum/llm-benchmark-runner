@@ -47,8 +47,7 @@ fn load_race_dataset() -> Result<Vec<RaceItem>> {
         .join("llm-benchmark-runner")
         .join("race");
     let path = cache_dir.join("race.json");
-    let url =
-        "https://huggingface.co/datasets/ehovy/race/resolve/main/all/test-00000-of-00001.parquet";
+    let url = crate::datasets::RACE.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;

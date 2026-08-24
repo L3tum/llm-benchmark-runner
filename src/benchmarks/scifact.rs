@@ -73,7 +73,7 @@ fn load_scifact_dataset() -> Result<Vec<SciFactItem>> {
 
     // Try multiple sources
     let urls = [
-        "https://huggingface.co/datasets/allenai/scifact/resolve/main/scifact.json",
+        crate::datasets::SCIFACT.url,
         "https://raw.githubusercontent.com/allenai/scifact/master/data/scifact.json",
     ];
 

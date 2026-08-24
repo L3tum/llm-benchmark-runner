@@ -41,7 +41,7 @@ fn load_faithdial_dataset() -> Vec<FaithDialItem> {
         .join("llm-benchmark-runner")
         .join("faithdial");
     let path = cache_dir.join("faithdial.json");
-    let url = "https://huggingface.co/datasets/McGill-NLP/FaithDial/resolve/main/data/test.json";
+    let url = crate::datasets::FAITHDIAL.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached FaithDial");

@@ -1,80 +1,120 @@
+//! Minimal YAML preprocessor: variables + named macros with indirect reference.
+//!
+//! # Why this exists (YAML anchors can't replace it)
+//!
+//! YAML anchors/aliases are *static* references: `&name` / `*name` always point
+//! to the same node. The config needs **indirect reference** — selecting which
+//! named block to expand based on a variable:
+//!
+//! ```yaml
+//! variables:
+//!   profile: "all_no_docker"
+//! macros:
+//!   all: [bench_a, bench_b, ...]
+//!   all_no_docker: [bench_a, ...]
+//! benchmarks:
+//!   !macro [{{profile}}, {}]   # ← picks the macro *named* by `profile`
+//! ```
+//!
+//! No YAML syntax can express "use the list whose name equals the value of
+//! another key." This module is the minimal preprocessor that provides that
+//! one feature (plus `{{var}}` string interpolation and macro arguments).
+//!
+//! # Syntax
+//!
+//! | Syntax | Meaning |
+//! |--------|---------|
+//! | `variables: { key: scalar }` | Define a variable for `{{key}}` interpolation |
+//! | `macros: { name: <any YAML> }` | Define a named template |
+//! | `!macro [name, {arg: scalar}]` | Expand template `name` with args overriding vars |
+//! | `{{var}}` | Interpolate variable `var` into a string |
+//!
+//! `variables` and `macros` sections are stripped from the output. Unknown
+//! custom tags are unwrapped (their inner value is expanded normally).
+//! Cycle detection: max 50-deep expansion, repeated name in the current chain
+//! is an error.
+
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use yaml_serde::Value;
 
-/// Expand macros and variables in a YAML config file.
-///
-/// 1. Extract `variables` and `macros` sections (remove from config).
-/// 2. Recursively expand `!macro` tags and interpolate `{{variable}}` strings.
-/// 3. Return the clean Value tree for typed deserialization.
+type MetadataTriple = (HashMap<String, String>, HashMap<String, Value>, Value);
+
+/// Expand macros and variables in a YAML config string, returning the clean
+/// `Value` tree for typed deserialization.
 pub fn expand_config(content: &str) -> Result<Value> {
     let parsed = yaml_serde::from_str(content).context("Failed to parse YAML")?;
     let (variables, macros, config) = extract_metadata(parsed)?;
-    let mut stack = Vec::new();
-    expand_value(config, &variables, &macros, &mut stack, "<config root>")
+    expand_value(config, &variables, &macros, &mut Vec::new(), "<root>")
 }
 
-type MacroExpansionMetadata = (HashMap<String, String>, HashMap<String, Value>, Value);
+// ── metadata extraction ──────────────────────────────────────────────────────
 
-fn extract_metadata(value: Value) -> Result<MacroExpansionMetadata> {
+fn extract_metadata(value: Value) -> Result<MetadataTriple> {
     match value {
         Value::Mapping(mut mapping) => {
-            let variables_val = mapping.remove(Value::String("variables".to_string()));
-            let macros_val = mapping.remove(Value::String("macros".to_string()));
-
-            let variables = parse_variables(variables_val)?;
-            let macros = parse_macros(macros_val)?;
-            let config = if mapping.is_empty() {
-                Value::Null
-            } else {
-                Value::Mapping(mapping)
-            };
-            Ok((variables, macros, config))
+            let vars_val = mapping.remove(Value::String("variables".into()));
+            let macros_val = mapping.remove(Value::String("macros".into()));
+            Ok((
+                parse_scalars(vars_val, "variable")?,
+                parse_macros(macros_val)?,
+                if mapping.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Mapping(mapping)
+                },
+            ))
         }
         other => Ok((HashMap::new(), HashMap::new(), other)),
     }
 }
 
-fn parse_variables(value: Option<Value>) -> Result<HashMap<String, String>> {
-    let mut vars = HashMap::new();
+/// Parse an optional mapping of string keys → scalar values into a
+/// `HashMap<String, String>`. Used for both `variables` and macro arguments.
+fn parse_scalars(value: Option<Value>, kind: &str) -> Result<HashMap<String, String>> {
+    let mut map = HashMap::new();
     if let Some(Value::Mapping(mapping)) = value {
         for (k, v) in mapping {
             let key = match k {
                 Value::String(s) => s,
-                other => bail!("Variable key must be a string, got: {:?}", other),
+                other => bail!("{kind} key must be a string, got: {other:?}"),
             };
-            let val = match v {
-                Value::String(s) => s,
-                Value::Number(n) => n.to_string(),
-                Value::Bool(b) => b.to_string(),
-                Value::Null => String::from(""),
-                other => bail!(
-                    "Variable '{}' value must be a scalar, got: {:?}",
-                    key,
-                    other
-                ),
-            };
-            vars.insert(key, val);
+            let val = scalar_to_string(&v, &key, kind)?;
+            map.insert(key, val);
         }
     }
-    Ok(vars)
+    Ok(map)
+}
+
+fn scalar_to_string(v: &Value, key: &str, kind: &str) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        Value::Null => Ok(String::new()),
+        other => bail!("{kind} '{key}' value must be a scalar, got: {other:?}"),
+    }
 }
 
 fn parse_macros(value: Option<Value>) -> Result<HashMap<String, Value>> {
-    let mut macros = HashMap::new();
+    let mut map = HashMap::new();
     if let Some(Value::Mapping(mapping)) = value {
         for (k, v) in mapping {
             let key = match k {
                 Value::String(s) => s,
-                other => bail!("Macro name must be a string, got: {:?}", other),
+                other => bail!("Macro name must be a string, got: {other:?}"),
             };
-            macros.insert(key, v);
+            map.insert(key, v);
         }
     }
-    Ok(macros)
+    Ok(map)
 }
 
-/// Expand a single YAML value, interpolating strings and expanding macros.
+// ── recursive expansion ──────────────────────────────────────────────────────
+
+/// Recursively expand a YAML value: interpolate `{{var}}` in strings and
+/// resolve `!macro` tags. `stack` tracks the macro expansion chain for
+/// cycle detection.
 fn expand_value(
     value: Value,
     vars: &HashMap<String, String>,
@@ -84,213 +124,160 @@ fn expand_value(
 ) -> Result<Value> {
     match value {
         Value::Tagged(tagged) => {
-            // Handle !macro tag
-            let tag_str = format!("{}", tagged.tag);
-            if tag_str.contains("macro") {
-                let args = extract_macro_args(&tagged.value, path)?;
-                expand_macro_with_vars(Value::Tagged(tagged), args, vars, macros, stack, path)
+            let is_macro = format!("{}", tagged.tag).contains("macro");
+            if is_macro {
+                expand_macro(tagged.as_ref(), vars, macros, stack)
             } else {
-                // Unknown custom tag: unwrap and expand the inner value
+                // Unknown custom tag: unwrap and expand the inner value.
                 expand_value(tagged.value, vars, macros, stack, path)
             }
         }
-        Value::String(s) => {
-            let expanded = interpolate_string(&s, vars, path)?;
-            Ok(Value::String(expanded))
-        }
+        Value::String(s) => Ok(Value::String(interpolate(&s, vars, path)?)),
         Value::Number(n) => Ok(Value::Number(n)),
         Value::Bool(b) => Ok(Value::Bool(b)),
         Value::Null => Ok(Value::Null),
         Value::Sequence(seq) => {
-            let mut result = Vec::new();
+            let mut out = Vec::with_capacity(seq.len());
             for (i, item) in seq.into_iter().enumerate() {
-                let item_path = format!("{}[{}]", path, i);
-                let expanded = expand_value(item, vars, macros, stack, &item_path)?;
-                result.push(expanded);
+                out.push(expand_value(
+                    item,
+                    vars,
+                    macros,
+                    stack,
+                    &format!("{path}[{i}]"),
+                )?);
             }
-            Ok(Value::Sequence(result))
+            Ok(Value::Sequence(out))
         }
         Value::Mapping(mapping) => {
-            let mut result = mapping;
-            // Collect expansions to avoid simultaneous borrow
-            let expansions: Vec<_> = result
+            let mut out = mapping;
+            let expansions: Vec<_> = out
                 .iter()
                 .map(|(k, v)| {
-                    let val_path = format!("{}.<val>", path);
                     (
                         k.clone(),
-                        expand_value(v.clone(), vars, macros, stack, &val_path),
+                        expand_value(v.clone(), vars, macros, stack, &format!("{path}.<val>")),
                     )
                 })
                 .collect();
             for (k, v) in expansions {
-                let expanded_val = v?;
-                result.insert(k, expanded_val);
+                out.insert(k, v?);
             }
-            Ok(Value::Mapping(result))
+            Ok(Value::Mapping(out))
         }
     }
 }
 
-fn extract_macro_args(tagged: &Value, _path: &str) -> Result<HashMap<String, Value>> {
-    // Expected format: [name, {args}]
-    match tagged {
-        Value::Sequence(seq) if !seq.is_empty() => {
-            // First element is the macro name (as a string), rest can be args
-            let _macro_name = match &seq[0] {
-                Value::String(s) => s.clone(),
-                other => {
-                    bail!("Macro name must be a string, got: {:?}", other);
-                }
-            };
-            // Look up the macro template
-            // We'll store the name back as a string for expansion
-            Ok(HashMap::new())
-        }
-        _ => bail!(
-            "Macro tag must be a sequence [name, args], got: {:?}",
-            tagged
-        ),
-    }
-}
-
-fn expand_macro_with_vars(
-    tagged: Value,
-    _args: HashMap<String, Value>, // unused for now, we extract name from the sequence
+/// Resolve a `!macro [name, {args}]` tag: interpolate the name (allowing
+/// indirect reference via `{{var}}`), look up the template, merge args over
+/// global vars, and recursively expand the template.
+fn expand_macro(
+    tagged: &yaml_serde::value::TaggedValue,
     vars: &HashMap<String, String>,
     macros: &HashMap<String, Value>,
     stack: &mut Vec<String>,
-    _path: &str,
 ) -> Result<Value> {
-    // The tagged value should be a sequence: [name, {args}]
-    let (macro_name, args_map) = match &tagged {
-        Value::Tagged(tagged_value) => {
-            // Unwrap the tag, we need the inner sequence
-            if let Value::Sequence(seq) = &tagged_value.value {
-                let name = match seq.first() {
-                    Some(Value::String(s)) => s.clone(),
-                    _ => return Err(anyhow::anyhow!("Macro name must be a string")),
-                };
-                let args = if seq.len() >= 2 {
-                    match &seq[1] {
-                        Value::Mapping(m) => Some(m.clone()),
-                        other => {
-                            return Err(anyhow::anyhow!(
-                                "Macro arguments must be a mapping, got: {:?}",
-                                other
-                            ));
-                        }
-                    }
-                } else {
-                    None
-                };
-                (name, args)
-            } else {
-                return Err(anyhow::anyhow!("Macro tag content must be a sequence"));
-            }
+    // Extract [name, {args}] from the tagged sequence.
+    let (raw_name, args_map) = match &tagged.value {
+        Value::Sequence(seq) if !seq.is_empty() => {
+            let name = match &seq[0] {
+                Value::String(s) => s.clone(),
+                other => bail!("Macro name must be a string, got: {other:?}"),
+            };
+            let args = match seq.len() {
+                1 => None,
+                _ => Some(match &seq[1] {
+                    Value::Mapping(m) => m.clone(),
+                    other => bail!("Macro arguments must be a mapping, got: {other:?}"),
+                }),
+            };
+            (name, args)
         }
-        other => {
-            return Err(anyhow::anyhow!("Expected Tagged value, got: {:?}", other));
-        }
+        other => bail!("Macro tag must be a sequence [name, args], got: {other:?}"),
     };
 
-    // Cycle detection
-    if stack.contains(&macro_name) {
-        let cycle = stack.join(" -> ") + " -> " + &macro_name;
-        return Err(anyhow::anyhow!(
-            "Circular macro reference detected: {}",
-            cycle
-        ));
+    // Interpolate the name — this is what enables indirect reference.
+    let name = interpolate(&raw_name, vars, "macro name")?;
+
+    // Cycle / depth detection.
+    if stack.contains(&name) {
+        bail!(
+            "Circular macro reference: {} -> {}",
+            stack.join(" -> "),
+            name
+        );
     }
     if stack.len() > 50 {
-        return Err(anyhow::anyhow!("Macro expansion depth exceeded (max 50)"));
+        bail!("Macro expansion depth exceeded (max 50)");
     }
 
-    stack.push(macro_name.clone());
     let template = macros
-        .get(&macro_name)
-        .ok_or_else(|| anyhow::anyhow!("Macro '{}' not found in macros section", macro_name))?;
+        .get(&name)
+        .ok_or_else(|| anyhow::anyhow!("Macro '{name}' not found in macros section"))?;
 
-    // Merge args over global vars to create the local variable scope
-    let mut merged_vars = vars.clone();
-    if let Some(args) = args_map {
+    // Merge macro args over global vars.
+    let mut merged = vars.clone();
+    if let Some(args) = &args_map {
         for (k, v) in args {
             let key = match k {
                 Value::String(s) => s.clone(),
-                other => {
-                    stack.pop();
-                    return Err(anyhow::anyhow!(
-                        "Macro argument key must be a string, got: {:?}",
-                        other
-                    ));
-                }
+                other => bail!("Macro argument key must be a string, got: {other:?}"),
             };
-            let val = match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                Value::Bool(b) => b.to_string(),
-                Value::Null => String::from(""),
-                other => {
-                    stack.pop();
-                    return Err(anyhow::anyhow!(
-                        "Macro argument '{}' value must be a scalar, got: {:?}",
-                        key,
-                        other
-                    ));
-                }
-            };
-            merged_vars.insert(key, val);
+            let val = scalar_to_string(v, &key, "Macro argument")?;
+            merged.insert(key, val);
         }
     }
 
-    // Recursively expand the template with the merged vars
+    stack.push(name.clone());
     let result = expand_value(
         template.clone(),
-        &merged_vars,
+        &merged,
         macros,
         stack,
-        &format!("!macro[{}]", macro_name),
+        &format!("!macro[{name}]"),
     );
     stack.pop();
     result
 }
 
-fn interpolate_string(s: &str, vars: &HashMap<String, String>, path: &str) -> Result<String> {
-    let mut result = String::new();
+// ── string interpolation ─────────────────────────────────────────────────────
+
+/// Replace `{{key}}` occurrences in `s` with values from `vars`.
+/// A lone `}` inside a variable name is treated as part of the name.
+fn interpolate(s: &str, vars: &HashMap<String, String>, path: &str) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
         if c == '{' && chars.peek() == Some(&'{') {
-            chars.next(); // consume the second {
+            chars.next();
             let mut key = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == '}' {
-                    chars.next(); // consume the first }
-                    if let Some(&'}') = chars.peek() {
-                        chars.next(); // consume closing }
+            while let Some(&nc) = chars.peek() {
+                if nc == '}' {
+                    chars.next();
+                    if chars.peek() == Some(&'}') {
+                        chars.next();
                         break;
                     }
-                    // A single '}' not followed by another '}' is part of the
-                    // variable name; keep it and do not consume extra characters.
-                    key.push('}');
+                    key.push('}'); // lone } is part of the key
                     continue;
                 }
-                key.push(c);
+                key.push(nc);
                 chars.next();
             }
             if key.is_empty() {
-                bail!("Empty variable in interpolation at {}", path);
+                bail!("Empty variable in interpolation at {path}");
             }
-            let val = vars
-                .get(&key)
-                .ok_or_else(|| anyhow::anyhow!("Undefined variable '{}' at {}", key, path))?;
-            result.push_str(val);
+            out.push_str(
+                vars.get(&key)
+                    .ok_or_else(|| anyhow::anyhow!("Undefined variable '{key}' at {path}"))?,
+            );
         } else {
-            result.push(c);
+            out.push(c);
         }
     }
 
-    Ok(result)
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -298,107 +285,98 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_simple_interpolation() {
+    fn simple_interpolation() {
         let vars = HashMap::from([("name".to_string(), "World".to_string())]);
-        let result = interpolate_string("Hello {{name}}!", &vars, "test").unwrap();
-        assert_eq!(result, "Hello World!");
+        assert_eq!(
+            interpolate("Hello {{name}}!", &vars, "test").unwrap(),
+            "Hello World!"
+        );
     }
 
     #[test]
-    fn test_undefined_variable() {
-        let vars = HashMap::from([("name".to_string(), "World".to_string())]);
-        let result = interpolate_string("Hello {{unknown}}!", &vars, "test");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_multiple_interpolations() {
-        let vars = HashMap::from([
-            ("greeting".to_string(), "Hello".to_string()),
-            ("name".to_string(), "World".to_string()),
-        ]);
-        let result = interpolate_string("{{greeting}}, {{name}}!", &vars, "test").unwrap();
-        assert_eq!(result, "Hello, World!");
-    }
-
-    #[test]
-    fn test_empty_variable() {
+    fn undefined_variable() {
         let vars = HashMap::new();
-        let result = interpolate_string("Hello!", &vars, "test").unwrap();
-        assert_eq!(result, "Hello!");
+        assert!(interpolate("Hello {{nope}}!", &vars, "test").is_err());
     }
 
     #[test]
-    fn test_stray_brace_in_variable_name() {
+    fn multiple_interpolations() {
+        let vars = HashMap::from([
+            ("a".to_string(), "X".to_string()),
+            ("b".to_string(), "Y".to_string()),
+        ]);
+        assert_eq!(interpolate("{{a}}+{{b}}", &vars, "t").unwrap(), "X+Y");
+    }
+
+    #[test]
+    fn no_braces_passthrough() {
+        let vars = HashMap::new();
+        assert_eq!(interpolate("plain text", &vars, "t").unwrap(), "plain text");
+    }
+
+    #[test]
+    fn stray_brace_in_variable_name() {
         let vars = HashMap::from([("na}me".to_string(), "World".to_string())]);
-        let result = interpolate_string("Hello {{na}me}}!", &vars, "test").unwrap();
-        assert_eq!(result, "Hello World!");
+        assert_eq!(
+            interpolate("Hello {{na}me}}!", &vars, "test").unwrap(),
+            "Hello World!"
+        );
     }
 
     #[test]
-    fn test_stray_brace_preserves_following_char() {
-        let vars = HashMap::from([("na}me".to_string(), "World".to_string())]);
-        let result = interpolate_string("{{na}me}}", &vars, "test").unwrap();
-        assert_eq!(result, "World");
-    }
-
-    #[test]
-    fn test_macro_expansion() {
+    fn macro_expansion_with_args() {
         let content = r#"
 macros:
   greet:
     msg: "Hello {{name}}!"
-
 hello:
   !macro [greet, {name: World}]
 "#;
         let result = expand_config(content).unwrap();
-        if let Value::Mapping(map) = result {
-            if let Some(Value::Mapping(inner)) = map.get(Value::String("hello".to_string())) {
-                if let Some(Value::String(msg)) = inner.get(Value::String("msg".to_string())) {
-                    assert_eq!(msg, "Hello World!");
-                } else {
-                    panic!("msg should be a string");
-                }
-            } else {
-                panic!("hello should be a mapping");
-            }
-        } else {
-            panic!("result should be a mapping");
-        }
+        let msg = &result["hello"]["msg"];
+        assert_eq!(msg, &Value::String("Hello World!".into()));
     }
 
     #[test]
-    fn test_variables_and_macro() {
+    fn indirect_reference() {
+        // The key feature: a variable selects which macro to expand.
+        // NOTE: the template string must be quoted so YAML does not parse
+        // `{{var}}` as a flow mapping.
+        let content = r#"
+variables:
+  profile: "beta"
+macros:
+  alpha: [a1, a2]
+  beta: [b1, b2]
+list:
+  !macro ["{{profile}}", {}]
+"#;
+        let result = expand_config(content).unwrap();
+        let list = &result["list"];
+        assert_eq!(
+            list,
+            &Value::Sequence(vec![Value::String("b1".into()), Value::String("b2".into()),])
+        );
+    }
+
+    #[test]
+    fn variables_and_macro() {
         let content = r#"
 variables:
   greeting: "Hello"
-
 macros:
   greet:
     msg: "{{greeting}} {{name}}!"
-
 hello:
   !macro [greet, {name: World}]
 "#;
         let result = expand_config(content).unwrap();
-        if let Value::Mapping(map) = result {
-            if let Some(Value::Mapping(inner)) = map.get(Value::String("hello".to_string())) {
-                if let Some(Value::String(msg)) = inner.get(Value::String("msg".to_string())) {
-                    assert_eq!(msg, "Hello World!");
-                } else {
-                    panic!("msg should be a string");
-                }
-            } else {
-                panic!("hello should be a mapping");
-            }
-        } else {
-            panic!("result should be a mapping");
-        }
+        let msg = &result["hello"]["msg"];
+        assert_eq!(msg, &Value::String("Hello World!".into()));
     }
 
     #[test]
-    fn test_nested_macro() {
+    fn nested_macro() {
         let content = r#"
 macros:
   outer:
@@ -406,36 +384,60 @@ macros:
     extra: "field"
   inner:
     msg: "Hello {{name}}!"
-
 result:
   !macro [outer, {}]
 "#;
         let result = expand_config(content).unwrap();
-        if let Value::Mapping(map) = result
-            && let Some(Value::Mapping(inner)) = map.get(Value::String("result".to_string()))
-        {
-            if let Some(Value::String(msg)) = inner.get(Value::String("msg".to_string())) {
-                assert_eq!(msg, "Hello World!");
-            }
-            if let Some(Value::String(extra)) = inner.get(Value::String("extra".to_string())) {
-                assert_eq!(extra, "field");
-            }
-        }
+        let r = &result["result"];
+        // `inner` is a mapping template, so `!macro [inner, ..]` yields a
+        // nested mapping: result.msg == { msg: "Hello World!" }.
+        let mut expected = yaml_serde::Mapping::new();
+        expected.insert("msg".into(), Value::String("Hello World!".into()));
+        assert_eq!(r["msg"], Value::Mapping(expected));
+        assert_eq!(r["extra"], Value::String("field".into()));
     }
 
     #[test]
-    fn test_circular_macro() {
+    fn circular_macro_detected() {
         let content = r#"
 macros:
-  a:
-    !macro [b, {}]
-  b:
-    !macro [a, {}]
-
+  a: !macro [b, {}]
+  b: !macro [a, {}]
 result:
   !macro [a, {}]
 "#;
-        let result = expand_config(content);
-        assert!(result.is_err());
+        assert!(expand_config(content).is_err());
+    }
+
+    #[test]
+    fn missing_macro_errors() {
+        let content = r#"
+macros:
+  a: [1]
+result:
+  !macro [nonexistent, {}]
+"#;
+        let err = expand_config(content).unwrap_err();
+        assert!(err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn variables_stripped_from_output() {
+        let content = r#"
+variables:
+  x: "1"
+macros:
+  lst: ["{{x}}"]
+out:
+  !macro [lst, {}]
+"#;
+        let result = expand_config(content).unwrap();
+        if let Value::Mapping(ref m) = result {
+            assert!(!m.contains_key(Value::String("variables".into())));
+            assert!(!m.contains_key(Value::String("macros".into())));
+            assert!(m.contains_key(Value::String("out".into())));
+        } else {
+            panic!("expected mapping");
+        }
     }
 }

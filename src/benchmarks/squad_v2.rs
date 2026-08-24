@@ -31,9 +31,7 @@ impl Default for SquadV2Benchmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // title field kept for schema alignment
 struct SquadV2Item {
-    title: String,
     context: String,
     question: String,
     answers: Option<Vec<SquadV2Answer>>,
@@ -41,10 +39,8 @@ struct SquadV2Item {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // answer_start kept for schema alignment
 struct SquadV2Answer {
     text: String,
-    answer_start: i64,
 }
 
 fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
@@ -54,7 +50,7 @@ fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
         .join("llm-benchmark-runner")
         .join("squad_v2");
     let path = cache_dir.join("SQuAD2.0.json");
-    let url = "https://huggingface.co/datasets/rajpurkar/squad_v2/resolve/main/squad_v2/validation-00000-of-00001.parquet";
+    let url = crate::datasets::SQUAD_V2.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;
@@ -79,21 +75,12 @@ fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
                                 .and_then(|t| t.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                            answer_start: ans
-                                .get("answer_start")
-                                .and_then(|t| t.as_i64())
-                                .unwrap_or(0),
                         })
                         .collect()
                 })
                 .unwrap_or_default();
             let is_impossible = answers.is_empty();
             SquadV2Item {
-                title: r
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
                 context: r
                     .get("context")
                     .and_then(|v| v.as_str())
@@ -371,10 +358,23 @@ fn compute_f1(reference: &str, response: &str) -> f64 {
     let reference_tokens: Vec<&str> = ref_lower.split_whitespace().collect();
     let response_tokens: Vec<&str> = resp_lower.split_whitespace().collect();
 
-    let intersection: usize = reference_tokens
+    // Multiset intersection (sum of min(ref_freq, resp_freq) per distinct
+    // token), matching the official SQuAD F1. The previous per-occurrence
+    // counting (`ref_tokens.filter(|r| resp.contains(r))`) let precision
+    // exceed 1.0 when the reference repeated a token the response mentioned
+    // once (e.g. ref "a a a" vs resp "a" gave F1 = 1.5).
+    let mut ref_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in &reference_tokens {
+        *ref_counts.entry(t).or_insert(0) += 1;
+    }
+    let mut resp_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in &response_tokens {
+        *resp_counts.entry(t).or_insert(0) += 1;
+    }
+    let intersection: usize = ref_counts
         .iter()
-        .filter(|r| response_tokens.contains(r))
-        .count();
+        .map(|(t, rc)| (*rc).min(resp_counts.get(*t).copied().unwrap_or(0)))
+        .sum();
 
     let precision = if response_tokens.is_empty() {
         0.0
@@ -431,6 +431,25 @@ mod tests {
     #[test]
     fn f1_empty_reference() {
         assert!((compute_f1("", "the cat") - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn f1_never_exceeds_one_with_repeated_reference_tokens() {
+        // Regression: the old per-occurrence counting gave F1 = 1.5 for
+        // ref "a a a" vs resp "a" (precision 3/1, recall 3/3). With multiset
+        // intersection, precision = 1/1 and recall = 1/3 → F1 = 0.5, and F1
+        // is always ≤ 1.0.
+        let f = compute_f1("a a a", "a");
+        assert!(f <= 1.0, "F1 must never exceed 1.0, got {f}");
+        assert!((f - 0.5).abs() < 1e-6, "expected F1 0.5, got {f}");
+
+        // Symmetric: response repeats a token the reference mentions once.
+        let f2 = compute_f1("a", "a a a");
+        assert!(f2 <= 1.0, "F1 must never exceed 1.0, got {f2}");
+        assert!((f2 - 0.5).abs() < 1e-6, "expected F1 0.5, got {f2}");
+
+        // Fully overlapping with equal multiplicities is still a perfect match.
+        assert!((compute_f1("a a b", "a a b") - 1.0).abs() < 1e-6);
     }
 
     // --- to_report_result ---

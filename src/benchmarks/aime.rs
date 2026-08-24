@@ -161,10 +161,9 @@ impl AimeBenchmark {
 
         // Use the HuggingFace datasets viewer API to fetch all rows as JSON
         // MathArena/aime_2025 and MathArena/aime_2026 have train split with 30 rows
-        let url = format!(
-            "https://datasets-server.huggingface.co/rows?dataset=MathArena/aime_{0}&config=default&split=train&offset=0&length=100",
-            year
-        );
+        let url = crate::datasets::AIME_URL_TEMPLATE
+            .replace("{0}", year)
+            .to_string();
         println!(
             "  Downloading AIME {} data from MathArena via datasets viewer API...",
             year

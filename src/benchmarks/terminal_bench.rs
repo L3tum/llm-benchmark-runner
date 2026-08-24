@@ -9,6 +9,59 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// Pinned ref (branch or commit) for the TerminalBench dataset.
+///
+/// Pin this to a specific commit hash in production to guarantee
+/// reproducible task sets.  Using `main` means the dataset can change
+/// under you between runs.
+const TERMINAL_BENCH_REF: &str = "main";
+
+/// Base URL for the TerminalBench GitHub raw content, with the pinned ref.
+const TERMINAL_BENCH_BASE: &str =
+    "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1";
+
+/// Write `data` to `path` atomically: write to a temp file in the same
+/// directory, then `rename` into place. A crash mid-download leaves the
+/// previous (checksum-verified) cache file intact rather than a corrupt one.
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path).inspect_err(|_e| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
+/// Validate a task name from the remote dataset before it is used in a file
+/// path.  The name must match `^[a-z0-9._-]+$` (no path separators, no `..`).
+/// Returns the safe `PathBuf` under `tasks_dir` on success.
+fn validate_task_name(task_name: &str, tasks_dir: &Path) -> Result<PathBuf> {
+    if task_name.is_empty()
+        || task_name == "."
+        || task_name == ".."
+        || !task_name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(anyhow::anyhow!(
+            "invalid terminal_bench task name from dataset: {task_name:?}"
+        ));
+    }
+    let dir = tasks_dir.join(task_name);
+    // Belt-and-suspenders: if both tasks_dir and dir exist, confirm the
+    // canonical path stays under the canonical tasks_dir.
+    if tasks_dir.exists() && dir.exists() {
+        let canon_base = tasks_dir.canonicalize()?;
+        let canon_dir = dir.canonicalize()?;
+        if !canon_dir.starts_with(&canon_base) {
+            return Err(anyhow::anyhow!(
+                "terminal_bench task path escapes tasks_dir: {task_name:?}"
+            ));
+        }
+    }
+    Ok(dir)
+}
+
 pub struct TerminalBenchBenchmark {
     /// Internal iteration state protected by Mutex for execute_one
     state: Mutex<TerminalBenchState>,
@@ -21,12 +74,9 @@ struct TerminalBenchState {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // task field kept for schema alignment
 struct TerminalBenchTask {
     #[serde(flatten)]
     metadata: TaskMetadata,
-    #[serde(default)]
-    task: Option<TaskInfo>,
     #[serde(default)]
     environment: Option<EnvConfig>,
 }
@@ -40,26 +90,17 @@ struct TaskMetadata {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // description and keywords kept for schema alignment
 struct TaskInfo {
     #[serde(default)]
     name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    keywords: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // tags field kept for schema alignment
 struct TaskDetails {
     #[serde(default = "default_difficulty")]
     difficulty: String,
     #[serde(default = "default_category")]
     category: String,
-    #[serde(default)]
-    #[allow(dead_code)] // kept for schema completeness
-    tags: Vec<String>,
 }
 
 fn default_difficulty() -> String {
@@ -198,9 +239,12 @@ fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
     std::fs::create_dir_all(&tasks_dir)?;
 
     // Fetch dataset.toml for task list
-    let dataset_url = "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/main/tasks/dataset.toml";
+    let dataset_url = format!(
+        "{}/{}/tasks/dataset.toml",
+        TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF
+    );
     let dataset_bytes =
-        crate::download::download_with_retry_bytes(dataset_url, 3, 30, "llm-benchmark-runner")?;
+        crate::download::download_with_retry_bytes(&dataset_url, 3, 30, "llm-benchmark-runner")?;
     let dataset_content = String::from_utf8_lossy(&dataset_bytes).to_string();
     let dataset: toml::Value =
         toml::from_str(&dataset_content).context("Failed to parse dataset.toml")?;
@@ -218,31 +262,31 @@ fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
 
     // Download each task's task.toml and instruction.md
     for task_name in &task_names {
-        let task_dir = tasks_dir.join(task_name);
+        let task_dir = validate_task_name(task_name, &tasks_dir)?;
         std::fs::create_dir_all(&task_dir)?;
 
         // Download task.toml
         let task_url = format!(
-            "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/main/tasks/{}/task.toml",
-            task_name
+            "{}/{}/tasks/{}/task.toml",
+            TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF, task_name
         );
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&task_url, 2, 30, "llm-benchmark-runner")
         {
             let content = String::from_utf8_lossy(&bytes).to_string();
-            fs::write(task_dir.join("task.toml"), &content)?;
+            atomic_write(&task_dir.join("task.toml"), content.as_bytes())?;
         }
 
         // Download instruction.md
         let instr_url = format!(
-            "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/main/tasks/{}/instruction.md",
-            task_name
+            "{}/{}/tasks/{}/instruction.md",
+            TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF, task_name
         );
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&instr_url, 2, 30, "llm-benchmark-runner")
         {
             let content = String::from_utf8_lossy(&bytes).to_string();
-            fs::write(task_dir.join("instruction.md"), content)?;
+            atomic_write(&task_dir.join("instruction.md"), content.as_bytes())?;
         }
     }
 
@@ -297,11 +341,7 @@ fn parse_task_toml(content: &str, default_name: String) -> Result<TerminalBenchT
         if let Some(ref mut info) = task.metadata.task_info {
             info.name = default_name.clone();
         } else {
-            task.metadata.task_info = Some(TaskInfo {
-                name: default_name,
-                description: String::new(),
-                keywords: Vec::new(),
-            });
+            task.metadata.task_info = Some(TaskInfo { name: default_name });
         }
     }
 
@@ -596,12 +636,13 @@ Always provide exactly one shell command per response, wrapped in a tool call to
 /// `test_outputs.py`. The `test.sh` script installs dependencies (apt-get, pip, etc.)
 /// and runs pytest, then writes `1` (pass) or `0` (fail) to `/logs/verifier/reward.txt`.
 fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<bool> {
+    // Defense in depth: validate task_name before using it in a path.
+    validate_task_name(task_name, &cache_dir.join("tasks"))?;
     let tests_dir = cache_dir.join("tasks").join(task_name).join("tests");
 
     // If no test directory in cache, try to download it
     if !tests_dir.exists() {
-        let base_url =
-            "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/main/tasks";
+        let base_url = format!("{}/{}/tasks", TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF);
 
         // Download test.sh
         let test_sh_url = format!("{}/{}/tests/test.sh", base_url, task_name);
@@ -609,7 +650,7 @@ fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<b
             crate::download::download_with_retry_bytes(&test_sh_url, 2, 30, "llm-benchmark-runner")
         {
             std::fs::create_dir_all(&tests_dir)?;
-            fs::write(tests_dir.join("test.sh"), bytes)?;
+            atomic_write(&tests_dir.join("test.sh"), &bytes)?;
         }
 
         // Download test_outputs.py (common Python test file)
@@ -617,7 +658,7 @@ fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<b
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&test_py_url, 2, 30, "llm-benchmark-runner")
         {
-            fs::write(tests_dir.join("test_outputs.py"), bytes)?;
+            atomic_write(&tests_dir.join("test_outputs.py"), &bytes)?;
         }
     }
 
@@ -678,16 +719,12 @@ mod tests {
             metadata: TaskMetadata {
                 task_info: Some(TaskInfo {
                     name: name.to_string(),
-                    description: String::new(),
-                    keywords: vec![],
                 }),
                 metadata: Some(TaskDetails {
                     difficulty: "medium".to_string(),
                     category: category.to_string(),
-                    tags: vec![],
                 }),
             },
-            task: None,
             environment: None,
         }
     }
@@ -754,5 +791,37 @@ mod tests {
     #[test]
     fn default_storage_is_10240() {
         assert_eq!(default_storage(), 10240);
+    }
+
+    // ---- validate_task_name (path-traversal guard) ----
+
+    #[test]
+    fn validate_task_name_accepts_safe_names() {
+        let base = PathBuf::from("/nonexistent/tasks");
+        for name in ["hello", "abc123", "a.b-c_d", "solve-git"] {
+            let dir = validate_task_name(name, &base).expect("should accept safe name");
+            assert_eq!(dir, base.join(name));
+        }
+    }
+
+    #[test]
+    fn validate_task_name_rejects_traversal_and_separators() {
+        let base = PathBuf::from("/nonexistent/tasks");
+        for name in [
+            "../../evil",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            "",
+            "UPPER",
+            "with space",
+            "semi;colon",
+        ] {
+            assert!(
+                validate_task_name(name, &base).is_err(),
+                "should reject {name:?}"
+            );
+        }
     }
 }

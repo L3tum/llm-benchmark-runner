@@ -151,7 +151,10 @@ impl Benchmark for Math500Benchmark {
 
         let response = tracker.chat_completion(&model.model_name, "", &prompt)?;
         let extracted_answer = extract_int_answer(&response);
-        let is_correct = extracted_answer.as_deref() == Some(&q.answer);
+        let is_correct = extracted_answer
+            .as_deref()
+            .map(|e| normalize_answer(e) == normalize_answer(&q.answer))
+            .unwrap_or(false);
 
         Ok(Some(
             TaskResult::new(
@@ -277,7 +280,7 @@ impl Math500Benchmark {
         }
 
         // Download from HuggingFaceH4/MATH-500 (JSONL)
-        let url = "https://huggingface.co/datasets/HuggingFaceH4/MATH-500/resolve/main/test.jsonl";
+        let url = crate::datasets::MATH500.url;
         println!("  Downloading MATH-500 data...");
         let bytes = download_with_retry_bytes(url, 3, 60, "llm-benchmark-runner")?;
         fs::write(&path, bytes)?;
@@ -285,9 +288,17 @@ impl Math500Benchmark {
     }
 }
 
-static RE_BOXED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\boxed\{(\d+)\}").unwrap());
+static RE_BOXED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\\boxed\{(-?\d[\d,]*(?:/\d+)?)\}").unwrap());
 
-/// Extract integer answer from boxed notation like \boxed{123}.
+/// Normalize an answer string for comparison: drop thousands separators and
+/// surrounding whitespace so `\boxed{1,024}` matches a dataset answer of `1024`.
+fn normalize_answer(s: &str) -> String {
+    s.replace(',', "").trim().to_string()
+}
+
+/// Extract a numeric answer from boxed notation like `\boxed{123}`, `\boxed{-5}`,
+/// `\boxed{1,024}` or `\boxed{-1/2}`. Returns the last boxed expression found.
 fn extract_int_answer(text: &str) -> Option<String> {
     RE_BOXED
         .captures_iter(text)
@@ -320,5 +331,30 @@ mod tests {
     #[test]
     fn no_boxed_answer_returns_none() {
         assert_eq!(extract_int_answer("no answer"), None);
+    }
+
+    #[test]
+    fn extracts_negative_comma_and_fraction_boxed() {
+        // Regression: the old `\\boxed\\{(\\d+)\\}` regex only matched pure
+        // digits, so a correct negative answer like `\\boxed{-5}` was scored
+        // wrong, as were comma-grouped and fractional answers.
+        assert_eq!(extract_int_answer(r"\boxed{-5}"), Some("-5".to_string()));
+        assert_eq!(
+            extract_int_answer(r"\boxed{1,024}"),
+            Some("1,024".to_string())
+        );
+        assert_eq!(
+            extract_int_answer(r"\boxed{-1/2}"),
+            Some("-1/2".to_string())
+        );
+        // Plain non-negative integers still extract identically.
+        assert_eq!(extract_int_answer(r"\boxed{123}"), Some("123".to_string()));
+    }
+
+    #[test]
+    fn normalize_answer_strips_commas_and_whitespace() {
+        assert_eq!(normalize_answer("1,024"), "1024");
+        assert_eq!(normalize_answer(" -5 "), "-5");
+        assert_eq!(normalize_answer("1024"), "1024");
     }
 }

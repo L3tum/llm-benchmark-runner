@@ -24,7 +24,6 @@ pub use crate::shared::{Difficulty, TranslationState};
 pub mod aime;
 pub mod answer_classifier;
 pub mod apps;
-pub mod base64;
 pub mod bbh;
 pub mod bullshitbench;
 pub mod carwash;
@@ -33,6 +32,7 @@ pub mod coding_eval;
 pub mod cruxeval;
 pub mod ea_mt;
 pub mod efficient_language;
+pub mod encode_decode;
 // pub mod factbench; // DISABLED: RAG-style benchmark; not useful for this suite
 pub mod faithdial;
 pub mod fever;
@@ -42,7 +42,6 @@ pub mod halubench;
 pub mod halueval;
 pub mod harmbench;
 // pub mod hdm_bench; // DISABLED: AI-generated benchmark; not useful
-pub mod hex;
 pub mod ifeval;
 pub mod kld;
 pub mod linux_kernel_security;
@@ -53,12 +52,10 @@ pub mod minebench;
 pub mod mmlu_pro;
 pub mod mmlu_pro_plus;
 pub mod mmlu_prox;
-pub mod morse_code;
 pub mod multipl_e;
 pub mod nq_open;
 pub mod popqa;
 pub mod race;
-pub mod reverse;
 pub mod ruler;
 pub mod sql_benchmark;
 // pub mod scifact; // DISABLED: primarily for RAG benchmarks
@@ -162,16 +159,41 @@ fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
         bm!(map, "carwash" => carwash::CarwashBenchmark);
         bm!(map, "fictional_language" => fictional_language::FictionalLanguageBenchmark);
         bm!(map, "efficient_language" => efficient_language::EfficientLanguageBenchmark);
-        bm!(map, "reverse" => reverse::ReverseBenchmark);
-        bm!(map, "reverse_tools" => reverse::ReverseToolsBenchmark);
+        // Encode/decode benchmarks (parameterized)
+        map.insert(
+            "base64".to_string(),
+            Box::new(encode_decode::base64_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "base64_tools".to_string(),
+            Box::new(encode_decode::base64_tools_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "hex".to_string(),
+            Box::new(encode_decode::hex_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "hex_tools".to_string(),
+            Box::new(encode_decode::hex_tools_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "morse_code".to_string(),
+            Box::new(encode_decode::morse_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "morse_code_tools".to_string(),
+            Box::new(encode_decode::morse_tools_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "reverse".to_string(),
+            Box::new(encode_decode::reverse_benchmark()) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "reverse_tools".to_string(),
+            Box::new(encode_decode::reverse_tools_benchmark()) as Box<dyn Benchmark>,
+        );
         bm!(map, "maze_eval" => maze_eval::MazeEvalBenchmark);
         bm!(map, "medqa" => medqa::MedqaBenchmark);
-        bm!(map, "morse_code" => morse_code::MorseCodeBenchmark);
-        bm!(map, "morse_code_tools" => morse_code::MorseCodeToolsBenchmark);
-        bm!(map, "base64" => base64::Base64Benchmark);
-        bm!(map, "base64_tools" => base64::Base64ToolsBenchmark);
-        bm!(map, "hex" => hex::HexBenchmark);
-        bm!(map, "hex_tools" => hex::HexToolsBenchmark);
         bm!(map, "svg_moonwalk" => svg_benchmarks::SvgMoonwalkBenchmark);
         bm!(map, "svg_bike" => svg_benchmarks::SvgBikeBenchmark);
         bm!(map, "minebench_tools" => minebench::MinebenchToolsBenchmark);
@@ -182,10 +204,30 @@ fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
         bm!(map, "humaneval_plus" => coding_eval::HumanEvalPlusBenchmark);
         bm!(map, "mbpp_plus" => coding_eval::MbppPlusBenchmark);
         bm!(map, "multipl_e" => multipl_e::MultiPLEBenchmark);
-        bm!(map, "swebench" => swe_bench::SweBenchBenchmark);
-        bm!(map, "swebench_verified" => swe_bench::SweBenchVerifiedBenchmark);
-        bm!(map, "swebench_pro" => swe_bench::SweBenchProBenchmark);
-        bm!(map, "swebench_multilingual" => swe_bench::SweBenchMultilingualBenchmark);
+        map.insert(
+            "swebench".to_string(),
+            Box::new(swe_bench::SweBenchBenchmark::new(
+                swe_bench::SweBenchVariant::Basic,
+            )) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "swebench_verified".to_string(),
+            Box::new(swe_bench::SweBenchBenchmark::new(
+                swe_bench::SweBenchVariant::Verified,
+            )) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "swebench_pro".to_string(),
+            Box::new(swe_bench::SweBenchBenchmark::new(
+                swe_bench::SweBenchVariant::Pro,
+            )) as Box<dyn Benchmark>,
+        );
+        map.insert(
+            "swebench_multilingual".to_string(),
+            Box::new(swe_bench::SweBenchBenchmark::new(
+                swe_bench::SweBenchVariant::Multilingual,
+            )) as Box<dyn Benchmark>,
+        );
         bm!(map, "tool_hallucination" => tool_hallucination::ToolHallucinationBenchmark);
         map.insert(
             "terminal_bench".to_string(),
@@ -382,5 +424,81 @@ mod tests {
 
         let result = bench.batch_evaluate(&task_results, &yaml_serde::Value::Null);
         assert!(result.is_err());
+    }
+
+    /// Regression test for the multi-model silent-0% bug (Arch #1 / Bug B1).
+    ///
+    /// Benchmark instances are shared stateful singletons whose iteration
+    /// cursor is reset only in `pre_execute`. The runner re-runs `pre_execute`
+    /// at the start of every model's run (`runner::run_model`); without that,
+    /// the second model sees an exhausted cursor, `execute_one` returns
+    /// `None` immediately, and the model silently scores 0% with zero tasks.
+    ///
+    /// This drives a real stateful benchmark (`base64`, 1 sample = 2 tasks)
+    /// against a mocked proxy and verifies the re-arm mechanism: after model
+    /// A exhausts the cursor, re-running `pre_execute` re-arms it so model B
+    /// also receives all tasks.
+    #[test]
+    fn multi_model_pre_execute_rearm_gives_second_model_tasks() {
+        use crate::client::Client;
+        use crate::token_tracker::TokenTracker;
+
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"choices":[{"message":{"content":"aGVsbG8="}}],"usage":{"completion_tokens":1}}"#,
+            )
+            .create();
+
+        let model = Model {
+            model_name: "test".to_string(),
+            display_name: "Test".to_string(),
+            cmd: "sleep 1000".to_string(),
+            proxy: server.url(),
+            cmd_stop: None,
+            set_params: None,
+            rate_limit_ms: None,
+        };
+        let cfg: yaml_serde::Value = yaml_serde::from_str("num_samples: 2").unwrap();
+
+        // Drain all tasks for a "model" (mirrors runner::run_benchmark's loop).
+        fn drain(bench: &dyn Benchmark, model: &Model, cfg: &yaml_serde::Value) -> Vec<TaskResult> {
+            let client = Client::new(&model.proxy).unwrap();
+            let mut tracker = TokenTracker::new(client);
+            let mut out = Vec::new();
+            while let Some(t) =
+                execute_benchmark_one(bench.name(), model, cfg, &mut tracker).unwrap()
+            {
+                out.push(t);
+            }
+            out
+        }
+
+        let bench = get_benchmark("base64").unwrap();
+
+        // Model A: pre_execute arms the cursor; the model drains both tasks.
+        pre_execute_benchmark("base64", &cfg).unwrap();
+        let model_a = drain(bench, &model, &cfg);
+        assert_eq!(model_a.len(), 2, "model A should get both tasks");
+
+        // Without re-arming, the cursor is exhausted — the bug: model B would
+        // get nothing and score a silent 0%.
+        let model_b_without_rearm = drain(bench, &model, &cfg);
+        assert!(
+            model_b_without_rearm.is_empty(),
+            "without re-arm the cursor is exhausted (reproduces the bug)"
+        );
+
+        // The fix: re-running pre_execute re-arms the cursor for the next model.
+        pre_execute_benchmark("base64", &cfg).unwrap();
+        let model_b = drain(bench, &model, &cfg);
+        assert_eq!(
+            model_b.len(),
+            2,
+            "re-armed model B should also get both tasks"
+        );
     }
 }

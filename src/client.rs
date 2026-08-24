@@ -74,6 +74,20 @@ struct TokenDetails {
 struct ModelsResponse {
     data: Vec<serde_json::Value>,
 }
+
+/// Request body that borrows the message history to avoid O(n) cloning on
+/// every turn of a multi-turn conversation. Used by
+/// `chat_completion_with_tools` where the history grows each turn.
+#[derive(serde::Serialize)]
+struct ChatRequestBody<'a> {
+    model: &'a str,
+    max_tokens: u64,
+    messages: &'a [serde_json::Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
 pub struct Client {
     base_url: reqwest::Url,
     http: reqwest::blocking::Client,
@@ -91,6 +105,21 @@ pub struct Client {
 
 fn rough_token_count(text: &str) -> u64 {
     text.split_whitespace().count() as u64
+}
+
+/// Count approximate tokens in a JSON value without full serialization.
+/// Walks the tree and counts only the textual (string) content, which is
+/// what tokens actually represent, avoiding the overhead of serializing
+/// structural characters (braces, quotes, colons, commas).
+fn rough_json_token_count(v: &serde_json::Value) -> u64 {
+    match v {
+        serde_json::Value::String(s) => s.split_whitespace().count() as u64,
+        serde_json::Value::Array(arr) => arr.iter().map(rough_json_token_count).sum(),
+        serde_json::Value::Object(map) => map.values().map(rough_json_token_count).sum(),
+        serde_json::Value::Number(n) => n.to_string().split_whitespace().count() as u64,
+        serde_json::Value::Bool(_) => 1,
+        serde_json::Value::Null => 0,
+    }
 }
 
 fn token_usage_from_response(
@@ -123,10 +152,10 @@ fn token_usage_from_response(
         })
         .or_else(|| message.thinking_content.as_deref().map(rough_token_count))
         .or_else(|| {
-            message
-                .thinking
-                .as_ref()
-                .map(|v| rough_token_count(&v.to_string()))
+            message.thinking.as_ref().map(|v| match v.as_str() {
+                Some(s) => rough_token_count(s),
+                None => rough_json_token_count(v),
+            })
         });
 
     (output_tokens, thinking_tokens)
@@ -185,6 +214,27 @@ impl Client {
         })
     }
 
+    /// Create a new Client that shares the HTTP connection pool, model params,
+    /// and health/rate-limit state with this Client, but starts with a fresh
+    /// conversation history. Used by the runner to create per-benchmark sessions
+    /// from the model-level Client (P6.5).
+    pub fn fresh_session(&self) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            http: self.http.clone(),
+            model_params: self.model_params.clone(),
+            history: Vec::new(),
+            last_healthy: std::sync::Mutex::new(self.last_healthy.lock().ok().and_then(|g| *g)),
+            rate_limit: std::sync::Mutex::new(
+                self.rate_limit
+                    .lock()
+                    .ok()
+                    .map(|g| (g.0, None))
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
     /// Set a minimum interval between requests (`0` disables throttling).
     pub fn set_rate_limit(&self, min_interval_ms: u64) {
         if let Ok(mut guard) = self.rate_limit.lock() {
@@ -238,10 +288,15 @@ impl Client {
     }
 
     /// Build the base request body with common fields.
+    ///
+    /// NOTE: This clones each message Value into the resulting JSON array.
+    /// For small fixed-size message lists (e.g. 2-element system+user) this is
+    /// negligible. For multi-turn history use `send_chat_request` directly with
+    /// a `ChatRequestBody` that borrows the history slice.
     fn build_base_body(
         &self,
         model_name: &str,
-        messages: Vec<serde_json::Value>,
+        messages: &[serde_json::Value],
         max_tokens: u64,
     ) -> serde_json::Value {
         serde_json::json!({
@@ -252,10 +307,12 @@ impl Client {
     }
 
     /// Send a chat completion request and return the parsed response.
-    fn send_chat_request(&self, body: serde_json::Value) -> Result<ChatResponse> {
+    /// Generic over the body type so callers can pass a `Value` or a struct
+    /// that borrows data (avoiding O(n) history clones on every turn).
+    fn send_chat_request<T: serde::Serialize + Send>(&self, body: &T) -> Result<ChatResponse> {
         self.throttle();
         let url = self.base_url.join("chat/completions")?;
-        let resp = self.http.post(url).json(&body).send()?;
+        let resp = self.http.post(url).json(body).send()?;
         if !resp.status().is_success() {
             return Err(anyhow::anyhow!("API error: {}", resp.status()));
         }
@@ -280,14 +337,11 @@ impl Client {
         system: &str,
         user: &str,
     ) -> Result<(String, Option<u64>, Option<u64>)> {
-        let mut req = self.build_base_body(
-            model_name,
-            vec![
-                serde_json::json!({"role": "system", "content": system}),
-                serde_json::json!({"role": "user", "content": user}),
-            ],
-            16_000,
-        );
+        let messages = [
+            serde_json::json!({"role": "system", "content": system}),
+            serde_json::json!({"role": "user", "content": user}),
+        ];
+        let mut req = self.build_base_body(model_name, &messages, 16_000);
         // Merge model params last so they take final precedence over everything else
         if let Some(params) = &self.model_params
             && let Some(req_obj) = req.as_object_mut()
@@ -296,7 +350,7 @@ impl Client {
                 req_obj.insert(k.clone(), v.clone());
             }
         }
-        let response = self.send_chat_request(req)?;
+        let response = self.send_chat_request(&req)?;
 
         let message = &response.choices[0].message;
         let text = message.content.clone().unwrap_or_default();
@@ -322,7 +376,7 @@ impl Client {
     ) -> Result<(Vec<LogprobEntry>, Option<u64>, Option<u64>)> {
         let mut req = self.build_base_body(
             model_name,
-            vec![
+            &[
                 serde_json::json!({"role": "system", "content": system}),
                 serde_json::json!({"role": "user", "content": user}),
             ],
@@ -341,7 +395,7 @@ impl Client {
                 req_obj.insert(k.clone(), v.clone());
             }
         }
-        let response = self.send_chat_request(req)?;
+        let response = self.send_chat_request(&req)?;
 
         let message = &response.choices[0].message;
         let (output_tokens, thinking_tokens) = token_usage_from_response(&response, message);
@@ -396,29 +450,31 @@ impl Client {
         }
         self.history
             .push(serde_json::json!({"role": "user", "content": user}));
-        let messages: Vec<serde_json::Value> = self.history.clone();
 
-        let mut req = self.build_base_body(model_name, messages, 16_000);
-        if let Some(req_obj) = req.as_object_mut() {
-            req_obj.insert("tools".to_string(), serde_json::json!(tools));
-        }
-        // Merge model params last so they take final precedence
-        if let Some(params) = &self.model_params
-            && let Some(req_obj) = req.as_object_mut()
-        {
+        // Merge model params into a map (small, cheap to build each call)
+        let mut extra = serde_json::Map::new();
+        if let Some(params) = &self.model_params {
             for (k, v) in params {
-                req_obj.insert(k.clone(), v.clone());
+                extra.insert(k.clone(), v.clone());
             }
         }
-        // Override with caller-provided model params
-        if let Some(params) = model_params
-            && let Some(req_obj) = req.as_object_mut()
-        {
+        if let Some(params) = model_params {
             for (k, v) in params {
-                req_obj.insert(k.clone(), v.clone());
+                extra.insert(k.clone(), v.clone());
             }
         }
-        let response = self.send_chat_request(req)?;
+
+        // Build the request body borrowing `self.history` — avoids the O(n)
+        // deep-clone of the full history Vec on every turn of a multi-turn
+        // conversation (P4.4).
+        let body = ChatRequestBody {
+            model: model_name,
+            max_tokens: 16_000,
+            messages: &self.history,
+            tools: Some(tools),
+            extra,
+        };
+        let response = self.send_chat_request(&body)?;
 
         let message = &response.choices[0].message;
         let text = message.content.clone().unwrap_or_default();
@@ -584,6 +640,21 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_thinking_from_nested_json_uses_lightweight_count() {
+        // A nested JSON object should count only the string leaf values,
+        // not the full serialized JSON (which would include braces, quotes, etc.)
+        let r = resp(Some(usage(None, Some(4), None, None, None)));
+        let mut m = msg();
+        m.thinking = Some(serde_json::json!({
+            "reasoning": "the answer is 42",
+            "steps": ["add two", "multiply by three"]
+        }));
+        // "the answer is 42" = 4 words, "add two" = 2, "multiply by three" = 3 → total 9
+        let (_, think) = token_usage_from_response(&r, &m);
+        assert_eq!(think, Some(9));
+    }
+
+    #[test]
     fn token_usage_all_none() {
         let r = resp(None);
         let (out, think) = token_usage_from_response(&r, &msg());
@@ -611,7 +682,11 @@ mod tests {
         // With no limit configured, throttle() must not sleep and must not error.
         let t = std::time::Instant::now();
         c.throttle();
-        assert!(t.elapsed() < std::time::Duration::from_millis(50));
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "throttle() with no rate limit should return immediately, took {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

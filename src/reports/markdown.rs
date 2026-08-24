@@ -156,3 +156,119 @@ fn br_token_metrics(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::{Score, ScoreUnit, TestName};
+    use std::collections::BTreeMap;
+
+    fn sample_report_input() -> ReportInput {
+        let mut scores = BTreeMap::new();
+        scores.insert(
+            "accuracy".to_string(),
+            Score::float(85.0, ScoreUnit::Percent).primary(true),
+        );
+        scores.insert(
+            "output_tokens".to_string(),
+            Score::integer(1200, ScoreUnit::Tokens),
+        );
+
+        let mut model_results = BTreeMap::new();
+        model_results.insert(
+            "model-a".to_string(),
+            BenchmarkResult {
+                scores,
+                breakdowns: BTreeMap::new(),
+                error_classification: BTreeMap::new(),
+                artifacts: vec![],
+                diagnostics: vec![],
+                raw: serde_json::json!({}),
+            },
+        );
+
+        let mut tests = BTreeMap::new();
+        let name = TestName::new_unchecked("math500".to_string());
+        tests.insert(
+            name,
+            TestReportData {
+                name: TestName::new_unchecked("math500".to_string()),
+                display_name: "MATH-500".to_string(),
+                category: BenchmarkCategory::Math,
+                model_results,
+                aggregate: None,
+            },
+        );
+
+        ReportInput {
+            generated_at: "2025-01-01T00:00:00Z".to_string(),
+            models: vec!["model-a".to_string()],
+            tests,
+            summary: vec!["Overall: 85% accuracy".to_string()],
+            raw_results: serde_json::json!({}),
+        }
+    }
+
+    fn empty_report_input() -> ReportInput {
+        ReportInput {
+            generated_at: "2025-01-01T00:00:00Z".to_string(),
+            models: vec![],
+            tests: BTreeMap::new(),
+            summary: vec![],
+            raw_results: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn test_markdown_populated_snapshot() {
+        let input = sample_report_input();
+        let generator = MarkdownReportGenerator;
+        let output = generator
+            .generate(&ReportContext { input: &input })
+            .unwrap();
+
+        assert!(output.starts_with("# Benchmark Report — 2025-01-01T00:00:00Z"));
+        assert!(output.contains("**Models:** model-a"));
+        assert!(output.contains("## Math"));
+        assert!(output.contains("### MATH-500"));
+        assert!(output.contains("| Model | Score |"));
+        assert!(output.contains("| model-a | 85.0 |"));
+        assert!(output.contains("**Token usage:**"));
+        assert!(output.contains("## Summary"));
+        assert!(output.contains("- Overall: 85% accuracy"));
+    }
+
+    #[test]
+    fn test_markdown_empty_snapshot() {
+        let input = empty_report_input();
+        let generator = MarkdownReportGenerator;
+        let output = generator
+            .generate(&ReportContext { input: &input })
+            .unwrap();
+
+        assert!(output.starts_with("# Benchmark Report — 2025-01-01T00:00:00Z"));
+        assert!(output.contains("**Models:**"));
+        // No categories, no summary
+        assert!(!output.contains("## Math"));
+        assert!(!output.contains("## Summary"));
+    }
+
+    #[test]
+    fn test_markdown_no_primary_score() {
+        let mut input = sample_report_input();
+        // Remove primary flag
+        let name = TestName::new_unchecked("math500".to_string());
+        if let Some(td) = input.tests.get_mut(&name)
+            && let Some(br) = td.model_results.get_mut("model-a")
+        {
+            for s in br.scores.values_mut() {
+                s.primary = false;
+            }
+        }
+        let generator = MarkdownReportGenerator;
+        let output = generator
+            .generate(&ReportContext { input: &input })
+            .unwrap();
+        assert!(output.contains("**Score:** N/A"));
+    }
+}

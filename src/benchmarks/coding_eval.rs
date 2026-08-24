@@ -5,7 +5,6 @@ use crate::download::download_with_retry_bytes_sha256;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
-use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::fs;
@@ -155,7 +154,7 @@ fn download_taskset(taskset: &TasksetConfig) -> Result<PathBuf> {
     }
 
     println!("  Downloading coding_eval taskset {}...", taskset.name);
-    let bytes = download_with_retry_bytes_sha256(
+    let (bytes, sha) = download_with_retry_bytes_sha256(
         url,
         3,
         60,
@@ -174,7 +173,7 @@ fn download_taskset(taskset: &TasksetConfig) -> Result<PathBuf> {
         let _ = fs::remove_file(&tmp_path);
     })?;
     // Cache the checksum alongside so subsequent runs validate the artifact.
-    fs::write(&sha_path, crate::download::sha256_hex(&bytes))?;
+    fs::write(&sha_path, &sha)?;
     Ok(path)
 }
 
@@ -257,26 +256,6 @@ struct CodingEvalConfig {
     tasksets: Vec<TasksetConfig>,
     num_samples: Option<usize>,
     timeout_secs: u64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // struct kept for deserialization schema; not all fields consumed
-struct CodingTask {
-    task_id: String,
-    prompt: String,
-    entry_point: String,
-    #[serde(default)]
-    test: Option<String>,
-    #[serde(default)]
-    canonical_solution: Option<String>,
-    #[serde(default)]
-    base_input: Option<Vec<JsonValue>>,
-    #[serde(default)]
-    plus_input: Option<Vec<JsonValue>>,
-    #[serde(default)]
-    atol: Option<f64>,
-    #[serde(default)]
-    assertion: Option<String>,
 }
 
 fn preset_config(config: &yaml_serde::Value, name: &str, task_type: TaskType) -> yaml_serde::Value {

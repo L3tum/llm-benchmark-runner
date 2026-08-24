@@ -1,7 +1,6 @@
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Write;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -65,58 +64,7 @@ fn validate_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Download a URL with retry, exponential backoff, and timeout.
-///
-/// * `url` - the URL to download
-/// * `max_retries` - number of retry attempts (0 = no retry)
-/// * `timeout_secs` - per-request timeout in seconds (prevents indefinite hangs)
-/// * `user_agent` - User-Agent header to identify the caller
-#[allow(dead_code)] // public convenience API; not currently called internally
-pub fn download_with_retry(
-    url: &str,
-    max_retries: u32,
-    timeout_secs: u64,
-    user_agent: &str,
-) -> Result<reqwest::blocking::Response> {
-    #[cfg(not(test))]
-    validate_url(url)?;
-    let client = pooled_http_client();
-    let mut last_err = None;
-    for attempt in 0..=max_retries {
-        let resp = client
-            .get(url)
-            .header("User-Agent", user_agent)
-            .timeout(Duration::from_secs(timeout_secs))
-            .send();
-        match resp {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
-                if attempt < max_retries {
-                    let wait_time = Duration::from_secs(2u64.pow(attempt));
-                    eprintln!(
-                        "  Download {} failed (attempt {}/{}) after waiting {}s: {}",
-                        url,
-                        attempt + 1,
-                        max_retries,
-                        wait_time.as_secs(),
-                        e
-                    );
-                    std::thread::sleep(wait_time);
-                }
-                last_err = Some(e);
-            }
-        }
-    }
-    let last_err = last_err.unwrap();
-    Err(anyhow::Error::from(last_err).context(format!(
-        "Failed to download {} after {} retries ({}s timeout)",
-        url, max_retries, timeout_secs
-    )))
-}
-
 /// Download a URL with retry, exponential backoff, and timeout, returning the response bytes.
-///
-/// This is a convenience wrapper that calls `download_with_retry` and extracts the response bytes.
 ///
 /// * `url` - the URL to download
 /// * `max_retries` - number of retry attempts (0 = no retry)
@@ -472,21 +420,29 @@ fn arrow_value_to_json(col: &dyn arrow::array::Array, row: usize) -> serde_json:
                 .unwrap_or("")
         ),
         DataType::List(_) => {
-            let arr = col.as_any().downcast_ref::<ListArray>().unwrap();
+            // Schema drift (arrow type not matching the declared DataType) must
+            // not panic: degrade to Null rather than taking down the whole run.
+            let Some(arr) = col.as_any().downcast_ref::<ListArray>() else {
+                return serde_json::Value::Null;
+            };
             let vals = arr.value(row);
             (0..vals.len())
                 .map(|i| arrow_value_to_json(&vals, i))
                 .collect()
         }
         DataType::LargeList(_) => {
-            let arr = col.as_any().downcast_ref::<LargeListArray>().unwrap();
+            let Some(arr) = col.as_any().downcast_ref::<LargeListArray>() else {
+                return serde_json::Value::Null;
+            };
             let vals = arr.value(row);
             (0..vals.len())
                 .map(|i| arrow_value_to_json(&vals, i))
                 .collect()
         }
         DataType::Struct(fields) => {
-            let arr = col.as_any().downcast_ref::<StructArray>().unwrap();
+            let Some(arr) = col.as_any().downcast_ref::<StructArray>() else {
+                return serde_json::Value::Null;
+            };
             let mut obj = serde_json::Map::new();
             for (i, field) in fields.iter().enumerate() {
                 let child = arr.column(i);
@@ -508,7 +464,6 @@ fn arrow_value_to_json(col: &dyn arrow::array::Array, row: usize) -> serde_json:
 ///
 /// Part of the parquet-migration infrastructure; benchmarks migrate over to it
 /// incrementally as their parsers are rewritten.
-#[allow(dead_code)] // used by benchmarks during the parquet migration
 pub fn download_parquet_records(
     url: &str,
     max_retries: u32,
@@ -516,12 +471,8 @@ pub fn download_parquet_records(
     user_agent: &str,
 ) -> Result<Vec<serde_json::Value>> {
     let bytes = download_with_retry_bytes(url, max_retries, timeout_secs, user_agent)?;
-    let mut tmp = tempfile::NamedTempFile::new()?;
-    tmp.write_all(&bytes)?;
-    tmp.flush()?;
-    let file = std::fs::File::open(tmp.path())?;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
     let reader = builder.build()?;
     let mut rows = Vec::new();
     for batch in reader {
@@ -550,27 +501,35 @@ pub fn download_with_retry_bytes_sha256(
     timeout_secs: u64,
     user_agent: &str,
     expected_sha256: Option<&str>,
-) -> Result<bytes::Bytes> {
-    // Thin wrapper: download first, then verify checksum if provided
+) -> Result<(bytes::Bytes, String)> {
+    // Download first (this also verifies against the registry if the URL is registered)
     let bytes = download_with_retry_bytes(url, max_retries, timeout_secs, user_agent)?;
-    if let Some(expected) = expected_sha256 {
-        let actual = sha256_hex(&bytes);
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            return Err(anyhow::anyhow!(
-                "Checksum mismatch for {}: expected {}, got {}",
-                url,
-                expected,
-                actual
-            ));
-        }
+    // If the URL is in the checksum registry, the hash was already computed and
+    // verified inside download_with_retry_bytes — reuse it to avoid a second
+    // O(n) SHA-256 pass (P4.5e).
+    let actual = if let Some(registry_hash) = lookup_checksum(url) {
+        registry_hash.to_string()
+    } else {
+        sha256_hex(&bytes)
+    };
+    if let Some(expected) = expected_sha256
+        && !actual.eq_ignore_ascii_case(expected.trim())
+    {
+        return Err(anyhow::anyhow!(
+            "Checksum mismatch for {}: expected {}, got {}",
+            url,
+            expected,
+            actual
+        ));
     }
-    Ok(bytes)
+    Ok((bytes, actual))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mockito::{Server, ServerGuard};
+    use std::io::Write;
 
     fn start_mock_server() -> ServerGuard {
         Server::new()
@@ -611,10 +570,42 @@ mod tests {
         mock.assert();
     }
 
-    // NOTE: mockito 1.x doesn't support dynamic status codes per-request,
-    // so we can't easily test the "retry then success" flow where the server
-    // returns 500 for the first N requests and 200 later. The test is omitted
-    // for now; manual testing confirms the retry logic works as expected.
+    // P5.6: Retry success-after-failure seam.
+    // Uses a raw TCP listener that drops the first connection (causing a
+    // transport-level error) and then serves a proper HTTP 200 on the second
+    // connection, exercising the retry loop in `download_with_retry_bytes_opt`.
+    #[test]
+    fn test_download_retry_then_success() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/data");
+
+        let handle = std::thread::spawn(move || {
+            // First connection: accept and immediately close (transport error)
+            if let Ok((stream, _)) = listener.accept() {
+                drop(stream);
+            }
+            // Second connection: serve a proper HTTP 200 response
+            if let Ok((mut stream, _)) = listener.accept() {
+                let body = b"hello world";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                // Flush and allow shutdown
+                let _ = stream.flush();
+                drop(stream);
+            }
+        });
+
+        // max_retries=1 means up to 2 attempts; backoff is 2^0=1s.
+        // This test takes ~1s due to the exponential backoff sleep.
+        let bytes = download_with_retry_bytes(&url, 1, 10, "test-agent").unwrap();
+        assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), "hello world");
+        handle.join().unwrap();
+    }
 
     #[test]
     fn test_download_with_retry_bytes_timeout_error() {
@@ -626,11 +617,6 @@ mod tests {
         assert!(err_msg.contains("Failed to download"));
         assert!(err_msg.contains("localhost"));
     }
-
-    // NOTE: The retry-then-success scenario (where the server returns connection errors
-    // for the first N requests and succeeds later) cannot be easily tested with mockito
-    // because mockito handles HTTP-level responses, not connection-level failures.
-    // The retry logic itself is straightforward: exponential backoff with sleep between attempts.
 
     #[test]
     fn test_download_with_retry_bytes_timeout_not_exceeded() {
@@ -665,9 +651,10 @@ mod tests {
             .create();
         let url = format!("{}/data", server.url());
         let expected = sha256_hex(body.as_bytes());
-        let bytes =
+        let (bytes, hash) =
             download_with_retry_bytes_sha256(&url, 0, 10, "test-agent", Some(&expected)).unwrap();
         assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), body);
+        assert_eq!(hash, expected);
         mock.assert();
     }
 
@@ -701,7 +688,7 @@ mod tests {
             .with_body(body)
             .create();
         let url = format!("{}/data", server.url());
-        let bytes = download_with_retry_bytes_sha256(&url, 0, 10, "test-agent", None).unwrap();
+        let (bytes, _) = download_with_retry_bytes_sha256(&url, 0, 10, "test-agent", None).unwrap();
         assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), body);
         mock.assert();
     }

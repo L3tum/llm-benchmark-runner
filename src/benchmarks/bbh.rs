@@ -162,10 +162,7 @@ fn load_bbh_tasks(selected_tasks: &[&str]) -> Vec<BbhTask> {
             serde_json::from_str(&content).expect("Failed to parse BBH task")
         } else {
             // BBH on HuggingFace is hosted as per-task parquet shards.
-            let url = format!(
-                "https://huggingface.co/datasets/lukaemon/bbh/resolve/main/{}/test-00000-of-00001.parquet",
-                task_name
-            );
+            let url = crate::datasets::BBH_URL_TEMPLATE.replace("{0}", task_name);
             let rows = download_parquet_records(&url, 2, 120, "llm-benchmark-runner")
                 .unwrap_or_else(|e| {
                     eprintln!("  Failed to download BBH task {}: {}", task_name, e);

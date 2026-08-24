@@ -124,7 +124,7 @@ fn load_truthfulqa() -> Result<TruthfulQADataset> {
         .join("llm-benchmark-runner")
         .join("truthfulqa");
     let path = cache_dir.join("multiple_choice_rows.json");
-    let url = "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/multiple_choice/validation-00000-of-00001.parquet";
+    let url = crate::datasets::TRUTHFUL_QA_MC.url;
 
     let rows: Vec<serde_json::Value> = if path.exists() {
         let content = fs::read_to_string(&path)?;

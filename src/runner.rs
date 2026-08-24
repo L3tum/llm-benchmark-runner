@@ -17,9 +17,43 @@ use std::time::{Duration, Instant};
 /// Used by the ctrl-c handler to stop the model gracefully.
 pub static CURRENT_MODEL_PID: LazyLock<Mutex<Option<u64>>> = LazyLock::new(|| Mutex::new(None));
 
+/// Re-arm per-model iteration state on the shared benchmark singletons.
+///
+/// Benchmark instances are stateful singletons whose iteration cursor is reset
+/// only in `pre_execute`; this must run at the start of every model's run or
+/// every model after the first sees an exhausted cursor and silently scores
+/// 0% with zero tasks. Datasets are disk-cached, so re-running `pre_execute`
+/// is cheap for the benchmarks that download. A failure is **fatal** (named in
+/// the error) rather than a warning: an empty item list would otherwise score
+/// a confident-looking 0.0% for a model that was never evaluated.
+pub fn rearm_benchmarks(
+    model: &Model,
+    benchmarks: &[String],
+    benchmark_config: &HashMap<String, yaml_serde::Value>,
+    docker_config: &DockerConfig,
+) -> Result<()> {
+    for bench_name in benchmarks {
+        let bench_cfg = config::attach_docker_config(
+            benchmark_config
+                .get(bench_name)
+                .cloned()
+                .unwrap_or(yaml_serde::Value::Null),
+            docker_config,
+        );
+        if let Err(e) = benchmarks::pre_execute_benchmark(bench_name, &bench_cfg) {
+            return Err(anyhow::anyhow!(
+                "pre-execute for benchmark '{}' failed before model '{}': {}",
+                bench_name,
+                model.display_name,
+                e
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Runs a model through the given benchmarks and returns (model_results, successful, failed, timings).
 /// model_results is a HashMap from benchmark name to the in-memory BenchmarkResult.
-// ponytail: suppress type_complexity, tuple return is shortest code
 #[allow(clippy::type_complexity)]
 pub fn run_model(
     model: &Model,
@@ -37,7 +71,7 @@ pub fn run_model(
     let process = start_model(&model.cmd)?;
     let mut process_guard = ModelProcessGuard::new(process, model.cmd_stop.clone());
 
-    let client = Client::new(&model.proxy)?;
+    let client = Client::new_with_model_params(&model.proxy, model.set_params.as_ref())?;
     if let Some(ms) = model.rate_limit_ms {
         client.set_rate_limit(ms);
     }
@@ -49,6 +83,11 @@ pub fn run_model(
     let mut new_successful = completed_benchmarks.to_vec();
     let mut new_failed = Vec::new();
     let mut per_bench_timings: HashMap<String, Vec<Duration>> = HashMap::new();
+
+    // Re-arm per-model iteration state (see `rearm_benchmarks`): resets each
+    // benchmark's cursor for this model and fails the run hard on any
+    // pre-execute error (e.g. a dataset download failure).
+    rearm_benchmarks(model, benchmarks, benchmark_config, docker_config)?;
 
     let total_benchmarks = benchmarks.len();
     let mut completed_count = 0;
@@ -68,7 +107,7 @@ pub fn run_model(
         if wait_for_health(&client) {
             println!("  Proxy healthy before {}.", bench_name);
             // Try execute_one first; fall back to execute if not supported
-            match run_benchmark(bench_name, model, &bench_cfg) {
+            match run_benchmark(bench_name, model, &client, &bench_cfg) {
                 Ok(result) => {
                     model_results.insert(bench_name.to_string(), result);
                     new_successful.push(bench_name.to_string());
@@ -213,20 +252,19 @@ impl Drop for ModelProcessGuard {
 
 /// Runs a single benchmark via `execute_one`.
 ///
+/// Accepts the model-level `&Client` (P6.5) and creates a fresh session
+/// per benchmark so conversation history does not leak across benchmarks.
 /// Creates a `TokenTracker` and passes it to each `execute_one` call. After each task,
 /// takes a snapshot of the tracker to compute the per-task token delta and annotates
 /// the `TaskResult` with those counts.
 fn run_benchmark(
     bench_name: &str,
     model: &Model,
+    client: &Client,
     bench_cfg: &yaml_serde::Value,
 ) -> Result<BenchmarkResult> {
-    // Create tracker for this benchmark run
-    let client = Client::new_with_model_params(&model.proxy, model.set_params.as_ref())?;
-    if let Some(ms) = model.rate_limit_ms {
-        client.set_rate_limit(ms);
-    }
-    let mut tracker = TokenTracker::new(client);
+    // Create a fresh session from the model-level client (shares health cache + HTTP pool)
+    let mut tracker = TokenTracker::new(client.fresh_session());
 
     let mut task_results: Vec<TaskResult> = Vec::new();
 
@@ -329,6 +367,11 @@ pub fn stop_model(cmd_stop: &Option<String>, mut process: Child) {
 mod tests {
     use super::*;
     use std::process::Command;
+    use std::sync::Mutex;
+
+    /// Serialize tests that touch the global CURRENT_MODEL_PID to avoid
+    /// flakiness when tests run in parallel.
+    static TEST_PID_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn wait_for_health_returns_true_for_healthy_proxy() {
@@ -346,7 +389,36 @@ mod tests {
     }
 
     #[test]
+    fn rearm_benchmarks_fails_hard_naming_benchmark() {
+        // pre-execute failure must be fatal and name the offending benchmark
+        // (an empty item list would otherwise report a confident 0.0%).
+        let model = Model {
+            model_name: "m".to_string(),
+            display_name: "Model A".to_string(),
+            cmd: "true".to_string(),
+            proxy: "http://127.0.0.1:1".to_string(),
+            cmd_stop: None,
+            set_params: None,
+            rate_limit_ms: None,
+        };
+        let cfgs: HashMap<String, yaml_serde::Value> = HashMap::new();
+        let docker = DockerConfig::default();
+        let err = rearm_benchmarks(&model, &["does_not_exist".to_string()], &cfgs, &docker)
+            .expect_err("pre_execute failure must abort the re-arm");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("does_not_exist"),
+            "error should name the failing benchmark: {msg}"
+        );
+        assert!(
+            msg.contains("Model A"),
+            "error should name the model: {msg}"
+        );
+    }
+
+    #[test]
     fn model_process_guard_sets_and_clears_pid() {
+        let _guard = TEST_PID_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let child = Command::new("sh").arg("-c").arg("exit 0").spawn().unwrap();
         let pid = child.id() as u64;
         let mut guard = ModelProcessGuard::new(child, None);

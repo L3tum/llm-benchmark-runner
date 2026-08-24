@@ -298,8 +298,23 @@ fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
                 .unwrap_or(yaml_serde::Value::Null),
             &config.docker,
         );
+        // Pre-execute failure (e.g. dataset download) is fatal: an empty item
+        // list would otherwise score a confident-looking 0.0% for a model that
+        // was never actually evaluated.
+        //
+        // Note: `run_model` re-runs `pre_execute` at the start of every model's
+        // run to re-arm per-model iteration state on the shared benchmark
+        // singletons (see `runner::run_model`).
         if let Err(e) = benchmarks::pre_execute_benchmark(bench_name, &bench_cfg) {
-            eprintln!("Warning: pre-execute {} failed: {}", bench_name, e);
+            eprintln!(
+                "Error: pre-execute for benchmark '{}' failed: {}",
+                bench_name, e
+            );
+            return Err(anyhow::anyhow!(
+                "pre-execute for benchmark '{}' failed: {}",
+                bench_name,
+                e
+            ));
         }
     }
 
@@ -400,6 +415,14 @@ fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
 
     // Post-execute for each benchmark (collects KLD pairwise + post results).
     let (kld_pairwise, post_execute_results) = run_post_execute(&benchmarks, &all_models_results);
+
+    // Strip per-task logprobs from KLD results now that KL has been computed,
+    // to avoid bloating the persisted JSON with large logprob arrays.
+    for model_results in all_models_results.values_mut() {
+        if let Some(kld_result) = model_results.get_mut("kld") {
+            crate::benchmarks::kld::strip_logprobs(kld_result);
+        }
+    }
 
     // Save final results JSON (with both models and kld_pairwise).
     let output_dir = Path::new("benchmark_results");
@@ -505,10 +528,9 @@ fn save_final_results(
 }
 
 fn test_models(config_path: &str) -> Result<()> {
-    // NOTE: Early termination (Ctrl+C) may leave models running.
-    // To handle this robustly, integrate a signal handler (e.g., ctrlc) to
-    // stop all running processes. This is consistent with the existing
-    // `run_model` behavior. Future improvement: add SIGINT handling here.
+    // Ctrl-C handling: ModelProcessGuard sets CURRENT_MODEL_PID, which the
+    // global signal handler (installed in main) uses to stop the model process
+    // gracefully. The guard's Drop impl also cleans up on normal exit.
 
     println!("Loading config: {}", config_path);
     let config = config::load_config(config_path)?;
@@ -633,6 +655,41 @@ fn load_existing_results(path: &str) -> Result<Option<serde_json::Value>> {
     Ok(Some(results))
 }
 
+/// Deserialize all per-model benchmark results from a results JSON value.
+///
+/// Navigates `models.<model_name>.benchmarks.<bench_name>` and deserializes
+/// each entry into a `BenchmarkResult`. Skips entries that fail to deserialize
+/// (e.g. schema drift after a version upgrade).
+fn deserialize_models_results(
+    results_json: &serde_json::Value,
+) -> HashMap<String, HashMap<String, BenchmarkResult>> {
+    results_json
+        .get("models")
+        .and_then(|v| v.as_object())
+        .map(|models_obj| {
+            models_obj
+                .iter()
+                .filter_map(|(model_name, model_data)| {
+                    model_data
+                        .get("benchmarks")
+                        .and_then(|v| v.as_object())
+                        .map(|benchmarks_obj| {
+                            let bench_results: HashMap<String, BenchmarkResult> = benchmarks_obj
+                                .iter()
+                                .filter_map(|(bench_name, bench_result)| {
+                                    serde_json::from_value(bench_result.clone())
+                                        .ok()
+                                        .map(|r| (bench_name.clone(), r))
+                                })
+                                .collect();
+                            (model_name.clone(), bench_results)
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn save_results(
     all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
     completed_per_model: &HashMap<String, Vec<String>>,
@@ -689,31 +746,7 @@ fn generate_report(results_path: &str, output_dir: &str, config_path: &str) -> R
         Vec::new()
     };
     // Deserialize the models and benchmarks into BenchmarkResult objects
-    let all_models_results: HashMap<String, HashMap<String, BenchmarkResult>> = results_json
-        .get("models")
-        .and_then(|v| v.as_object())
-        .map(|models_obj| {
-            models_obj
-                .iter()
-                .filter_map(|(model_name, model_data)| {
-                    model_data
-                        .get("benchmarks")
-                        .and_then(|v| v.as_object())
-                        .map(|benchmarks_obj| {
-                            let bench_results: HashMap<String, BenchmarkResult> = benchmarks_obj
-                                .iter()
-                                .filter_map(|(bench_name, bench_result)| {
-                                    serde_json::from_value(bench_result.clone())
-                                        .ok()
-                                        .map(|r| (bench_name.clone(), r))
-                                })
-                                .collect();
-                            (model_name.clone(), bench_results)
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let all_models_results = deserialize_models_results(&results_json);
 
     // No post-execute aggregate when running report from JSON; just pass empty post_execute_results
     let post_execute_results: HashMap<String, BenchmarkResult> = HashMap::new();
@@ -744,54 +777,22 @@ fn generate_comparison_reports(
     let output_path = Path::new(output_dir);
     fs::create_dir_all(output_path)?;
 
-    let all_models_results: HashMap<String, HashMap<String, BenchmarkResult>> = results_json
-        .get("models")
-        .and_then(|v| v.as_object())
-        .map(|models_obj| {
-            models_obj
-                .iter()
-                .filter_map(|(model_name, model_data)| {
-                    model_data
-                        .get("benchmarks")
-                        .and_then(|v| v.as_object())
-                        .map(|benchmarks_obj| {
-                            let bench_results: HashMap<String, BenchmarkResult> = benchmarks_obj
-                                .iter()
-                                .filter_map(|(bench_name, bench_result)| {
-                                    serde_json::from_value(bench_result.clone())
-                                        .ok()
-                                        .map(|r| (bench_name.clone(), r))
-                                })
-                                .collect();
-                            (model_name.clone(), bench_results)
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let all_models_results = deserialize_models_results(&results_json);
 
     // No post-execute aggregate when running from JSON; pass empty post_execute_results
     let post_execute_results: HashMap<String, BenchmarkResult> = HashMap::new();
+
+    // Build the report input once and reuse it for all comparison reports (P4.1)
+    let input = report::build_report_input(&all_models_results, &post_execute_results);
 
     // Generate comparison reports using the in-memory results
     for (idx, comparison) in config.comparisons.iter().enumerate() {
         if comparison.models.is_empty() {
             continue;
         }
-        let slug = utils::slugify(&comparison.title);
-        let filename = if slug.is_empty() {
-            format!("comparison-{}.html", idx)
-        } else {
-            format!("comparison-{}.html", slug)
-        };
+        let filename = utils::comparison_filename(&comparison.title, idx);
 
-        report::generate_comparison_report(
-            &all_models_results,
-            output_path,
-            &filename,
-            comparison,
-            &post_execute_results,
-        )?;
+        report::generate_comparison_report(&input, output_path, &filename, comparison)?;
     }
 
     Ok(())

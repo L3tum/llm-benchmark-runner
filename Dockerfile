@@ -27,6 +27,11 @@ FROM docker:27-cli
 WORKDIR /app
 EXPOSE 5050
 
+# NOTE: intentionally runs as root. The image's purpose is to talk to the
+# mounted /var/run/docker.sock (Docker CLI requires it), and the host mounts
+# the socket read-only. A non-root user would need group access to the socket
+# device and gain no meaningful isolation — the sandboxing happens in the
+# child containers, not here.
 COPY --from=builder /llm-benchmark-runner /app/llm-benchmark-runner
 COPY models_config.yaml /models_config.yaml
 

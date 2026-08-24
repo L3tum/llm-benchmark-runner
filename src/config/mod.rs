@@ -120,6 +120,12 @@ pub fn load_config(path: &str) -> Result<Config> {
     yaml_serde::from_value(value).context("Failed to parse config")
 }
 
+/// Internal key under which `attach_docker_config` stores the serialised
+/// `DockerConfig` inside a per-benchmark YAML mapping. Benchmarks that need
+/// Docker access retrieve it via `extract_docker_config` (typed) rather than
+/// reading this key directly.
+pub const DOCKER_KEY: &str = "docker";
+
 pub fn attach_docker_config(
     benchmark_config: yaml_serde::Value,
     docker: &DockerConfig,
@@ -128,7 +134,7 @@ pub fn attach_docker_config(
     match benchmark_config {
         yaml_serde::Value::Mapping(mut map) => {
             map.insert(
-                yaml_serde::Value::String("__docker".to_string()),
+                yaml_serde::Value::String(DOCKER_KEY.to_string()),
                 docker_value,
             );
             yaml_serde::Value::Mapping(map)
@@ -136,7 +142,7 @@ pub fn attach_docker_config(
         yaml_serde::Value::Null => {
             let mut map = yaml_serde::Mapping::new();
             map.insert(
-                yaml_serde::Value::String("__docker".to_string()),
+                yaml_serde::Value::String(DOCKER_KEY.to_string()),
                 docker_value,
             );
             yaml_serde::Value::Mapping(map)
@@ -223,9 +229,13 @@ pub fn extract_bool(config: &yaml_serde::Value, key: &str) -> Option<bool> {
     None
 }
 
+/// Extract the typed `DockerConfig` that was injected by
+/// [`attach_docker_config`] under the [`DOCKER_KEY`] key.
+/// Falls back to `DockerConfig::default()` when the key is absent or the
+/// value cannot be deserialised.
 pub fn extract_docker_config(config: &yaml_serde::Value) -> DockerConfig {
     if let yaml_serde::Value::Mapping(map) = config
-        && let Some(docker_val) = map.get(yaml_serde::Value::String("__docker".to_string()))
+        && let Some(docker_val) = map.get(yaml_serde::Value::String(DOCKER_KEY.to_string()))
         && let Ok(dc) = yaml_serde::from_value(docker_val.clone())
     {
         return dc;

@@ -24,8 +24,6 @@ report round-trips don't drop data.
 | File:line | Field | Purpose |
 |-----------|-------|---------|
 | `benchmarks/scifact.rs:55` | `extra` (`#[serde(flatten)]`) | Tolerant catch-all for unused dataset fields |
-| `benchmarks/triviaqa.rs:33` | `question_source` | Schema alignment |
-| `benchmarks/tool_hallucination.rs:37,42` | `details` | Schema alignment |
 | `benchmarks/mmlu_prox.rs:33` | `subject` | Schema alignment |
 | `benchmarks/xsum.rs:40` | `narrative_link` | Schema alignment |
 | `benchmarks/stable_toolbench.rs:26` | `query_id` | Schema alignment |
@@ -34,7 +32,6 @@ report round-trips don't drop data.
 | `benchmarks/cnn_dailymail.rs:38` | `id` | Schema alignment |
 | `benchmarks/squad_v2.rs:33,43` | `title`, `answer_start` | Schema alignment |
 | `benchmarks/mmlu_pro_plus.rs:34` | `id`, `category` | Schema alignment |
-| `benchmarks/terminal_bench.rs:82,87,90` | several | Kept for schema completeness |
 | `shared.rs:80` | `BenchmarkCategory::from_display_name` | Report deserialization round-trip utility |
 
 ## 2. Reserved-for-future features / filtering
@@ -45,8 +42,6 @@ category aggregation, richer reporting) can be enabled without re-adding schema.
 | File:line | Field | Reserved for |
 |-----------|-------|--------------|
 | `benchmarks/coding_eval.rs:292,301` | config fields | Future multi-language + full harness support |
-| `benchmarks/terminal_bench.rs:105,107,111` | `num_samples`, `categories` | Future filtering/sampling |
-| `benchmarks/stable_toolbench.rs:77` | `num_samples`, `subsets`, `categories` | Future filtering |
 | `benchmarks/stable_toolbench.rs:565` | reporting fields | Future detailed reporting |
 | `benchmarks/swe_bench.rs:649,651,653` | diagnostics | Captured for future diagnostics |
 | `benchmarks/mmlu_pro.rs:103` | axis/category field | Category-level aggregation |
@@ -58,7 +53,6 @@ harness output — not referenced on the hot execution path.
 
 | File:line | Symbol | Purpose |
 |-----------|--------|---------|
-| `benchmarks/multipl_e.rs:524` | `evaluate_in_docker` | Debug single-instance eval (batch path uses `evaluate_batch_in_docker`) |
 | `benchmarks/swe_bench.rs:1601,1636` | harness-output helpers | Future debugging of harness output |
 | `benchmarks/swe_bench.rs:1311` | `build_patch_prompt` | Kept for harness/prediction prompt generation (not on hot path) |
 

@@ -58,7 +58,7 @@ fn load_cruxeval_dataset(_subset: CruxEvalSubset, max_items: usize) -> Result<Ve
         .join("llm-benchmark-runner")
         .join("cruxeval");
     let path = cache_dir.join("cruxeval.jsonl");
-    let url = "https://huggingface.co/datasets/cruxeval-org/cruxeval/resolve/main/test.jsonl";
+    let url = crate::datasets::CRUXEVAL.url;
 
     if path.exists() {
         let content =

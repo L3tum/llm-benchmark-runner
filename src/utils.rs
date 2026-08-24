@@ -15,6 +15,16 @@ pub fn format_duration(d: Duration) -> String {
     }
 }
 
+/// Build a comparison report filename from a title and fallback index.
+pub fn comparison_filename(title: &str, idx: usize) -> String {
+    let slug = slugify(title);
+    if slug.is_empty() {
+        format!("comparison-{}.html", idx)
+    } else {
+        format!("comparison-{}.html", slug)
+    }
+}
+
 /// Convert a human-readable title into a URL-safe slug (e.g., "Q4 vs Q5" → "q4-vs-q5")
 pub fn slugify(title: &str) -> String {
     title

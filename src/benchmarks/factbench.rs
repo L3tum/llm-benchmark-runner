@@ -72,7 +72,7 @@ fn load_factbench_dataset(max_items: usize) -> Vec<FactBenchItem> {
         // Try various potential locations
         "https://raw.githubusercontent.com/factbench/factbench/main/data/test.json",
         "https://raw.githubusercontent.com/factbench/factbench/refs/heads/main/data/test.json",
-        "https://huggingface.co/datasets/FactBench/FactBench/resolve/main/test.json",
+        crate::datasets::FACTBENCH.url,
     ];
 
     let mut _last_err = None;

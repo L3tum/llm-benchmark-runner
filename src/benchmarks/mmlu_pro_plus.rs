@@ -31,10 +31,7 @@ impl Default for MmluProPlusBenchmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // id and category kept for schema alignment
 struct MmluProPlusItem {
-    id: String,
-    category: String,
     question: String,
     choices: Vec<String>,
     choices_correct_mask: Vec<bool>,
@@ -47,7 +44,7 @@ fn load_mmlu_pro_plus() -> Vec<MmluProPlusItem> {
         .join("llm-benchmark-runner")
         .join("mmlu_pro_plus");
     let path = cache_dir.join("test.json");
-    let url = "https://huggingface.co/datasets/saeidasgari/mmlu-pro-plus/resolve/main/data/test-00000-of-00001.parquet";
+    let url = crate::datasets::MMLU_PRO_PLUS.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached MMLU-Pro+");
@@ -74,15 +71,6 @@ fn load_mmlu_pro_plus() -> Vec<MmluProPlusItem> {
                 r.get("answer_index").and_then(|v| v.as_i64()).unwrap_or(-1) as usize;
             let mask = (0..choices.len()).map(|i| i == answer_index).collect();
             MmluProPlusItem {
-                id: r
-                    .get("question_id")
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                category: r
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
                 question: r
                     .get("question")
                     .and_then(|v| v.as_str())

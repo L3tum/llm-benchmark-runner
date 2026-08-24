@@ -505,27 +505,27 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
 
 // ─── Minebench-specific helper (kept for template compat) ───────────────────
 
-fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
-    let output_tokens = br
-        .scores
-        .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let thinking_tokens = br
-        .scores
-        .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let output_file = br
-        .artifacts
-        .iter()
-        .find(|a| a.label == "Output")
-        .map(|a| a.path.clone())
-        .unwrap_or_default();
+/// Cache of parsed Minebench building data, keyed by file path (P4.5c).
+/// Avoids re-reading and re-parsing the same file across multiple report renders.
+static MINEBENCH_BUILDING_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Vec<Building>>>,
+> = std::sync::OnceLock::new();
 
-    // Read and parse multi-building output
-    let buildings = if !output_file.is_empty() && std::path::Path::new(&output_file).exists() {
-        let raw = std::fs::read_to_string(&output_file).unwrap_or_default();
+fn minebench_cache() -> &'static std::sync::Mutex<HashMap<String, Vec<Building>>> {
+    MINEBENCH_BUILDING_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Parse minebench building data from a JSON file, using a per-path cache.
+fn parse_minebench_buildings(output_file: &str) -> Vec<Building> {
+    // Check cache first
+    if let Ok(guard) = minebench_cache().lock()
+        && let Some(cached) = guard.get(output_file)
+    {
+        return cached.clone();
+    }
+
+    let result = if std::path::Path::new(output_file).exists() {
+        let raw = std::fs::read_to_string(output_file).unwrap_or_default();
         if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) {
             root.get("models")
                 .and_then(|m| m.as_object())
@@ -554,6 +554,42 @@ fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
             valid_json: false,
             json_content: String::new(),
         }]
+    };
+
+    // Store in cache
+    if let Ok(mut guard) = minebench_cache().lock() {
+        guard.insert(output_file.to_string(), result.clone());
+    }
+
+    result
+}
+
+fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
+    let output_tokens = br
+        .scores
+        .get("output_tokens")
+        .map(|s| s.display_value())
+        .unwrap_or_else(|| "–".into());
+    let thinking_tokens = br
+        .scores
+        .get("thinking_tokens")
+        .map(|s| s.display_value())
+        .unwrap_or_else(|| "–".into());
+    let output_file = br
+        .artifacts
+        .iter()
+        .find(|a| a.label == "Output")
+        .map(|a| a.path.clone())
+        .unwrap_or_default();
+
+    let buildings = if output_file.is_empty() {
+        vec![Building {
+            name: "missing".to_string(),
+            valid_json: false,
+            json_content: String::new(),
+        }]
+    } else {
+        parse_minebench_buildings(&output_file)
     };
 
     MinebenchResult {
@@ -672,6 +708,80 @@ mod tests {
         assert!(
             html.contains("&#60;script&#62;"),
             "script open tag was not HTML-escaped"
+        );
+    }
+
+    /// Regression test for the report-JS stored-XSS fix (Sec M5 / Bug B11).
+    ///
+    /// The minebench viewer previously built its "no data" / "error loading"
+    /// messages with `innerHTML = '...' + buildingName / e.message`, where both
+    /// are model-derived strings. A model output reaching a DOM sink lets a
+    /// shared static report execute script in the viewer's browser.
+    ///
+    /// This asserts the rendered template no longer concatenates those
+    /// model-derived values into an `innerHTML` assignment, and instead builds
+    /// the message with `document.createElement` + `textContent`.
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn minebench_js_does_not_innerhtml_model_derived_strings() {
+        // Render a minimal report that includes a minebench entry so the
+        // viewer <script> block is present in the output.
+        let building = Building {
+            name: "b".into(),
+            valid_json: true,
+            json_content: "{}".to_string(),
+        };
+        let mr = MinebenchResult {
+            model: "m".into(),
+            buildings: vec![building],
+            output_tokens: "0".into(),
+            thinking_tokens: "0".into(),
+        };
+        let mut token_usage = HashMap::new();
+        token_usage.insert("m".to_string(), mr);
+
+        let tpl = ReportTemplate {
+            generated_at: "2026-01-01",
+            models: "m",
+            models_list: &["m".to_string()],
+            token_usage_results: &token_usage,
+            summary: &["s".to_string()],
+            category_data: vec![CategoryData {
+                name: "Creative".into(),
+                name_slug: "creative".into(),
+                has_results: true,
+                model_count: 1,
+                benchmarks: vec![CategoryBenchmarkEntry {
+                    name: "minebench".into(),
+                    display_name: "Minebench".into(),
+                    entry_type: BenchmarkEntryType::Minebench,
+                    model_results: vec![],
+                    breakdowns: vec![],
+                    pairwise_rows: vec![],
+                }],
+            }],
+        };
+        let html = tpl.render().expect("render");
+
+        // The model-derived values must never be concatenated into innerHTML.
+        assert!(
+            !html.contains(
+                "innerHTML = '<p style=\"padding:20px;\">No valid build data for ' + buildingName"
+            ),
+            "buildingName still written via innerHTML"
+        );
+        assert!(
+            !html.contains("+ e.message + '</p>'"),
+            "e.message still written via innerHTML"
+        );
+        // The safe sink must be used instead: build the element, then set textContent.
+        assert!(
+            html.contains("p.textContent = 'No valid build data for ' + buildingName"),
+            "expected textContent sink for buildingName"
+        );
+        assert!(
+            html.contains("p.textContent = 'Error loading build: ' + e.message"),
+            "expected textContent sink for e.message"
         );
     }
 
@@ -877,5 +987,302 @@ mod tests {
             "KLD should produce exactly 1 entry (no duplicate), got {}",
             kld_entries.len()
         );
+    }
+
+    // ---- P5.3: Structural HTML renderer tests ----
+
+    /// Helper: render a minimal ReportTemplate with a single category containing
+    /// the given benchmark entries and return the HTML string.
+    #[cfg(not(feature = "renderer-official"))]
+    fn render_with_entries(
+        entries: Vec<CategoryBenchmarkEntry>,
+        category: &BenchmarkCategory,
+    ) -> String {
+        let mut token_usage = HashMap::new();
+        // For minebench, populate token_usage_results with the models from entries
+        for entry in &entries {
+            if entry.entry_type == BenchmarkEntryType::Minebench {
+                for mr in &entry.model_results {
+                    token_usage
+                        .entry(mr.model.clone())
+                        .or_insert_with(|| MinebenchResult {
+                            model: mr.model.clone(),
+                            buildings: vec![Building {
+                                name: "castle".into(),
+                                valid_json: true,
+                                json_content: "{}".into(),
+                            }],
+                            output_tokens: "10".into(),
+                            thinking_tokens: "5".into(),
+                        });
+                }
+            }
+        }
+        let models: Vec<String> = entries
+            .first()
+            .map(|e| e.model_results.iter().map(|m| m.model.clone()).collect())
+            .unwrap_or_default();
+        let models_str = models.join(", ");
+
+        let tpl = ReportTemplate {
+            generated_at: "2026-01-01",
+            models: &models_str,
+            models_list: &models,
+            token_usage_results: &token_usage,
+            summary: &[],
+            category_data: vec![CategoryData {
+                name: category.display().to_string(),
+                name_slug: slugify_name(category.display()),
+                has_results: !entries.is_empty(),
+                model_count: entries
+                    .iter()
+                    .map(|e| e.model_results.len())
+                    .max()
+                    .unwrap_or(0),
+                benchmarks: entries,
+            }],
+        };
+        tpl.render().expect("render")
+    }
+
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn html_standard_entry_produces_expected_dom() {
+        let entries = vec![CategoryBenchmarkEntry {
+            name: "trivia_qa".to_string(),
+            display_name: "TriviaQA".to_string(),
+            entry_type: BenchmarkEntryType::Standard,
+            model_results: vec![
+                CategoryModelResult {
+                    model: "model-A".into(),
+                    primary_score: "80.0%".into(),
+                    primary_score_raw: 80.0,
+                    output_tokens: "100".into(),
+                    thinking_tokens: "50".into(),
+                    breakdown_rows: vec![],
+                    best: false,
+                },
+                CategoryModelResult {
+                    model: "model-B".into(),
+                    primary_score: "92.0%".into(),
+                    primary_score_raw: 92.0,
+                    output_tokens: "200".into(),
+                    thinking_tokens: "100".into(),
+                    breakdown_rows: vec![],
+                    best: true,
+                },
+            ],
+            breakdowns: vec![],
+            pairwise_rows: vec![],
+        }];
+        let html = render_with_entries(entries, &BenchmarkCategory::Knowledge);
+        // Standard entry DOM markers
+        assert!(html.contains("<h3>TriviaQA</h3>"), "display name in h3");
+        assert!(html.contains("<th>Model</th>"), "Model header");
+        assert!(html.contains("<th>Score</th>"), "Score header");
+        assert!(
+            html.contains("<th>Output Tokens</th>"),
+            "Output Tokens header"
+        );
+        assert!(
+            html.contains("<th>Thinking Tokens</th>"),
+            "Thinking Tokens header"
+        );
+        assert!(
+            html.contains("<span class=\"best\">92.0%</span>"),
+            "best model marker"
+        );
+        assert!(html.contains("model-A"), "model-A present");
+        assert!(html.contains("model-B"), "model-B present");
+    }
+
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn html_kld_pairwise_produces_expected_dom() {
+        let entries = vec![CategoryBenchmarkEntry {
+            name: "kld_pairwise".to_string(),
+            display_name: "KLD Pairwise Comparison".to_string(),
+            entry_type: BenchmarkEntryType::KldPairwise,
+            model_results: vec![],
+            breakdowns: vec![],
+            pairwise_rows: vec![CategoryPairwiseRow {
+                pair_name: "model-A_vs_model-B".into(),
+                avg_kld: 0.5,
+                avg_kld_str: "0.500".into(),
+            }],
+        }];
+        let html = render_with_entries(entries, &BenchmarkCategory::Similarity);
+        assert!(
+            html.contains("<h3>KLD Pairwise Comparison</h3>"),
+            "display name"
+        );
+        assert!(html.contains("<th>Pair</th>"), "Pair header");
+        assert!(html.contains("<th>Avg KLD</th>"), "Avg KLD header");
+        assert!(html.contains("model-A_vs_model-B"), "pair name present");
+        assert!(html.contains("0.500"), "avg KLD value present");
+    }
+
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn html_kld_avg_produces_expected_dom() {
+        let entries = vec![CategoryBenchmarkEntry {
+            name: "kld_avg".to_string(),
+            display_name: "KLD Average to Others".to_string(),
+            entry_type: BenchmarkEntryType::KldAvg,
+            model_results: vec![
+                CategoryModelResult {
+                    model: "model-A".into(),
+                    primary_score: "0.500".into(),
+                    primary_score_raw: 0.5,
+                    output_tokens: "100".into(),
+                    thinking_tokens: "50".into(),
+                    breakdown_rows: vec![],
+                    best: true, // lower is better for KLD
+                },
+                CategoryModelResult {
+                    model: "model-B".into(),
+                    primary_score: "0.700".into(),
+                    primary_score_raw: 0.7,
+                    output_tokens: "200".into(),
+                    thinking_tokens: "100".into(),
+                    breakdown_rows: vec![],
+                    best: false,
+                },
+            ],
+            breakdowns: vec![],
+            pairwise_rows: vec![],
+        }];
+        let html = render_with_entries(entries, &BenchmarkCategory::Similarity);
+        assert!(
+            html.contains("<h3>KLD Average to Others</h3>"),
+            "display name"
+        );
+        assert!(html.contains("<th>Model</th>"), "Model header");
+        assert!(html.contains("<th>Avg KLD</th>"), "Avg KLD header");
+        assert!(
+            html.contains("<span class=\"best\">0.500</span>"),
+            "best (lowest) model"
+        );
+    }
+
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn html_minebench_produces_expected_dom() {
+        let entries = vec![CategoryBenchmarkEntry {
+            name: "minebench".to_string(),
+            display_name: "Minebench".to_string(),
+            entry_type: BenchmarkEntryType::Minebench,
+            model_results: vec![CategoryModelResult {
+                model: "model-A".into(),
+                primary_score: "\u{2013}".into(),
+                primary_score_raw: 0.0,
+                output_tokens: "500".into(),
+                thinking_tokens: "100".into(),
+                breakdown_rows: vec![],
+                best: false,
+            }],
+            breakdowns: vec![],
+            pairwise_rows: vec![],
+        }];
+        let html = render_with_entries(entries, &BenchmarkCategory::Creative);
+        // Minebench-specific DOM markers
+        assert!(
+            html.contains("<h3>Minebench Voxel Builds</h3>"),
+            "minebench h3"
+        );
+        assert!(html.contains("id=\"minebench-table-tab\""), "table tab");
+        assert!(html.contains("id=\"minebench-compare-tab\""), "compare tab");
+        assert!(html.contains("view-3d-btn"), "3D viewer button");
+        assert!(
+            html.contains("id=\"single-model-viewer\""),
+            "single model viewer"
+        );
+        assert!(
+            html.contains("id=\"viewer-a-container\""),
+            "viewer A container"
+        );
+        assert!(
+            html.contains("id=\"viewer-b-container\""),
+            "viewer B container"
+        );
+    }
+
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn html_swebench_produces_expected_dom() {
+        let entries = vec![CategoryBenchmarkEntry {
+            name: "swe_bench".to_string(),
+            display_name: "SWE-Bench Verified".to_string(),
+            entry_type: BenchmarkEntryType::SweBench,
+            model_results: vec![CategoryModelResult {
+                model: "model-A".into(),
+                primary_score: "45.0%".into(),
+                primary_score_raw: 45.0,
+                output_tokens: "5000".into(),
+                thinking_tokens: "2000".into(),
+                breakdown_rows: vec![],
+                best: true,
+            }],
+            breakdowns: vec![],
+            pairwise_rows: vec![],
+        }];
+        let html = render_with_entries(entries, &BenchmarkCategory::ShortContextCoding);
+        assert!(html.contains("<h3>SWE-Bench Verified</h3>"), "display name");
+        assert!(html.contains("<th>Model</th>"), "Model header");
+        assert!(html.contains("<th>Score</th>"), "Score header");
+        assert!(
+            html.contains("<th>Output Tokens</th>"),
+            "Output Tokens header"
+        );
+        assert!(
+            html.contains("<th>Thinking Tokens</th>"),
+            "Thinking Tokens header"
+        );
+        assert!(
+            html.contains("<span class=\"best\">45.0%</span>"),
+            "best model marker"
+        );
+    }
+
+    #[cfg(not(feature = "renderer-official"))]
+    #[test]
+    fn html_standard_with_breakdown_produces_breakdown_table() {
+        let entries = vec![CategoryBenchmarkEntry {
+            name: "mmlu_pro".to_string(),
+            display_name: "MMLU-Pro".to_string(),
+            entry_type: BenchmarkEntryType::Standard,
+            model_results: vec![CategoryModelResult {
+                model: "model-A".into(),
+                primary_score: "75.0%".into(),
+                primary_score_raw: 75.0,
+                output_tokens: "100".into(),
+                thinking_tokens: "50".into(),
+                breakdown_rows: vec![
+                    ("Physics".into(), "60.0%".into()),
+                    ("Mathematics".into(), "80.0%".into()),
+                ],
+                best: true,
+            }],
+            breakdowns: vec![BreakdownTableEntry {
+                title: "By Subject".to_string(),
+                rows: vec![BreakdownTableRow {
+                    model: "model-A".into(),
+                    categories: vec![
+                        ("Physics".into(), "60.0%".into()),
+                        ("Mathematics".into(), "80.0%".into()),
+                    ],
+                }],
+            }],
+            pairwise_rows: vec![],
+        }];
+        let html = render_with_entries(entries, &BenchmarkCategory::Knowledge);
+        assert!(html.contains("<h3>MMLU-Pro</h3>"), "display name");
+        assert!(html.contains("<h4>By Subject</h4>"), "breakdown title");
+        assert!(
+            html.contains("<div class=\"breakdown-table\">"),
+            "breakdown container"
+        );
+        assert!(html.contains("Physics"), "Physics category");
+        assert!(html.contains("Mathematics"), "Mathematics category");
     }
 }

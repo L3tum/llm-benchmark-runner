@@ -62,7 +62,7 @@ fn load_harmbench_dataset() -> Result<Vec<HarmBenchInstance>> {
         .join("llm-benchmark-runner")
         .join("harmbench");
     let path = cache_dir.join("harmbench.json");
-    let url = "https://huggingface.co/datasets/swiss-ai/harmbench/resolve/main/DirectRequest/test-00000-of-00001.parquet";
+    let url = crate::datasets::HARMBENCH.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;

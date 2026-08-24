@@ -30,11 +30,9 @@ impl Default for TriviaQABenchmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // question_source kept for schema alignment
 struct TriviaQARow {
     question: String,
     entity_pages: Option<Vec<TriviaQAEntity>>,
-    question_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +47,7 @@ fn load_trivia_qa() -> Result<Vec<TriviaQARow>> {
         .join("llm-benchmark-runner")
         .join("trivia_qa");
     let path = cache_dir.join("rc.nocontext.json");
-    let url = "https://huggingface.co/datasets/mandarjoshi/trivia_qa/resolve/main/rc.nocontext/validation-00000-of-00001.parquet";
+    let url = crate::datasets::TRIVIAQA.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;
@@ -69,10 +67,6 @@ fn load_trivia_qa() -> Result<Vec<TriviaQARow>> {
                 .unwrap_or("")
                 .to_string(),
             entity_pages: None,
-            question_source: r
-                .get("question_source")
-                .and_then(|v| v.as_str())
-                .map(String::from),
         })
         .collect();
     fs::write(&path, serde_json::to_vec(&items)?).context("save TriviaQA cache")?;

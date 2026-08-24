@@ -40,12 +40,9 @@ impl Default for XSumBenchmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // narrative_link kept for schema alignment
 struct XSumItem {
     document: String,
     summary: String,
-    #[serde(rename = "narrative_link")]
-    narrative_link: String,
 }
 
 fn load_xsum_dataset() -> Result<Vec<XSumItem>> {
@@ -54,7 +51,7 @@ fn load_xsum_dataset() -> Result<Vec<XSumItem>> {
         .join("llm-benchmark-runner")
         .join("xsum");
     let path = cache_dir.join("XSum.json");
-    let url = "https://huggingface.co/datasets/EdinburghNLP/xsum/resolve/main/data/test-00000-of-00001.parquet";
+    let url = crate::datasets::XSUM.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;
@@ -75,11 +72,6 @@ fn load_xsum_dataset() -> Result<Vec<XSumItem>> {
                 .to_string(),
             summary: r
                 .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            narrative_link: r
-                .get("id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),

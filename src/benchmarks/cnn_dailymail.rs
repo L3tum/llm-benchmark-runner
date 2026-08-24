@@ -36,9 +36,7 @@ impl Default for CnnDailyMailBenchmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // id field not read but kept for schema alignment
 struct CnnDmItem {
-    id: String,
     article: String,
     highlights: String,
 }
@@ -49,7 +47,7 @@ fn load_cnn_dailymail() -> Vec<CnnDmItem> {
         .join("llm-benchmark-runner")
         .join("cnn_dailymail");
     let path = cache_dir.join("cnn_dailymail.json");
-    let url = "https://huggingface.co/datasets/abisee/cnn_dailymail/resolve/main/3.0.0/test-00000-of-00001.parquet";
+    let url = crate::datasets::CNN_DAILYMAIL.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached CNN/DM");
@@ -63,11 +61,6 @@ fn load_cnn_dailymail() -> Vec<CnnDmItem> {
     let items: Vec<CnnDmItem> = rows
         .iter()
         .map(|r| CnnDmItem {
-            id: r
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
             article: r
                 .get("article")
                 .and_then(|v| v.as_str())

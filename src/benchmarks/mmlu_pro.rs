@@ -54,7 +54,7 @@ impl MmluProBenchmark {
         }
         // MMLU-Pro is now hosted as a single consolidated test parquet with a
         // per-item `category` column.
-        let url = "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/main/data/test-00000-of-00001.parquet";
+        let url = crate::datasets::MMLU_PRO.url;
         println!("  Downloading MMLU-Pro test data...");
         let rows = download_parquet_records(url, 3, 120, "llm-benchmark-runner")?;
         let items: Vec<MmluItem> = rows
@@ -98,6 +98,18 @@ impl MmluProBenchmark {
         let content = fs::read_to_string(path)?;
         let items: Vec<MmluItem> = serde_json::from_str(&content)?;
         Ok(items)
+    }
+
+    /// Load at most `max_items` items from the dataset file, avoiding
+    /// full-struct deserialization for items beyond the cap (P4.5a).
+    pub fn load_dataset_capped(&self, path: &PathBuf, max_items: usize) -> Result<Vec<MmluItem>> {
+        let content = fs::read_to_string(path)?;
+        let all: Vec<serde_json::Value> = serde_json::from_str(&content)?;
+        all.into_iter()
+            .take(max_items)
+            .map(serde_json::from_value::<MmluItem>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("Failed to parse MMLU-Pro item: {}", e))
     }
 }
 

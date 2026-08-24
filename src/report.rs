@@ -11,8 +11,12 @@ use std::path::Path;
 
 /// Ordered list of category names for display (includes reserved empty categories).
 /// Build a `ReportInput` from in-memory `BenchmarkResult` objects.
-/// Only used by the mock report command. Benchmarks are discovered
-/// dynamically from the registry — no manual list maintenance needed.
+///
+/// This is the main report path: it iterates all registered benchmarks,
+/// converts per-model results via `to_report_result`, aggregates post-execute
+/// results, and assembles the full `ReportInput` consumed by the HTML and
+/// Markdown generators. Benchmarks are discovered dynamically from the
+/// registry — no manual list maintenance needed.
 pub fn build_report_input(
     all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
     post_execute_results: &HashMap<String, BenchmarkResult>,
@@ -146,28 +150,12 @@ fn generate_summary_from_tests(tests: &BTreeMap<TestName, TestReportData>) -> Ve
             primary_scores
                 .iter()
                 .cloned()
-                .max_by(|(_, _, _, a, _), (_, _, _, b, _)| match (a, b) {
-                    (ScoreValue::Float(f1), ScoreValue::Float(f2)) => {
-                        f1.partial_cmp(f2).unwrap_or(std::cmp::Ordering::Equal)
-                    }
-                    (ScoreValue::Integer(i1), ScoreValue::Integer(i2)) => i1.cmp(i2),
-                    (ScoreValue::Bool(b1), ScoreValue::Bool(b2)) => b1.cmp(b2),
-                    (ScoreValue::Text(t1), ScoreValue::Text(t2)) => t1.cmp(t2),
-                    _ => std::cmp::Ordering::Equal,
-                })
+                .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
         } else {
             primary_scores
                 .iter()
                 .cloned()
-                .min_by(|(_, _, _, a, _), (_, _, _, b, _)| match (a, b) {
-                    (ScoreValue::Float(f1), ScoreValue::Float(f2)) => {
-                        f1.partial_cmp(f2).unwrap_or(std::cmp::Ordering::Equal)
-                    }
-                    (ScoreValue::Integer(i1), ScoreValue::Integer(i2)) => i1.cmp(i2),
-                    (ScoreValue::Bool(b1), ScoreValue::Bool(b2)) => b1.cmp(b2),
-                    (ScoreValue::Text(t1), ScoreValue::Text(t2)) => t1.cmp(t2),
-                    _ => std::cmp::Ordering::Equal,
-                })
+                .min_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
         };
 
         if let Some((model, _, score_name, score_value, _)) = best {
@@ -214,42 +202,14 @@ fn generate_summary_from_tests(tests: &BTreeMap<TestName, TestReportData>) -> Ve
     summary
 }
 
-fn render_report_html(
-    all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
-    post_execute_results: &HashMap<String, BenchmarkResult>,
-) -> Result<String> {
-    let input = build_report_input(all_models_results, post_execute_results);
-    let ctx = ReportContext { input: &input };
+fn render_report_html(input: &ReportInput) -> Result<String> {
+    let ctx = ReportContext { input };
     HtmlReportGenerator.generate(&ctx)
 }
 
-fn render_markdown_report(
-    all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
-    post_execute_results: &HashMap<String, BenchmarkResult>,
-) -> Result<String> {
-    let input = build_report_input(all_models_results, post_execute_results);
-    let ctx = ReportContext { input: &input };
+fn render_markdown_report(input: &ReportInput) -> Result<String> {
+    let ctx = ReportContext { input };
     MarkdownReportGenerator.generate(&ctx)
-}
-
-/// Filter the in-memory results to only include models in the comparison.
-fn filter_comparison_models(
-    all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
-    comparison: &Comparison,
-) -> HashMap<String, HashMap<String, BenchmarkResult>> {
-    if comparison.models.is_empty() {
-        // A comparison with no models selected should include no models, not
-        // fall back to every model. Callers additionally skip empty comparisons.
-        return HashMap::new();
-    }
-
-    let model_names: HashSet<&str> = comparison.models.iter().map(|s| s.as_str()).collect();
-
-    all_models_results
-        .iter()
-        .filter(|(name, _)| model_names.contains(name.as_str()))
-        .map(|(name, results)| (name.clone(), results.clone()))
-        .collect()
 }
 
 /// Generate all reports (HTML, Markdown, comparison reports) from in-memory results.
@@ -259,148 +219,138 @@ pub fn generate_reports(
     comparisons: &[Comparison],
     post_execute_results: &HashMap<String, BenchmarkResult>,
 ) -> Result<()> {
+    // Build the report input once and reuse it for both HTML and Markdown.
+    let input = build_report_input(all_models_results, post_execute_results);
+
     // Main HTML report
-    let html = render_report_html(all_models_results, post_execute_results)?;
+    let html = render_report_html(&input)?;
     fs::write(output_dir.join("benchmark_report.html"), html)?;
     println!("HTML report: benchmark_report.html");
 
     // Markdown report
-    let md = render_markdown_report(all_models_results, post_execute_results)?;
+    let md = render_markdown_report(&input)?;
     fs::write(output_dir.join("benchmark_report.md"), md)?;
     println!("Markdown report: benchmark_report.md");
 
     // Save raw results as JSON (for backwards compatibility)
-    let raw_json = build_raw_results_json(all_models_results);
-    let json = serde_json::to_string_pretty(&raw_json)?;
+    // Reuse the already-built raw_results from the input (P4.1).
+    let json = serde_json::to_string_pretty(&input.raw_results)?;
     fs::write(output_dir.join("results.json"), json)?;
     println!("Raw results: results.json");
 
-    // Per-comparison reports
+    // Per-comparison reports (filter the already-built input, no re-build)
     for (idx, comparison) in comparisons.iter().enumerate() {
         if comparison.models.is_empty() {
             continue;
         }
-        let slug = crate::utils::slugify(&comparison.title);
-        let filename = if slug.is_empty() {
-            format!("comparison-{}.html", idx)
-        } else {
-            format!("comparison-{}.html", slug)
-        };
-        generate_comparison_report(
-            all_models_results,
-            output_dir,
-            &filename,
-            comparison,
-            post_execute_results,
-        )?;
+        let filename = crate::utils::comparison_filename(&comparison.title, idx);
+        generate_comparison_report(&input, output_dir, &filename, comparison)?;
     }
     Ok(())
 }
 
+/// Filter a pre-built `ReportInput` to only include models in the comparison.
+/// This avoids re-running `build_report_input` (which iterates all benchmarks
+/// and converts results) for each comparison (P4.1).
+fn filter_report_input(input: &ReportInput, comparison: &Comparison) -> ReportInput {
+    let model_names: HashSet<&str> = comparison.models.iter().map(|s| s.as_str()).collect();
+
+    let filtered_models: Vec<String> = input
+        .models
+        .iter()
+        .filter(|m| model_names.contains(m.as_str()))
+        .cloned()
+        .collect();
+
+    let mut filtered_tests = BTreeMap::new();
+    for (name, td) in &input.tests {
+        let filtered_model_results: BTreeMap<String, BenchmarkResult> = td
+            .model_results
+            .iter()
+            .filter(|(m, _)| model_names.contains(m.as_str()))
+            .map(|(m, r)| (m.clone(), r.clone()))
+            .collect();
+
+        // For KLD, also filter the aggregate pairwise rows to the comparison models.
+        let filtered_aggregate = if name.0 == "kld" && td.aggregate.is_some() {
+            let filtered_kld = crate::benchmarks::kld::filter_kld_by_models(
+                &BenchmarkResult {
+                    scores: BTreeMap::new(),
+                    breakdowns: td
+                        .aggregate
+                        .as_ref()
+                        .and_then(|a| a.breakdowns.get("pairwise_kld"))
+                        .cloned()
+                        .map(|t| BTreeMap::from([("pairwise_kld".to_string(), t)]))
+                        .unwrap_or_default(),
+                    error_classification: BTreeMap::new(),
+                    artifacts: vec![],
+                    diagnostics: vec![],
+                    raw: td
+                        .aggregate
+                        .as_ref()
+                        .map(|a| a.raw.clone())
+                        .unwrap_or_default(),
+                },
+                &model_names,
+            );
+            // Rebuild the aggregate with filtered breakdowns
+            if let Some(agg) = &td.aggregate {
+                Some(crate::shared::TestAggregate {
+                    scores: agg.scores.clone(),
+                    breakdowns: filtered_kld.breakdowns.clone(),
+                    raw: agg.raw.clone(),
+                })
+            } else {
+                None
+            }
+        } else {
+            td.aggregate.clone()
+        };
+
+        filtered_tests.insert(
+            name.clone(),
+            TestReportData {
+                name: name.clone(),
+                display_name: td.display_name.clone(),
+                category: td.category.clone(),
+                model_results: filtered_model_results,
+                aggregate: filtered_aggregate,
+            },
+        );
+    }
+
+    let summary = generate_summary_from_tests(&filtered_tests);
+
+    ReportInput {
+        generated_at: input.generated_at.clone(),
+        models: filtered_models,
+        tests: filtered_tests,
+        summary,
+        raw_results: input.raw_results.clone(),
+    }
+}
+
 /// Generate a comparison report HTML file containing only the specified models,
-/// filtered from the in-memory results.
+/// filtered from a pre-built `ReportInput` (avoids re-building per comparison).
 pub fn generate_comparison_report(
-    all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
+    input: &ReportInput,
     output_dir: &Path,
     filename: &str,
     comparison: &Comparison,
-    post_execute_results: &HashMap<String, BenchmarkResult>,
 ) -> Result<()> {
-    let filtered_models = filter_comparison_models(all_models_results, comparison);
-    let filtered_post = filter_post_execute_results(post_execute_results, comparison);
-    let html = render_report_html(&filtered_models, &filtered_post)?;
+    let filtered_input = filter_report_input(input, comparison);
+    let html = render_report_html(&filtered_input)?;
     let filepath = output_dir.join(filename);
     fs::write(&filepath, html)?;
     println!("Comparison report: {}", filepath.display());
     Ok(())
 }
 
-/// Filter post-execute results to include only models relevant to the comparison.
-fn filter_post_execute_results(
-    post_execute_results: &HashMap<String, BenchmarkResult>,
-    comparison: &Comparison,
-) -> HashMap<String, BenchmarkResult> {
-    let model_names: HashSet<&str> = comparison.models.iter().map(|s| s.as_str()).collect();
-    if model_names.is_empty() {
-        return post_execute_results.clone();
-    }
-
-    post_execute_results
-        .iter()
-        .map(|(bench_name, result)| {
-            // For benchmarks like KLD that have a breakdown table with pairwise scores,
-            // filter the breakdown rows to only include pairs from the comparison.
-            // The KLD-specific logic lives in benchmarks/kld.rs (keeps this filter generic).
-            let filtered_result = if bench_name == "kld" {
-                crate::benchmarks::kld::filter_kld_by_models(result, &model_names)
-            } else {
-                result.clone()
-            };
-            (bench_name.clone(), filtered_result)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared::{BenchmarkCategory, ScoreUnit};
-
-    // ---- filter_comparison_models tests ----
-
-    #[test]
-    fn filter_comparison_models_keeps_selected_models() {
-        let mut all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
-        all_results.insert("model-A".into(), HashMap::new());
-        all_results.insert("model-B".into(), HashMap::new());
-        all_results.insert("model-C".into(), HashMap::new());
-
-        let comparison = Comparison {
-            title: "Top 2".into(),
-            models: vec!["model-A".into(), "model-C".into()],
-        };
-
-        let filtered = filter_comparison_models(&all_results, &comparison);
-        assert_eq!(filtered.len(), 2);
-        assert!(filtered.contains_key("model-A"));
-        assert!(filtered.contains_key("model-C"));
-        assert!(!filtered.contains_key("model-B"));
-    }
-
-    #[test]
-    fn filter_comparison_models_empty_selection_returns_empty() {
-        let mut all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
-        all_results.insert("model-A".into(), HashMap::new());
-        all_results.insert("model-B".into(), HashMap::new());
-
-        let comparison = Comparison {
-            title: "None".into(),
-            models: vec![],
-        };
-
-        let filtered = filter_comparison_models(&all_results, &comparison);
-        assert!(
-            filtered.is_empty(),
-            "empty selection should return no models"
-        );
-    }
-
-    #[test]
-    fn filter_comparison_models_all_models_selected() {
-        let mut all_results: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
-        all_results.insert("model-A".into(), HashMap::new());
-        all_results.insert("model-B".into(), HashMap::new());
-
-        let comparison = Comparison {
-            title: "All".into(),
-            models: vec!["model-A".into(), "model-B".into()],
-        };
-
-        let filtered = filter_comparison_models(&all_results, &comparison);
-        assert_eq!(filtered.len(), 2);
-        assert!(filtered.contains_key("model-A"));
-        assert!(filtered.contains_key("model-B"));
-    }
 
     // ---- build_report_input tests ----
 

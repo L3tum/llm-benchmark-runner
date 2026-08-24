@@ -43,7 +43,7 @@ fn load_truthfulqa_gen(max_items: usize) -> Result<Vec<TruthfulQAGenItem>> {
         .join("llm-benchmark-runner")
         .join("truthfulqa");
     let path = cache_dir.join("truthfulqa_gen.json");
-    let url = "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet";
+    let url = crate::datasets::TRUTHFUL_QA_GEN.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached TruthfulQA-Gen");

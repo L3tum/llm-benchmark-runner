@@ -76,7 +76,6 @@ const DEFAULT_WORDS: &[&str] = &[
     "observer",
     "factory",
     "strategy",
-    "observer",
     "decorator",
     "adapter",
     "proxy",

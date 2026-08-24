@@ -105,7 +105,11 @@ const TABLE_CSV_FILES: &[(&str, &str)] = &[
 ];
 
 /// Download a CSV file from GitHub and import it into the SQLite connection.
-fn download_and_import_csv(conn: &Connection, table_name: &str, csv_filename: &str) -> Result<()> {
+fn download_and_import_csv(
+    conn: &mut Connection,
+    table_name: &str,
+    csv_filename: &str,
+) -> Result<()> {
     let url = format!("{}/{}", CSV_BASE, csv_filename);
     let user_agent = "llm-benchmark-runner/0.1";
 
@@ -116,7 +120,7 @@ fn download_and_import_csv(conn: &Connection, table_name: &str, csv_filename: &s
 }
 
 /// Parse CSV bytes and INSERT rows into the given table (all TEXT columns).
-fn import_csv(conn: &Connection, table_name: &str, csv_bytes: &[u8]) -> Result<()> {
+fn import_csv(conn: &mut Connection, table_name: &str, csv_bytes: &[u8]) -> Result<()> {
     let mut reader = ReaderBuilder::new()
         .has_headers(true)
         .flexible(true)
@@ -142,16 +146,23 @@ fn import_csv(conn: &Connection, table_name: &str, csv_bytes: &[u8]) -> Result<(
     conn.execute_batch(&create_sql)
         .map_err(|e| anyhow::anyhow!("Failed to create table {}: {}", table_name, e))?;
 
-    // Prepare insert statement with positional params
-    let placeholders: Vec<String> = (0..num_cols).map(|_| "?".to_string()).collect();
-    let _insert_sql = format!(
+    let mut row_count = 0;
+    let tx = conn
+        .transaction()
+        .map_err(|e| anyhow::anyhow!("Failed to begin transaction: {}", e))?;
+
+    let insert_sql = format!(
         "INSERT INTO {} VALUES ({})",
         table_name,
-        placeholders.join(", ")
+        (0..num_cols)
+            .map(|_| "?".to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    // We use conn.execute() with literal VALUES per row for maximum compatibility
+    let mut stmt = tx
+        .prepare(&insert_sql)
+        .map_err(|e| anyhow::anyhow!("Failed to prepare statement for {}: {}", table_name, e))?;
 
-    let mut row_count = 0;
     for result in reader.records() {
         let record = result.map_err(|e| {
             anyhow::anyhow!(
@@ -162,25 +173,21 @@ fn import_csv(conn: &Connection, table_name: &str, csv_bytes: &[u8]) -> Result<(
             )
         })?;
 
-        // Escape single quotes and build the VALUES clause
-        let escaped: Vec<String> = record
-            .iter()
-            .map(|s| {
-                let escaped = s.replace('\'', "''");
-                format!("'{}'", escaped)
-            })
-            .collect();
-        let insert_sql_row = format!("INSERT INTO {} VALUES ({})", table_name, escaped.join(", "));
-        conn.execute(&insert_sql_row, []).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to insert row {} into {}: {}",
-                row_count,
-                table_name,
-                e
-            )
-        })?;
+        stmt.execute(rusqlite::params_from_iter(record.iter()))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to insert row {} into {}: {}",
+                    row_count,
+                    table_name,
+                    e
+                )
+            })?;
         row_count += 1;
     }
+
+    drop(stmt);
+    tx.commit()
+        .map_err(|e| anyhow::anyhow!("Failed to commit transaction for {}: {}", table_name, e))?;
 
     println!("    Imported {} rows into {}", row_count, table_name);
     Ok(())
@@ -457,12 +464,12 @@ impl Benchmark for SqlBenchmark {
         let _ = std::fs::remove_file(&db_path);
 
         // Setup database — download CSVs and import them
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .map_err(|e| anyhow::anyhow!("Failed to create SQLite database: {}", e))?;
 
         // Download and import all 7 CSV tables
         for (table_name, csv_file) in TABLE_CSV_FILES {
-            download_and_import_csv(&conn, table_name, csv_file)?;
+            download_and_import_csv(&mut conn, table_name, csv_file)?;
         }
         drop(conn);
 
@@ -943,7 +950,7 @@ mod tests {
         let db_path =
             std::env::temp_dir().join(format!("test_csv_import_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db_path);
-        let conn = Connection::open(&db_path).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
 
         let csv_data = br#"Name,Age,City
 Alice,30,NYC
@@ -951,7 +958,7 @@ Bob,25,LA
 Charlie,35,Chicago
 "#;
 
-        import_csv(&conn, "people", csv_data).unwrap();
+        import_csv(&mut conn, "people", csv_data).unwrap();
 
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM people", [], |r| r.get(0))
@@ -972,14 +979,14 @@ Charlie,35,Chicago
         let db_path =
             std::env::temp_dir().join(format!("test_csv_quote_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db_path);
-        let conn = Connection::open(&db_path).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
 
         let csv_data = br#""Fiscal Year","Sales Amount",Category
 FY2018,1000.50,Bikes
 FY2019,2000.75,Accessories
 "#;
 
-        import_csv(&conn, "sales_data", csv_data).unwrap();
+        import_csv(&mut conn, "sales_data", csv_data).unwrap();
 
         let fy: String = conn
             .query_row(
@@ -999,14 +1006,14 @@ FY2019,2000.75,Accessories
         let db_path =
             std::env::temp_dir().join(format!("test_csv_commas_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db_path);
-        let conn = Connection::open(&db_path).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
 
         let csv_data = br#"Product,Category,Details
 "Mountain-200 Black, 38",Bikes,"Frame, Wheels, Handlebars"
 Mouse,Electronics,"USB, Wireless"
 "#;
 
-        import_csv(&conn, "products", csv_data).unwrap();
+        import_csv(&mut conn, "products", csv_data).unwrap();
 
         let product: String = conn
             .query_row(

@@ -269,7 +269,7 @@ impl Benchmark for MultiPLEBenchmark {
 }
 
 fn parse_config(config: &yaml_serde::Value) -> Result<MultiPLEConfig> {
-    let docker_cfg = config.get("__docker");
+    let docker = crate::config::extract_docker_config(config);
 
     let languages = config
         .get("languages")
@@ -299,10 +299,10 @@ fn parse_config(config: &yaml_serde::Value) -> Result<MultiPLEConfig> {
         .unwrap_or(30)
         .clamp(1, 600) as u64; // cap at 10 minutes
 
-    let eval_image = docker_cfg
-        .and_then(|docker| docker.get("images"))
-        .and_then(|images| images.get("multipl_e_eval"))
-        .and_then(|v| v.as_str())
+    let eval_image = docker
+        .images
+        .get("multipl_e_eval")
+        .map(|s| s.as_str())
         .unwrap_or(MULTIPLE_DEFAULT_IMAGE)
         .to_string();
 
@@ -383,7 +383,7 @@ fn download_language_dataset(lang: &str, config_name: &str) -> Result<Vec<MultiP
     let client = reqwest::blocking::Client::builder().build()?;
 
     let url = reqwest::Url::parse_with_params(
-        "https://datasets-server.huggingface.co/rows",
+        crate::datasets::HF_DATASETS_API,
         &[
             ("dataset", MULTIPLE_DATASET),
             ("config", config_name),
@@ -517,118 +517,6 @@ fn extract_code(response: &str) -> String {
     }
 
     trimmed.to_string()
-}
-
-/// Evaluate a single instance via Docker.
-/// Kept for debugging single-instance evaluation; batch evaluation uses `evaluate_batch_in_docker()`.
-#[allow(dead_code)]
-fn evaluate_in_docker(
-    instance: &MultiPLEInstance,
-    generated_code: &str,
-    cfg: &MultiPLEConfig,
-) -> Result<bool> {
-    // Validate generated code size to prevent disk exhaustion in the container
-    const MAX_CODE_SIZE: usize = 64 * 1024; // 64KB
-    if generated_code.len() > MAX_CODE_SIZE {
-        return Err(anyhow::anyhow!(
-            "Generated code exceeds maximum size ({}/{} bytes)",
-            generated_code.len(),
-            MAX_CODE_SIZE
-        ));
-    }
-
-    // Create a temporary directory that auto-cleans when dropped
-    let run_dir = tempfile::tempdir_in(
-        dirs::cache_dir()
-            .unwrap_or_default()
-            .join("llm-benchmark-runner")
-            .join("multipl_e_runs"),
-    )
-    .context("failed to create temp dir for MultiPL-E evaluation")?;
-
-    // Build the complete program: prompt + generated code + tests
-    // For Python, replace the `pass` keyword with the generated code.
-    // The MultiPL-E dataset fields already contain language-specific wrappers:
-    // - prompt: imports + class/method signature + opening braces
-    // - test: test assertions + closing braces
-    // - generated_code: the model's function body (goes between them)
-    let program = if instance.language == "py" {
-        format!(
-            "{}{}",
-            replace_python_pass(&instance.prompt, generated_code),
-            instance.test
-        )
-    } else {
-        // For other languages, concatenate prompt + code + tests.
-        // The container's language-specific evaluator handles compilation
-        // and execution (javac, g++, rustc, etc.).
-        format!("{}{}{}", instance.prompt, generated_code, instance.test)
-    };
-
-    // Write the program to a file for the container evaluator
-    fs::write(run_dir.path().join("program"), &program)?;
-
-    // Write a Python evaluation wrapper that calls the container's built-in
-    // language-specific evaluators from containerized_eval.py
-    let eval_script = r#"
-import json
-import sys
-from containerized_eval import eval_string_script
-
-program = open("/work/program").read()
-language = sys.argv[1]
-
-try:
-    result = eval_string_script(language, program)
-except Exception as e:
-    print(json.dumps({"passed": False, "error": str(e)}))
-    sys.exit(1)
-
-print(json.dumps({"passed": result["status"] == "OK"}))
-"#;
-    fs::write(run_dir.path().join("eval.py"), eval_script)?;
-
-    // Run evaluation in Docker using the container's Python evaluator
-    let mut docker = DockerRunConfig::new(
-        &cfg.eval_image,
-        vec![
-            "python3".to_string(),
-            "/work/eval.py".to_string(),
-            instance.language.clone(),
-        ],
-        cfg.timeout_secs,
-    );
-    docker
-        .mounts
-        .push(DockerMount::readwrite(run_dir.path(), "/work"));
-    docker.workdir = Some("/work".to_string());
-    docker.network_none = true;
-    docker.read_only_root = true;
-    docker.name_prefix = "llm-benchmark-runner-multipl-e".to_string();
-
-    let output = DockerRunner::run(&docker)
-        .with_context(|| format!("Docker evaluation failed for task {}", instance.task_id))?;
-
-    if output.success() {
-        // Parse JSON result: {"passed": true/false, ...}
-        let stdout = output.stdout.trim();
-        if let Ok(result) = serde_json::from_str::<serde_json::Value>(stdout) {
-            Ok(result
-                .get("passed")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false))
-        } else {
-            // If we can't parse, the evaluation likely failed
-            println!(
-                "  MultiPL-E: unexpected eval output for {}: {}",
-                instance.task_id, stdout
-            );
-            Ok(false)
-        }
-    } else {
-        // Container exited with error or timed out
-        Ok(false)
-    }
 }
 
 /// Evaluate multiple instances of the same language in a single Docker container call.

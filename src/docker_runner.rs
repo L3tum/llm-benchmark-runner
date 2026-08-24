@@ -12,7 +12,6 @@ pub struct DockerMount {
 }
 
 impl DockerMount {
-    #[allow(dead_code)] // reserved for mount configuration
     pub fn readonly(source: impl Into<PathBuf>, target: impl Into<String>) -> Self {
         Self {
             source: source.into(),
@@ -28,16 +27,6 @@ impl DockerMount {
             target: target.into(),
             readonly: false,
             map_host_repo_path: true,
-        }
-    }
-
-    #[allow(dead_code)] // reserved for direct mount configuration
-    pub fn direct_readwrite(source: impl Into<PathBuf>, target: impl Into<String>) -> Self {
-        Self {
-            source: source.into(),
-            target: target.into(),
-            readonly: false,
-            map_host_repo_path: false,
         }
     }
 
@@ -231,6 +220,14 @@ impl DockerRunner {
     /// The `command` is passed to `sh -c`. Commands containing the string
     /// "docker" are rejected to prevent Docker-in-Docker / container-escape
     /// attempts. The caller must also enforce length limits (max 4 KB).
+    ///
+    /// **The denylist is best-effort, not a security boundary.** It blocks
+    /// obvious token matches but is trivially bypassed (e.g. base64-decoded
+    /// payloads, absolute paths, `python -c`). The load-bearing protections
+    /// are the sandbox defaults in [`DockerRunConfig`] (network-none,
+    /// cap-drop=ALL, no-new-privileges, read-only root) and the Docker socket
+    /// being mounted **read-only**. Never rely on this denylist alone; keep
+    /// the socket out of agent containers entirely where possible.
     pub fn exec(container: &str, command: &str) -> Result<String> {
         const MAX_CMD_LEN: usize = 4 * 1024;
         if command.len() > MAX_CMD_LEN {

@@ -154,7 +154,7 @@ fn load_apps_dataset(config: &AppsConfig) -> Result<Vec<AppsInstance>> {
 
     loop {
         let url = reqwest::Url::parse_with_params(
-            "https://datasets-server.huggingface.co/rows",
+            crate::datasets::HF_DATASETS_API,
             &[
                 ("dataset", APPS_HF_DATASET),
                 ("config", "default"),

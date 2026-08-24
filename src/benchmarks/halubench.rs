@@ -48,7 +48,7 @@ fn load_halubench_dataset(max_items: usize) -> Result<Vec<HalUBenchItem>> {
         .join("llm-benchmark-runner")
         .join("halubench");
     let path = cache_dir.join("halubench.json");
-    let url = "https://huggingface.co/datasets/PatronusAI/HaluBench/resolve/main/data/test-00000-of-00001.parquet";
+    let url = crate::datasets::HALUBENCH.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;

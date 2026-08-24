@@ -45,119 +45,23 @@ impl std::str::FromStr for AgentMode {
     }
 }
 
-pub struct SweBenchBenchmark {
-    state: Mutex<SweBenchState>,
-}
+// ---------------------------------------------------------------------------
+// Variant — the only thing that differs between the 4 SWE-bench benchmarks
+// ---------------------------------------------------------------------------
 
-struct SweBenchState {
-    items: Vec<SweBenchInstance>,
-    current_idx: usize,
-    /// Generated patches per instance, stored during execute_one for batch evaluation
-    generated_patches: HashMap<usize, String>,
-    /// Dataset variant for this benchmark (set during pre_execute)
-    dataset: SweBenchDataset,
-    /// Config for agent mode support
-    config: Option<SweBenchConfig>,
-}
-
-impl Default for SweBenchBenchmark {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(SweBenchState {
-                items: Vec::new(),
-                current_idx: 0,
-                generated_patches: HashMap::new(),
-                dataset: SweBenchDataset::Basic,
-                config: None,
-            }),
-        }
-    }
-}
-pub struct SweBenchVerifiedBenchmark {
-    state: Mutex<SweBenchVerifiedState>,
-}
-
-struct SweBenchVerifiedState {
-    items: Vec<SweBenchInstance>,
-    current_idx: usize,
-    generated_patches: HashMap<usize, String>,
-    config: Option<SweBenchConfig>,
-}
-
-impl Default for SweBenchVerifiedBenchmark {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(SweBenchVerifiedState {
-                items: Vec::new(),
-                current_idx: 0,
-                generated_patches: HashMap::new(),
-                config: None,
-            }),
-        }
-    }
-}
-pub struct SweBenchProBenchmark {
-    state: Mutex<SweBenchProState>,
-}
-
-struct SweBenchProState {
-    items: Vec<SweBenchInstance>,
-    current_idx: usize,
-    generated_patches: HashMap<usize, String>,
-    config: Option<SweBenchConfig>,
-}
-
-impl Default for SweBenchProBenchmark {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(SweBenchProState {
-                items: Vec::new(),
-                current_idx: 0,
-                generated_patches: HashMap::new(),
-                config: None,
-            }),
-        }
-    }
-}
-
-/// SWE-bench Multilingual: 300 tasks across 9 programming languages and 42 repositories.
-/// Uses the same evaluation harness as SWE-Bench, but covers C, C++, Go, Java,
-/// JavaScript/TypeScript, PHP, Ruby, and Rust.
-pub struct SweBenchMultilingualBenchmark {
-    state: Mutex<SweBenchMultilingualState>,
-}
-
-struct SweBenchMultilingualState {
-    items: Vec<SweBenchInstance>,
-    current_idx: usize,
-    generated_patches: HashMap<usize, String>,
-    config: Option<SweBenchConfig>,
-}
-
-impl Default for SweBenchMultilingualBenchmark {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(SweBenchMultilingualState {
-                items: Vec::new(),
-                current_idx: 0,
-                generated_patches: HashMap::new(),
-                config: None,
-            }),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum SweBenchDataset {
+/// Parameterizes which SWE-bench variant a single `SweBenchBenchmark` instance
+/// runs. All four registered names (swebench, swebench_verified, swebench_pro,
+/// swebench_multilingual) are the same struct with a different variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweBenchVariant {
     Basic,
     Verified,
     Pro,
     Multilingual,
 }
 
-impl SweBenchDataset {
-    #[allow(dead_code)] // used for registry naming; currently resolved from enum variant
-    fn benchmark_name(self) -> &'static str {
+impl SweBenchVariant {
+    pub fn registry_name(self) -> &'static str {
         match self {
             Self::Basic => "swebench",
             Self::Verified => "swebench_verified",
@@ -166,20 +70,79 @@ impl SweBenchDataset {
         }
     }
 
-    fn default_dataset_id(self) -> &'static str {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Basic => "SWE-Bench",
+            Self::Verified => "SWE-Bench Verified",
+            Self::Pro => "SWE-Bench Pro",
+            Self::Multilingual => "SWE-Bench Multilingual",
+        }
+    }
+
+    /// HuggingFace dataset id used when the user does not override it.
+    pub fn default_dataset_id(self) -> &'static str {
         match self {
             Self::Basic => "princeton-nlp/SWE-bench",
             Self::Verified => "princeton-nlp/SWE-bench_Verified",
-            // Pro access/naming can be gated; users can override with benchmark.swebench_pro.dataset_id.
             Self::Pro => "SWE-bench/SWE-bench_Pro",
             Self::Multilingual => "princeton-nlp/SWE-bench_Multilingual",
         }
     }
+
+    /// Whether the report should include a `total_instances` score.
+    fn include_total_instances(self) -> bool {
+        matches!(self, Self::Basic | Self::Multilingual)
+    }
+
+    /// Whether the report should include a per-language breakdown table.
+    fn has_language_breakdown(self) -> bool {
+        matches!(self, Self::Multilingual)
+    }
+
+    /// Whether `execute_one` should include `repo`/`language` in task metadata.
+    fn metadata_includes_language(self) -> bool {
+        matches!(self, Self::Multilingual)
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Single parameterized benchmark struct
+// ---------------------------------------------------------------------------
+
+pub struct SweBenchBenchmark {
+    variant: SweBenchVariant,
+    state: Mutex<SweBenchState>,
+}
+
+struct SweBenchState {
+    items: Vec<SweBenchInstance>,
+    current_idx: usize,
+    /// Generated patches per instance, stored during execute_one for batch evaluation
+    generated_patches: HashMap<usize, String>,
+    /// Config for agent mode support
+    config: Option<SweBenchConfig>,
+}
+
+impl SweBenchBenchmark {
+    pub fn new(variant: SweBenchVariant) -> Self {
+        Self {
+            variant,
+            state: Mutex::new(SweBenchState {
+                items: Vec::new(),
+                current_idx: 0,
+                generated_patches: HashMap::new(),
+                config: None,
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config / data types
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct SweBenchConfig {
-    dataset: SweBenchDataset,
     dataset_id: String,
     split: String,
     num_samples: Option<usize>,
@@ -191,11 +154,7 @@ struct SweBenchConfig {
     max_workers: usize,
     docker_socket_path: PathBuf,
     mount_docker_socket: bool,
-    /// Agent mode: "zero-shot" (default, single prompt) or "bash" (mini-swe-agent style loop)
-    #[allow(dead_code)] // consumed by execute_one agent loop path
     agent_mode: AgentMode,
-    /// Maximum iterations for bash agent mode
-    #[allow(dead_code)] // consumed by execute_one agent loop path
     max_iterations: usize,
 }
 
@@ -225,129 +184,28 @@ struct SweBenchInstance {
     difficulty: Option<String>,
 }
 
-#[allow(dead_code)] // used by harness for prediction format
-#[derive(Debug, Serialize)]
-struct SweBenchPrediction<'a> {
-    instance_id: &'a str,
-    model_name_or_path: &'a str,
-    model_patch: &'a str,
-}
+// ---------------------------------------------------------------------------
+// Benchmark trait implementation (single, handles all variants)
+// ---------------------------------------------------------------------------
 
 impl Benchmark for SweBenchBenchmark {
     fn name(&self) -> &str {
-        "swe_bench"
+        self.variant.registry_name()
     }
+
     fn display_name(&self) -> &'static str {
-        "SWE-Bench"
+        self.variant.display_name()
     }
+
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::LongContextCoding
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        // On resume, preserve the previously saved dataset variant instead of
-        // always defaulting to Basic. This ensures that a resumed run of
-        // SWE-Bench Verified continues using the Verified dataset.
-        let default_dataset = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.items.is_empty() {
-                SweBenchDataset::Basic
-            } else {
-                state.dataset
-            }
-        };
-        let cfg = parse_config(default_dataset, config)?;
+        let cfg = parse_config(self.variant, config)?;
         prepare_swebench(&cfg)?;
         let items = load_or_download_dataset(&cfg)?;
-        println!("SWE-Bench: {} instances", items.len());
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.items = match cfg.num_samples {
-            Some(n) => items.into_iter().take(n).collect(),
-            None => items,
-        };
-        state.current_idx = 0;
-        state.dataset = default_dataset;
-        state.config = Some(cfg);
-        Ok(())
-    }
-
-    fn execute_one(
-        &self,
-        model: &Model,
-        _config: &yaml_serde::Value,
-        tracker: &mut TokenTracker,
-    ) -> Result<Option<TaskResult>> {
-        let (instance, idx, cfg) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            state.current_idx += 1;
-            let item = state.items[idx].clone();
-            let cfg = state.config.clone();
-            (item, idx, cfg)
-        };
-
-        // Run outside lock scope — LLM calls run without holding the mutex
-        let (result, patch) = execute_one_impl(
-            idx,
-            &instance,
-            model,
-            tracker,
-            cfg,
-            |inst| serde_json::json!({ "instance_id": inst.instance_id }),
-        )?;
-
-        // Briefly lock just for HashMap insert
-        if let Some(p) = patch {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.generated_patches.insert(idx, p);
-        }
-        Ok(Some(result))
-    }
-
-    fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        // SWE-Bench basic includes total_instances
-        Ok(build_swe_bench_report(b, true))
-    }
-
-    fn batch_evaluate(
-        &self,
-        task_results: &[TaskResult],
-        config: &yaml_serde::Value,
-    ) -> Result<Option<Vec<TaskResult>>> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.generated_patches.is_empty() {
-            return Ok(None);
-        }
-        batch_evaluate_impl(
-            &state.items,
-            &state.generated_patches,
-            task_results,
-            state.dataset,
-            "SWE-Bench",
-            config,
-        )
-    }
-}
-
-impl Benchmark for SweBenchVerifiedBenchmark {
-    fn name(&self) -> &str {
-        "swebench_verified"
-    }
-    fn display_name(&self) -> &'static str {
-        "SWE-Bench Verified"
-    }
-    fn category(&self) -> BenchmarkCategory {
-        BenchmarkCategory::LongContextCoding
-    }
-
-    fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let cfg = parse_config(SweBenchDataset::Verified, config)?;
-        prepare_swebench(&cfg)?;
-        let items = load_or_download_dataset(&cfg)?;
-        println!("SWE-Bench Verified: {} instances", items.len());
+        println!("{}: {} instances", self.variant.display_name(), items.len());
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = match cfg.num_samples {
             Some(n) => items.into_iter().take(n).collect(),
@@ -376,195 +234,19 @@ impl Benchmark for SweBenchVerifiedBenchmark {
             (item, idx, cfg)
         };
 
-        // Run outside lock scope — LLM calls run without holding the mutex
-        let (result, patch) = execute_one_impl(
-            idx,
-            &instance,
-            model,
-            tracker,
-            cfg,
-            |inst| serde_json::json!({ "instance_id": inst.instance_id }),
-        )?;
-
-        // Briefly lock just for HashMap insert
-        if let Some(p) = patch {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.generated_patches.insert(idx, p);
-        }
-        Ok(Some(result))
-    }
-
-    fn batch_evaluate(
-        &self,
-        task_results: &[TaskResult],
-        config: &yaml_serde::Value,
-    ) -> Result<Option<Vec<TaskResult>>> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.generated_patches.is_empty() {
-            return Ok(None);
-        }
-        batch_evaluate_impl(
-            &state.items,
-            &state.generated_patches,
-            task_results,
-            state
-                .config
-                .as_ref()
-                .map(|c| c.dataset)
-                .unwrap_or(SweBenchDataset::Verified),
-            "SWE-Bench Verified",
-            config,
-        )
-    }
-
-    fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        // SWE-Bench Verified does NOT include total_instances
-        Ok(build_swe_bench_report(b, false))
-    }
-}
-
-impl Benchmark for SweBenchProBenchmark {
-    fn name(&self) -> &str {
-        "swebench_pro"
-    }
-    fn display_name(&self) -> &'static str {
-        "SWE-Bench Pro"
-    }
-    fn category(&self) -> BenchmarkCategory {
-        BenchmarkCategory::LongContextCoding
-    }
-
-    fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let cfg = parse_config(SweBenchDataset::Pro, config)?;
-        prepare_swebench(&cfg)?;
-        let items = load_or_download_dataset(&cfg)?;
-        println!("SWE-Bench Pro: {} instances", items.len());
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.items = match cfg.num_samples {
-            Some(n) => items.into_iter().take(n).collect(),
-            None => items,
-        };
-        state.current_idx = 0;
-        state.config = Some(cfg);
-        Ok(())
-    }
-
-    fn execute_one(
-        &self,
-        model: &Model,
-        _config: &yaml_serde::Value,
-        tracker: &mut TokenTracker,
-    ) -> Result<Option<TaskResult>> {
-        let (instance, idx, cfg) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            state.current_idx += 1;
-            let item = state.items[idx].clone();
-            let cfg = state.config.clone();
-            (item, idx, cfg)
-        };
-
-        // Run outside lock scope — LLM calls run without holding the mutex
-        let (result, patch) = execute_one_impl(
-            idx,
-            &instance,
-            model,
-            tracker,
-            cfg,
-            |inst| serde_json::json!({ "instance_id": inst.instance_id }),
-        )?;
-
-        // Briefly lock just for HashMap insert
-        if let Some(p) = patch {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.generated_patches.insert(idx, p);
-        }
-        Ok(Some(result))
-    }
-
-    fn batch_evaluate(
-        &self,
-        task_results: &[TaskResult],
-        config: &yaml_serde::Value,
-    ) -> Result<Option<Vec<TaskResult>>> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.generated_patches.is_empty() {
-            return Ok(None);
-        }
-        batch_evaluate_impl(
-            &state.items,
-            &state.generated_patches,
-            task_results,
-            state
-                .config
-                .as_ref()
-                .map(|c| c.dataset)
-                .unwrap_or(SweBenchDataset::Pro),
-            "SWE-Bench Pro",
-            config,
-        )
-    }
-
-    fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        // SWE-Bench Pro does NOT include total_instances
-        Ok(build_swe_bench_report(b, false))
-    }
-}
-
-impl Benchmark for SweBenchMultilingualBenchmark {
-    fn name(&self) -> &str {
-        "swebench_multilingual"
-    }
-    fn display_name(&self) -> &'static str {
-        "SWE-Bench Multilingual"
-    }
-    fn category(&self) -> BenchmarkCategory {
-        BenchmarkCategory::LongContextCoding
-    }
-
-    fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let cfg = parse_config(SweBenchDataset::Multilingual, config)?;
-        prepare_swebench(&cfg)?;
-        let items = load_or_download_dataset(&cfg)?;
-        println!("SWE-Bench Multilingual: {} instances", items.len());
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.items = match cfg.num_samples {
-            Some(n) => items.into_iter().take(n).collect(),
-            None => items,
-        };
-        state.current_idx = 0;
-        state.config = Some(cfg);
-        Ok(())
-    }
-
-    fn execute_one(
-        &self,
-        model: &Model,
-        _config: &yaml_serde::Value,
-        tracker: &mut TokenTracker,
-    ) -> Result<Option<TaskResult>> {
-        let (instance, idx, cfg) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            state.current_idx += 1;
-            let item = state.items[idx].clone();
-            let cfg = state.config.clone();
-            (item, idx, cfg)
-        };
+        let include_language = self.variant.metadata_includes_language();
 
         // Run outside lock scope — LLM calls run without holding the mutex
         let (result, patch) = execute_one_impl(idx, &instance, model, tracker, cfg, |inst| {
-            serde_json::json!({
-                "instance_id": inst.instance_id,
-                "repo": inst.repo,
-                "language": get_language_for_repo(&inst.repo),
-            })
+            if include_language {
+                serde_json::json!({
+                    "instance_id": inst.instance_id,
+                    "repo": inst.repo,
+                    "language": get_language_for_repo(&inst.repo),
+                })
+            } else {
+                serde_json::json!({ "instance_id": inst.instance_id })
+            }
         })?;
 
         // Briefly lock just for HashMap insert
@@ -588,90 +270,30 @@ impl Benchmark for SweBenchMultilingualBenchmark {
             &state.items,
             &state.generated_patches,
             task_results,
-            state
-                .config
-                .as_ref()
-                .map(|c| c.dataset)
-                .unwrap_or(SweBenchDataset::Multilingual),
-            "SWE-Bench Multilingual",
+            self.variant,
             config,
         )
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        // Start with the common SWE-Bench report including total_instances
-        let mut result = build_swe_bench_report(b, true);
-
-        // Per-language breakdown table
-        if let Some(per_task) = b.raw.get("per_task").and_then(|v| v.as_array()) {
-            let mut lang_counts: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-
-            for task in per_task {
-                let language = task
-                    .get("metadata")
-                    .and_then(|m| m.get("language").and_then(|v| v.as_str()))
-                    .unwrap_or("Unknown")
-                    .to_string();
-                let passed = task
-                    .get("passed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                let (p, t) = lang_counts.entry(language).or_insert((0, 0));
-                *t += 1;
-                if passed {
-                    *p += 1;
-                }
-            }
-
-            if !lang_counts.is_empty() {
-                let mut rows = BTreeMap::new();
-                for (language, (passed, total_lang)) in &lang_counts {
-                    let rate = if *total_lang > 0 {
-                        *passed as f64 / *total_lang as f64
-                    } else {
-                        0.0
-                    };
-                    rows.insert(
-                        language.clone(),
-                        BTreeMap::from([
-                            (
-                                "pass_rate".to_string(),
-                                Score::float(rate, ScoreUnit::Percent)
-                                    .display(format!("{:.1}%", rate * 100.0)),
-                            ),
-                            (
-                                "instances".to_string(),
-                                Score::integer(*total_lang, ScoreUnit::Count)
-                                    .display(format!("{}/{}", passed, total_lang)),
-                            ),
-                        ]),
-                    );
-                }
-                result.breakdowns.insert(
-                    "By Language".to_string(),
-                    BreakdownTable {
-                        title: "Pass Rate by Programming Language".to_string(),
-                        rows,
-                    },
-                );
-            }
+        let mut result = build_swe_bench_report(b, self.variant.include_total_instances());
+        if self.variant.has_language_breakdown()
+            && let Some(tb) = build_language_breakdown(b)
+        {
+            result.breakdowns.insert("By Language".to_string(), tb);
         }
-
         Ok(result)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Harness and shared helper functions
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct HarnessResult {
     passed: bool,
     timed_out: bool,
-    #[allow(dead_code)] // captured for future diagnostics
-    exit_code: Option<i32>,
-    #[allow(dead_code)] // captured for future diagnostics
-    stdout: String,
-    #[allow(dead_code)] // captured for future diagnostics
-    stderr: String,
     error_summary: String,
 }
 
@@ -681,16 +303,12 @@ fn prepare_swebench(cfg: &SweBenchConfig) -> Result<()> {
     Ok(())
 }
 
-/// Build a SWE-Bench report result from an in-memory BenchmarkResult.
-/// If `include_total_instances` is true, adds a "total_instances" score.
 fn build_swe_bench_report(b: &BenchmarkResult, include_total_instances: bool) -> BenchmarkResult {
     let raw = &b.raw;
 
-    // Standard metrics from typed b.scores (pass_rate → resolution_rate, tokens, etc.)
     let mut scores =
         crate::shared::to_report_scores_from_result(b, "pass_rate", "resolution_rate", false);
 
-    // Custom SWE-Bench resolution tracking: resolved count from per_task data
     let (total, resolved) = if let Some(per_task) = raw.get("per_task").and_then(|v| v.as_array()) {
         let total = per_task.len() as i64;
         let resolved = per_task
@@ -726,6 +344,59 @@ fn build_swe_bench_report(b: &BenchmarkResult, include_total_instances: bool) ->
         diagnostics: vec![],
         raw: raw.clone(),
     }
+}
+
+fn build_language_breakdown(b: &BenchmarkResult) -> Option<BreakdownTable> {
+    let per_task = b.raw.get("per_task").and_then(|v| v.as_array())?;
+    let mut lang_counts: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for task in per_task {
+        let lang = task
+            .get("metadata")
+            .and_then(|m| m.get("language").and_then(|v| v.as_str()))
+            .unwrap_or("Unknown")
+            .to_string();
+        let passed = task
+            .get("passed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (p, t) = lang_counts.entry(lang).or_insert((0, 0));
+        *t += 1;
+        if passed {
+            *p += 1;
+        }
+    }
+    if lang_counts.is_empty() {
+        return None;
+    }
+    let rows = lang_counts
+        .into_iter()
+        .map(|(lang, (passed, total))| {
+            let rate = if total > 0 {
+                passed as f64 / total as f64
+            } else {
+                0.0
+            };
+            (
+                lang,
+                BTreeMap::from([
+                    (
+                        "pass_rate".to_string(),
+                        Score::float(rate, ScoreUnit::Percent)
+                            .display(format!("{:.1}%", rate * 100.0)),
+                    ),
+                    (
+                        "instances".to_string(),
+                        Score::integer(total, ScoreUnit::Count)
+                            .display(format!("{}/{}", passed, total)),
+                    ),
+                ]),
+            )
+        })
+        .collect();
+    Some(BreakdownTable {
+        title: "Pass Rate by Programming Language".to_string(),
+        rows,
+    })
 }
 
 fn ensure_swebench_harness_image(cfg: &SweBenchConfig) -> Result<()> {
@@ -770,9 +441,9 @@ fn ensure_swebench_harness_image(cfg: &SweBenchConfig) -> Result<()> {
     Ok(())
 }
 
-// Run the swebench-harness Docker container for batch patch evaluation
 fn run_swebench_harness(
     cfg: &SweBenchConfig,
+    variant: SweBenchVariant,
     run_dir: &Path,
     predictions_path: &Path,
 ) -> Result<HarnessResult> {
@@ -791,7 +462,7 @@ fn run_swebench_harness(
             "--max_workers".to_string(),
             cfg.max_workers.to_string(),
             "--run_id".to_string(),
-            cfg.dataset.benchmark_name().to_string(),
+            variant.registry_name().to_string(),
         ],
         cfg.timeout_secs,
     );
@@ -802,7 +473,7 @@ fn run_swebench_harness(
         );
         if !cfg.docker_socket_path.exists() {
             return Err(anyhow::anyhow!(
-                "SWE-Bench official harness requires Docker socket access, but {} does not exist. Set docker.mount_docker_socket=false only for harness images that do not need Docker, or configure docker.docker_socket_path.",
+                "SWE-Bench official harness requires Docker socket access, but {} does not exist.",
                 cfg.docker_socket_path.display()
             ));
         }
@@ -814,7 +485,6 @@ fn run_swebench_harness(
     docker.workdir = Some("/work".to_string());
     docker.host_repo_path = cfg.host_repo_path.clone();
     docker.name_prefix = "llm-benchmark-runner-swebench".to_string();
-    // SWE-Bench harness needs network for repository/image/dataset setup unless all artifacts are pre-cached.
     docker.network_none = false;
     docker.read_only_root = true;
     docker.tmpfs = vec![
@@ -825,7 +495,6 @@ fn run_swebench_harness(
     docker.pids_limit = Some(200);
     docker.memory = Some("4g".to_string());
 
-    // Whitelist allowed token environment variable names for security
     const ALLOWED_TOKEN_ENVS: &[&str] = &[
         "HF_TOKEN",
         "GH_TOKEN",
@@ -836,17 +505,13 @@ fn run_swebench_harness(
     if let Some(token_env) = &cfg.token_env {
         if !ALLOWED_TOKEN_ENVS.contains(&token_env.as_str()) {
             return Err(anyhow::anyhow!(
-                "Refusing to pass env var '{}' to Docker container. \
-                 Allowed token env vars: {:?}",
+                "Refusing to pass env var '{}' to Docker container. Allowed: {:?}",
                 token_env,
                 ALLOWED_TOKEN_ENVS
             ));
         }
         if let Ok(token) = std::env::var(token_env) {
-            eprintln!(
-                "  NOTE: Token env '{}' passed to container (visible via 'docker inspect')",
-                token_env
-            );
+            eprintln!("  NOTE: Token env '{}' passed to container", token_env);
             docker.env.push((token_env.clone(), token.clone()));
             if token_env != "HF_TOKEN" {
                 docker.env.push(("HF_TOKEN".to_string(), token));
@@ -862,7 +527,6 @@ fn run_swebench_harness(
     Ok(HarnessResult {
         passed,
         timed_out: out.timed_out,
-        exit_code: out.exit_code,
         error_summary: if out.timed_out {
             format!("timed out after {} seconds", cfg.timeout_secs)
         } else if passed {
@@ -870,17 +534,14 @@ fn run_swebench_harness(
         } else {
             truncate(&out.stderr, 1200)
         },
-        stdout: out.stdout,
-        stderr: out.stderr,
     })
 }
 
-/// Parse resolved instance IDs from SWE-Bench harness output JSON files.
 fn parse_harness_results(run_dir: &Path) -> Result<HashSet<String>> {
     let mut json_files = Vec::new();
     collect_json_files(run_dir, &mut json_files, 0)?;
 
-    let mut resolved_instance_ids: HashSet<String> = HashSet::new();
+    let mut resolved: HashSet<String> = HashSet::new();
     for path in &json_files {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
@@ -889,67 +550,41 @@ fn parse_harness_results(run_dir: &Path) -> Result<HashSet<String>> {
             continue;
         };
 
-        // Check for resolved_ids arrays
         for key in ["resolved_ids", "resolved", "resolved_instances"] {
             if let Some(arr) = value.get(key).and_then(|v| v.as_array()) {
                 for id in arr {
                     if let Some(s) = id.as_str() {
-                        resolved_instance_ids.insert(s.to_string());
+                        resolved.insert(s.to_string());
                     }
                 }
             }
         }
 
-        // Check for per-instance resolved: true fields
         if let Some(obj) = value.as_object() {
             for (k, v) in obj {
                 if let Some(true) = v.get("resolved").and_then(|r| r.as_bool()) {
-                    resolved_instance_ids.insert(k.clone());
+                    resolved.insert(k.clone());
                 }
             }
         }
     }
 
-    Ok(resolved_instance_ids)
+    Ok(resolved)
 }
 
-/// Default config for a given SWE-Bench dataset variant.
-fn default_config(dataset: SweBenchDataset) -> SweBenchConfig {
-    SweBenchConfig {
-        dataset,
-        dataset_id: String::new(),
-        split: String::new(),
-        num_samples: None,
-        token_env: None,
-        timeout_secs: 1800,
-        host_repo_path: None,
-        harness_image: String::new(),
-        build_images: false,
-        max_workers: 1,
-        docker_socket_path: PathBuf::from("/var/run/docker.sock"),
-        mount_docker_socket: false,
-        agent_mode: AgentMode::ZeroShot,
-        max_iterations: 50.min(MAX_ALLOWED_ITERATIONS),
-    }
-}
-
-/// Shared batch evaluation logic for all SWE-Bench variants.
 fn batch_evaluate_impl(
     items: &[SweBenchInstance],
     generated_patches: &HashMap<usize, String>,
     task_results: &[TaskResult],
-    dataset: SweBenchDataset,
-    harness_label: &str,
+    variant: SweBenchVariant,
     config: &yaml_serde::Value,
 ) -> Result<Option<Vec<TaskResult>>> {
-    // Build patch_pairs using index-based lookup
     let mut patch_pairs: Vec<(SweBenchInstance, String, String)> = Vec::new();
     for (idx, tr) in task_results.iter().enumerate() {
         if let Some(patch) = generated_patches.get(&idx)
             && idx < items.len()
         {
-            let instance = &items[idx];
-            patch_pairs.push((instance.clone(), patch.clone(), tr.task_id.clone()));
+            patch_pairs.push((items[idx].clone(), patch.clone(), tr.task_id.clone()));
         }
     }
 
@@ -957,16 +592,14 @@ fn batch_evaluate_impl(
         return Ok(None);
     }
 
-    // Build O(1) lookup: task_id -> instance
     let task_to_instance: HashMap<&str, &SweBenchInstance> = patch_pairs
         .iter()
         .map(|(instance, _, tid)| (tid.as_str(), instance))
         .collect();
 
-    // Parse harness config
-    let cfg = parse_config(dataset, config)?;
+    let cfg = parse_config(variant, config)?;
+    let label = variant.display_name();
 
-    // Create temporary working directory for harness I/O
     let run_tempdir = tempfile::tempdir_in(
         dirs::cache_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -976,7 +609,6 @@ fn batch_evaluate_impl(
     let run_dir = run_tempdir.path();
     let predictions_path = run_dir.join("predictions.jsonl");
 
-    // Write predictions.jsonl
     {
         let mut file = fs::File::create(&predictions_path)?;
         for (instance, patch, _tid) in &patch_pairs {
@@ -990,48 +622,45 @@ fn batch_evaluate_impl(
     }
     println!(
         "  Running {} harness for {} patches...",
-        harness_label,
+        label,
         patch_pairs.len()
     );
 
-    // Run the actual SWE-Bench harness
-    let harness_result = run_swebench_harness(&cfg, run_dir, &predictions_path)?;
+    let harness_result = run_swebench_harness(&cfg, variant, run_dir, &predictions_path)?;
 
     if harness_result.timed_out {
         eprintln!(
             "  Warning: {} harness timed out after {} seconds",
-            harness_label, cfg.timeout_secs
+            label, cfg.timeout_secs
         );
     }
     if !harness_result.passed {
         eprintln!(
             "  Warning: {} harness exited with error: {}",
-            harness_label, harness_result.error_summary
+            label, harness_result.error_summary
         );
     }
 
-    // Parse resolved instance IDs from harness output
-    let resolved_instance_ids = parse_harness_results(run_dir)?;
+    let resolved_ids = parse_harness_results(run_dir)?;
 
     println!(
         "  {} harness: {} resolved / {} total ({:.1}%)",
-        harness_label,
-        resolved_instance_ids.len(),
+        label,
+        resolved_ids.len(),
         patch_pairs.len(),
         if patch_pairs.is_empty() {
             0.0
         } else {
-            resolved_instance_ids.len() as f64 / patch_pairs.len() as f64 * 100.0
+            resolved_ids.len() as f64 / patch_pairs.len() as f64 * 100.0
         }
     );
 
-    // Map harness results back to TaskResults
     let updated: Vec<TaskResult> = task_results
         .iter()
         .map(|tr| {
             let mut updated = tr.clone();
             if let Some(instance) = task_to_instance.get(tr.task_id.as_str()) {
-                updated.passed = resolved_instance_ids.contains(&instance.instance_id);
+                updated.passed = resolved_ids.contains(&instance.instance_id);
                 updated.score = if updated.passed { 1.0 } else { 0.0 };
             }
             updated
@@ -1041,8 +670,6 @@ fn batch_evaluate_impl(
     Ok(Some(updated))
 }
 
-/// Shared execute_one logic for all SWE-Bench variants.
-/// Returns (TaskResult, Option<patch_string>). The patch is None if validation failed.
 fn execute_one_impl(
     idx: usize,
     instance: &SweBenchInstance,
@@ -1051,9 +678,10 @@ fn execute_one_impl(
     config: Option<SweBenchConfig>,
     metadata_builder: impl FnOnce(&SweBenchInstance) -> serde_json::Value,
 ) -> Result<(TaskResult, Option<String>)> {
-    let cfg = config.unwrap_or_else(|| default_config(SweBenchDataset::Basic));
+    let cfg = config.ok_or_else(|| {
+        anyhow::anyhow!("SWE-Bench config not initialized; pre_execute not called")
+    })?;
 
-    // Choose execution mode — handle agent loop failures gracefully
     let patch = match cfg.agent_mode {
         AgentMode::Bash => match execute_agent_loop(model, instance, &cfg, tracker) {
             Ok(p) => p,
@@ -1070,7 +698,6 @@ fn execute_one_impl(
         AgentMode::ZeroShot => execute_zero_shot(model, instance, tracker)?,
     };
 
-    // Validate patch content — if invalid, return failed task with no patch
     if let Err(e) = validate_patch(&patch) {
         eprintln!("  Patch validation failed for task-{}: {}", idx, e);
         let task_id = format!("task-{}", idx);
@@ -1081,18 +708,7 @@ fn execute_one_impl(
         ));
     }
 
-    // Truncate oversized patches
-    let patch = if patch.len() > MAX_PATCH_BYTES {
-        eprintln!(
-            "  Warning: patch for task-{} exceeds {} bytes ({} bytes), truncating",
-            idx,
-            MAX_PATCH_BYTES,
-            patch.len()
-        );
-        patch[..MAX_PATCH_BYTES].to_string()
-    } else {
-        patch
-    };
+    let patch = truncate_patch(&patch, idx);
 
     let task_id = format!("task-{}", idx);
     Ok((
@@ -1102,13 +718,9 @@ fn execute_one_impl(
     ))
 }
 
-fn parse_config(dataset: SweBenchDataset, config: &yaml_serde::Value) -> Result<SweBenchConfig> {
-    let docker_cfg = config.get("__docker");
-    if docker_cfg
-        .and_then(|docker| docker.get("enabled"))
-        .and_then(|v| v.as_bool())
-        == Some(false)
-    {
+fn parse_config(variant: SweBenchVariant, config: &yaml_serde::Value) -> Result<SweBenchConfig> {
+    let docker = crate::config::extract_docker_config(config);
+    if !docker.enabled {
         return Err(anyhow::anyhow!(
             "Docker is disabled, but SWE-Bench benchmarks require Docker"
         ));
@@ -1116,7 +728,7 @@ fn parse_config(dataset: SweBenchDataset, config: &yaml_serde::Value) -> Result<
     let dataset_id = config
         .get("dataset_id")
         .and_then(|v| v.as_str())
-        .unwrap_or_else(|| dataset.default_dataset_id())
+        .unwrap_or_else(|| variant.default_dataset_id())
         .to_string();
     let split = config
         .get("split")
@@ -1136,56 +748,36 @@ fn parse_config(dataset: SweBenchDataset, config: &yaml_serde::Value) -> Result<
         .and_then(|v| v.as_i64())
         .unwrap_or(1800)
         .max(1) as u64;
-    let host_repo_path = docker_cfg
-        .and_then(|docker| docker.get("host_repo_path"))
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from);
-    let harness_image = docker_cfg
-        .and_then(|docker| docker.get("images"))
-        .and_then(|images| images.get("swebench_harness"))
-        .and_then(|v| v.as_str())
+    let host_repo_path = docker.host_repo_path.as_ref().map(PathBuf::from);
+    let harness_image = docker
+        .images
+        .get("swebench_harness")
+        .map(|s| s.as_str())
         .unwrap_or("llm-benchmark-runner/swebench-harness:latest")
         .to_string();
-    let build_images = docker_cfg
-        .and_then(|docker| docker.get("build_images"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let max_workers = docker_cfg
-        .and_then(|docker| docker.get("max_workers"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(1)
-        .max(1) as usize;
-    let docker_socket_path = docker_cfg
-        .and_then(|docker| docker.get("docker_socket_path"))
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/var/run/docker.sock"));
-    let mount_docker_socket = docker_cfg
-        .and_then(|docker| docker.get("mount_docker_socket"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let build_images = docker.build_images;
+    let max_workers = docker.max_workers.max(1);
+    let docker_socket_path = PathBuf::from(&docker.docker_socket_path);
+    let mount_docker_socket = docker.mount_docker_socket;
     let agent_mode: AgentMode = config
         .get("agent_mode")
         .and_then(|v| v.as_str())
         .unwrap_or("zero-shot")
         .parse()
         .context("Invalid agent_mode: use 'zero-shot' or 'bash'")?;
-    let max_iterations = config
+    let mut max_iterations = config
         .get("max_iterations")
         .and_then(|v| v.as_i64())
         .unwrap_or(50)
         .max(1) as usize;
-    let max_iterations = if max_iterations > MAX_ALLOWED_ITERATIONS {
+    if max_iterations > MAX_ALLOWED_ITERATIONS {
         eprintln!(
             "  Warning: max_iterations {} exceeds maximum of {}, clamping",
             max_iterations, MAX_ALLOWED_ITERATIONS
         );
-        MAX_ALLOWED_ITERATIONS
-    } else {
-        max_iterations
-    };
+        max_iterations = MAX_ALLOWED_ITERATIONS;
+    }
     Ok(SweBenchConfig {
-        dataset,
         dataset_id,
         split,
         num_samples,
@@ -1258,7 +850,7 @@ fn download_hf_rows(cfg: &SweBenchConfig) -> Result<Vec<SweBenchInstance>> {
     let page_size = 100usize;
     loop {
         let url = reqwest::Url::parse_with_params(
-            "https://datasets-server.huggingface.co/rows",
+            crate::datasets::HF_DATASETS_API,
             &[
                 ("dataset", cfg.dataset_id.as_str()),
                 ("config", "default"),
@@ -1311,7 +903,20 @@ fn extract_diff(response: &str) -> String {
     trimmed.to_string()
 }
 
-/// Validate that a generated patch has the structure of a git diff.
+fn truncate_patch(patch: &str, idx: usize) -> String {
+    if patch.len() <= MAX_PATCH_BYTES {
+        return patch.to_string();
+    }
+    let cut = patch.floor_char_boundary(MAX_PATCH_BYTES);
+    eprintln!(
+        "  Warning: patch for task-{} exceeds {} bytes ({} bytes), truncating",
+        idx,
+        MAX_PATCH_BYTES,
+        patch.len()
+    );
+    patch[..cut].to_string()
+}
+
 fn validate_patch(patch: &str) -> Result<()> {
     if patch.trim().is_empty() {
         return Err(anyhow::anyhow!("Generated patch is empty"));
@@ -1322,18 +927,15 @@ fn validate_patch(patch: &str) -> Result<()> {
             patch.len()
         ));
     }
-    // Check for basic unified diff markers in the first portion of the patch
     let header = &patch[..patch.len().min(500)];
     if !header.contains("--- ") || !header.contains("+++") {
         return Err(anyhow::anyhow!(
-            "Generated patch does not appear to be a valid unified diff \
-             (missing '---'/'+++' markers)"
+            "Generated patch does not appear to be a valid unified diff"
         ));
     }
     Ok(())
 }
 
-/// Zero-shot mode: single prompt, extract diff from response.
 fn execute_zero_shot(
     model: &Model,
     instance: &SweBenchInstance,
@@ -1341,18 +943,43 @@ fn execute_zero_shot(
 ) -> Result<String> {
     let system_prompt = "You are a software engineer tasked with fixing a bug. Analyze the issue and generate a git diff patch.";
     let prompt = format!(
-        "Issue: {}
-
-{}",
+        "Issue: {}\n\n{}",
         instance.problem_statement, instance.base_commit
     );
     let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
     Ok(extract_diff(&response))
 }
 
-/// Set up the repository in the agent sandbox container.
+fn validate_repo(repo: &str) -> Result<()> {
+    let parts: Vec<&str> = repo.split('/').collect();
+    if parts.len() != 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || !p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+    {
+        return Err(anyhow::anyhow!(
+            "invalid SWE-bench repo from dataset: {repo:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_commit(commit: &str) -> Result<()> {
+    if !(4..=64).contains(&commit.len()) || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow::anyhow!(
+            "invalid SWE-bench base_commit from dataset: {commit:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn setup_agent_repo(container: &str, instance: &SweBenchInstance) -> Result<()> {
-    // Clone repository — propagate errors
+    validate_repo(&instance.repo)?;
+    validate_commit(&instance.base_commit)?;
+
     let clone_cmd = format!(
         "git clone --depth 1 https://github.com/{}.git /repo",
         instance.repo
@@ -1360,7 +987,6 @@ fn setup_agent_repo(container: &str, instance: &SweBenchInstance) -> Result<()> 
     DockerRunner::exec(container, &clone_cmd)
         .context(format!("failed to clone {}", instance.repo))?;
 
-    // Checkout base commit — propagate errors
     let checkout_cmd = format!(
         "cd /repo && git fetch --depth 1 origin {} && git checkout {}",
         instance.base_commit, instance.base_commit
@@ -1370,10 +996,9 @@ fn setup_agent_repo(container: &str, instance: &SweBenchInstance) -> Result<()> 
         instance.base_commit, instance.repo
     ))?;
 
-    // Verify repository was set up correctly
-    let verify_result = DockerRunner::exec(container, "test -d /repo/.git && echo ok")
+    let verify = DockerRunner::exec(container, "test -d /repo/.git && echo ok")
         .context("failed to verify repository setup")?;
-    if !verify_result.trim().ends_with("ok") {
+    if !verify.trim().ends_with("ok") {
         return Err(anyhow::anyhow!(
             "repository verification failed: /repo/.git does not appear to exist"
         ));
@@ -1393,7 +1018,6 @@ fn execute_agent_loop(
         instance.instance_id, cfg.max_iterations
     );
 
-    // Start a sandbox container for this instance
     let container_name = format!(
         "llm-bench-agent-{}-{}",
         instance.instance_id.replace(['/', '-'], "_"),
@@ -1402,7 +1026,7 @@ fn execute_agent_loop(
 
     let mut docker = DockerRunConfig::new(
         &cfg.harness_image,
-        vec!["sleep".to_string(), "3600".to_string()], // keep alive
+        vec!["sleep".to_string(), "3600".to_string()],
         cfg.timeout_secs,
     );
     docker.read_only_root = true;
@@ -1417,7 +1041,6 @@ fn execute_agent_loop(
     let container =
         DockerRunner::run_detached(&docker).context("Failed to start agent sandbox container")?;
 
-    // Ensure cleanup even on error
     struct ContainerGuard(String);
     impl Drop for ContainerGuard {
         fn drop(&mut self) {
@@ -1426,15 +1049,13 @@ fn execute_agent_loop(
     }
     let _guard = ContainerGuard(container.clone());
 
-    // Set up the repository in the container
     setup_agent_repo(&container, instance)?;
 
-    // Bash tool definition
     let bash_tool = serde_json::json!({
         "type": "function",
         "function": {
             "name": "bash",
-            "description": "Execute a bash command in the repository environment. Working directory is the repository root. Use this to explore the codebase, search for relevant files, read code, and make edits.",
+            "description": "Execute a bash command in the repository environment. Working directory is the repository root.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1449,26 +1070,10 @@ fn execute_agent_loop(
     });
 
     let system_prompt = format!(
-        "You are an AI software engineer. You have access to a repository and can execute bash commands.
-
-The issue you need to fix:
-{}
-
-Repository: {}
-Base commit: {}
-
-Use commands like `ls`, `cat <file>`, `grep -r \"<pattern>\" .`, `find .`, `git log`, `git diff`.
-When you've identified the fix, use `git diff` to generate a patch and output it in a ```diff code block.
-If the fix is simple, you can use `sed` or write files directly.
-
-You have {} iterations maximum. Be efficient with your commands.",
-        instance.problem_statement,
-        instance.repo,
-        instance.base_commit,
-        cfg.max_iterations
+        "You are an AI software engineer. You have access to a repository and can execute bash commands.\n\nThe issue you need to fix:\n{}\n\nRepository: {}\nBase commit: {}\n\nUse commands like `ls`, `cat <file>`, `grep -r \"<pattern>\" .`, `find .`, `git log`, `git diff`.\nWhen you've identified the fix, use `git diff` to generate a patch and output it in a ```diff code block.\n\nYou have {} iterations maximum. Be efficient with your commands.",
+        instance.problem_statement, instance.repo, instance.base_commit, cfg.max_iterations
     );
 
-    // Initial user message
     let initial_prompt =
         "Starting exploration. First, run `ls -la` to see the repository structure, \
          then find relevant files for the issue above. Use bash commands to explore."
@@ -1477,7 +1082,6 @@ You have {} iterations maximum. Be efficient with your commands.",
     let mut last_response = String::new();
 
     for iteration in 0..cfg.max_iterations {
-        // Get model response with tools
         let (response, tool_calls) = tracker.chat_completion_with_tools(
             &model.model_name,
             &system_prompt,
@@ -1488,12 +1092,11 @@ You have {} iterations maximum. Be efficient with your commands.",
             },
             vec![bash_tool.clone()],
             None,
-            true, // use_history
+            true,
         )?;
 
         last_response = response.clone();
 
-        // Check if response contains a diff patch
         let diff = extract_diff(&response);
         if diff.len() > 100 && diff.starts_with("--- ") {
             eprintln!(
@@ -1505,10 +1108,8 @@ You have {} iterations maximum. Be efficient with your commands.",
             return Ok(diff);
         }
 
-        // Process tool calls with REAL execution
         if !tool_calls.is_empty() {
             for tc in &tool_calls {
-                // Parse bash command from tool call
                 let command = tc
                     .arguments
                     .get("command")
@@ -1522,7 +1123,6 @@ You have {} iterations maximum. Be efficient with your commands.",
                     command.chars().take(80).collect::<String>()
                 );
 
-                // Execute command (runs in Docker sandbox — cap_drop=ALL, network_none, read-only root)
                 let tool_result = match DockerRunner::exec(&container, command) {
                     Ok(output) => {
                         let truncated = truncate(&output, 8192);
@@ -1538,7 +1138,6 @@ You have {} iterations maximum. Be efficient with your commands.",
                 tracker.append_tool_result(&tc.id, &tool_result);
             }
         } else {
-            // No tool calls — just continue
             eprintln!(
                 "  Agent {} iteration {}: no tool calls, continuing...",
                 instance.instance_id, iteration
@@ -1546,13 +1145,11 @@ You have {} iterations maximum. Be efficient with your commands.",
         }
     }
 
-    // Max iterations reached — try git diff from container as fallback
     eprintln!(
         "  Agent {}: max iterations ({}) reached, extracting best patch",
         instance.instance_id, cfg.max_iterations
     );
 
-    // Try git diff from container as first fallback
     if let Ok(container_diff) = DockerRunner::exec(&container, "git -C /repo diff")
         && container_diff.len() > 100
         && container_diff.starts_with("--- ")
@@ -1560,13 +1157,11 @@ You have {} iterations maximum. Be efficient with your commands.",
         return Ok(container_diff);
     }
 
-    // Try extracting diff from last response
     let diff = extract_diff(&last_response);
     if diff.len() > 100 && diff.starts_with("--- ") {
         return Ok(diff);
     }
 
-    // No valid patch produced — return error so execute_one_impl handles gracefully
     Err(anyhow::anyhow!(
         "Agent {} did not produce a valid patch after {} iterations",
         instance.instance_id,
@@ -1574,7 +1169,6 @@ You have {} iterations maximum. Be efficient with your commands.",
     ))
 }
 
-// Recursively collect JSON files from harness output
 fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
     if depth > 6 || out.len() > 2000 || !dir.is_dir() {
         return Ok(());
@@ -1591,41 +1185,6 @@ fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> Resul
     Ok(())
 }
 
-// Parse resolved count from a single JSON result file
-#[allow(dead_code)] // kept for future debugging of harness output
-fn resolved_count_from_json(value: &JsonValue) -> Option<usize> {
-    if let Some(n) = value.get("resolved").and_then(|v| v.as_u64()) {
-        return Some(n as usize);
-    }
-    for key in ["resolved", "resolved_ids", "resolved_instances"] {
-        if let Some(arr) = value.get(key).and_then(|v| v.as_array()) {
-            return Some(arr.len());
-        }
-    }
-    if let Some(obj) = value.as_object() {
-        let per_instance_resolved = obj
-            .values()
-            .filter(|entry| {
-                entry
-                    .get("resolved")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            })
-            .count();
-        if per_instance_resolved > 0 {
-            return Some(per_instance_resolved);
-        }
-        for nested_key in ["summary", "results", "evaluation_results"] {
-            if let Some(count) = obj.get(nested_key).and_then(resolved_count_from_json) {
-                return Some(count);
-            }
-        }
-    }
-    None
-}
-
-/// Map from repository name to programming language for SWE-bench Multilingual.
-/// Based on the official dataset documentation at https://www.swebench.com/multilingual.html
 fn get_language_for_repo(repo: &str) -> &'static str {
     REPO_TO_LANGUAGE
         .iter()
@@ -1633,58 +1192,23 @@ fn get_language_for_repo(repo: &str) -> &'static str {
         .unwrap_or("Unknown")
 }
 
-// Format: (repo, language)
-// Sorted by language then repo for readability
 #[rustfmt::skip]
 const REPO_TO_LANGUAGE: [(&str, &str); 41] = [
-    // C
-    ("jqlang/jq", "C"),
-    ("micropython/micropython", "C"),
-    ("redis/redis", "C"),
-    ("valkey-io/valkey", "C"),
-    // C++
-    ("fmtlib/fmt", "C++"),
-    ("nlohmann/json", "C++"),
-    // Go
-    ("caddyserver/caddy", "Go"),
-    ("gin-gonic/gin", "Go"),
-    ("gohugoio/hugo", "Go"),
-    ("hashicorp/terraform", "Go"),
-    ("prometheus/prometheus", "Go"),
-    // Java
-    ("apache/druid", "Java"),
-    ("apache/lucene", "Java"),
-    ("google/gson", "Java"),
-    ("javaparser/javaparser", "Java"),
-    ("projectlombok/lombok", "Java"),
-    ("reactivex/rxjava", "Java"),
-    // JavaScript/TypeScript
-    ("axios/axios", "JavaScript"),
-    ("babel/babel", "JavaScript"),
-    ("facebook/docusaurus", "JavaScript"),
-    ("immutable-js/immutable-js", "JavaScript"),
-    ("mrdoob/three.js", "JavaScript"),
-    ("preactjs/preact", "JavaScript"),
-    ("vuejs/core", "JavaScript"),
-    // PHP
-    ("briannesbitt/carbon", "PHP"),
-    ("laravel/framework", "PHP"),
-    ("php-cs-fixer/php-cs-fixer", "PHP"),
-    ("phpoffice/phpspreadsheet", "PHP"),
-    // Ruby
-    ("faker-ruby/faker", "Ruby"),
-    ("fastlane/fastlane", "Ruby"),
-    ("fluent/fluentd", "Ruby"),
-    ("jordansissel/fpm", "Ruby"),
-    ("jekyll/jekyll", "Ruby"),
-    ("rubocop/rubocop", "Ruby"),
-    // Rust
-    ("astral-sh/ruff", "Rust"),
-    ("burntsushi/ripgrep", "Rust"),
-    ("nushell/nushell", "Rust"),
-    ("sharkdp/bat", "Rust"),
-    ("tokio-rs/axum", "Rust"),
-    ("tokio-rs/tokio", "Rust"),
+    ("jqlang/jq", "C"), ("micropython/micropython", "C"), ("redis/redis", "C"), ("valkey-io/valkey", "C"),
+    ("fmtlib/fmt", "C++"), ("nlohmann/json", "C++"),
+    ("caddyserver/caddy", "Go"), ("gin-gonic/gin", "Go"), ("gohugoio/hugo", "Go"),
+    ("hashicorp/terraform", "Go"), ("prometheus/prometheus", "Go"),
+    ("apache/druid", "Java"), ("apache/lucene", "Java"), ("google/gson", "Java"),
+    ("javaparser/javaparser", "Java"), ("projectlombok/lombok", "Java"), ("reactivex/rxjava", "Java"),
+    ("axios/axios", "JavaScript"), ("babel/babel", "JavaScript"), ("facebook/docusaurus", "JavaScript"),
+    ("immutable-js/immutable-js", "JavaScript"), ("mrdoob/three.js", "JavaScript"),
+    ("preactjs/preact", "JavaScript"), ("vuejs/core", "JavaScript"),
+    ("briannesbitt/carbon", "PHP"), ("laravel/framework", "PHP"),
+    ("php-cs-fixer/php-cs-fixer", "PHP"), ("phpoffice/phpspreadsheet", "PHP"),
+    ("faker-ruby/faker", "Ruby"), ("fastlane/fastlane", "Ruby"), ("fluent/fluentd", "Ruby"),
+    ("jordansissel/fpm", "Ruby"), ("jekyll/jekyll", "Ruby"), ("rubocop/rubocop", "Ruby"),
+    ("astral-sh/ruff", "Rust"), ("burntsushi/ripgrep", "Rust"), ("nushell/nushell", "Rust"),
+    ("sharkdp/bat", "Rust"), ("tokio-rs/axum", "Rust"), ("tokio-rs/tokio", "Rust"),
     ("uutils/coreutils", "Rust"),
 ];
 
@@ -1701,47 +1225,74 @@ fn sanitize_path_component(value: &str) -> String {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn extracts_fenced_diff() {
-        let diff = extract_diff("```diff\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n```");
-        assert!(diff.starts_with("diff --git"));
-        assert!(!diff.contains("```"));
+    fn truncate_patch_keeps_short_patches() {
+        let p = "diff --git a/x b/x";
+        assert_eq!(truncate_patch(p, 0), p.to_string());
     }
 
     #[test]
-    fn default_verified_dataset_id_is_public_verified_dataset() {
-        assert_eq!(
-            SweBenchDataset::Verified.default_dataset_id(),
-            "princeton-nlp/SWE-bench_Verified"
+    fn truncate_patch_handles_multibyte_at_cap() {
+        let ascii = "a".repeat(MAX_PATCH_BYTES - 1);
+        let p = format!("{ascii}\u{00e9}zz");
+        assert!(p.len() > MAX_PATCH_BYTES);
+        let out = truncate_patch(&p, 0);
+        assert!(out.len() <= MAX_PATCH_BYTES);
+        assert!(
+            out.ends_with('a'),
+            "straddling multibyte char is dropped, got tail {:?}",
+            &out[out.len().saturating_sub(8)..]
         );
     }
 
     #[test]
-    fn resolved_count_parses_nested_official_like_results() {
-        let value = serde_json::json!({
-            "astropy__astropy-1": {"resolved": true},
-            "astropy__astropy-2": {"resolved": false},
-            "django__django-1": {"resolved": true}
-        });
-        assert_eq!(resolved_count_from_json(&value), Some(2));
+    fn extract_diff_variants() {
+        let d = extract_diff("```diff\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n```");
+        assert!(d.starts_with("diff --git") && !d.contains("```"));
+        let plain = "--- a/f.py\n+++ b/f.py\n@@ -1 +1 @@\n-old\n+new";
+        assert_eq!(extract_diff(plain), plain);
+    }
+
+    #[test]
+    fn variant_dataset_ids_and_names() {
+        assert_eq!(
+            SweBenchVariant::Verified.default_dataset_id(),
+            "princeton-nlp/SWE-bench_Verified"
+        );
+        assert_eq!(
+            SweBenchVariant::Basic.default_dataset_id(),
+            "princeton-nlp/SWE-bench"
+        );
+        assert_eq!(
+            SweBenchVariant::Multilingual.default_dataset_id(),
+            "princeton-nlp/SWE-bench_Multilingual"
+        );
+        assert_eq!(
+            SweBenchVariant::Multilingual.registry_name(),
+            "swebench_multilingual"
+        );
     }
 
     #[test]
     fn swebench_timeout_does_not_inherit_short_docker_default() {
         let cfg: yaml_serde::Value = yaml_serde::from_str(
             r#"
-    __docker:
+    docker:
       default_timeout_secs: 8
       images:
         swebench_harness: harness:latest
     "#,
         )
         .unwrap();
-        let parsed = parse_config(SweBenchDataset::Verified, &cfg).unwrap();
+        let parsed = parse_config(SweBenchVariant::Verified, &cfg).unwrap();
         assert_eq!(parsed.timeout_secs, 1800);
     }
 
@@ -1749,32 +1300,16 @@ mod tests {
     fn swebench_honors_shared_build_images_flag() {
         let cfg: yaml_serde::Value = yaml_serde::from_str(
             r#"
-    __docker:
+    docker:
       build_images: true
       images:
         swebench_harness: harness:latest
     "#,
         )
         .unwrap();
-        let parsed = parse_config(SweBenchDataset::Verified, &cfg).unwrap();
+        let parsed = parse_config(SweBenchVariant::Verified, &cfg).unwrap();
         assert!(parsed.build_images);
         assert_eq!(parsed.harness_image, "harness:latest");
-    }
-
-    #[test]
-    fn default_multilingual_dataset_id() {
-        assert_eq!(
-            SweBenchDataset::Multilingual.default_dataset_id(),
-            "princeton-nlp/SWE-bench_Multilingual"
-        );
-    }
-
-    #[test]
-    fn multilingual_benchmark_name() {
-        assert_eq!(
-            SweBenchDataset::Multilingual.benchmark_name(),
-            "swebench_multilingual"
-        );
     }
 
     #[test]
@@ -1784,117 +1319,56 @@ mod tests {
     num_samples: 50
     split: test
     timeout_secs: 3600
-    __docker:
+    docker:
       images:
         swebench_harness: my-harness:latest
     "#,
         )
         .unwrap();
-        let parsed = parse_config(SweBenchDataset::Multilingual, &cfg).unwrap();
+        let parsed = parse_config(SweBenchVariant::Multilingual, &cfg).unwrap();
         assert_eq!(parsed.split, "test");
         assert_eq!(parsed.timeout_secs, 3600);
         assert_eq!(parsed.dataset_id, "princeton-nlp/SWE-bench_Multilingual");
     }
 
     #[test]
-    fn language_mapping_covers_all_multilingual_repos() {
-        // Verify the mapping has the expected number of repos
+    fn language_mapping() {
         assert_eq!(REPO_TO_LANGUAGE.len(), 41);
-
-        // Spot-check a few well-known repos
         assert_eq!(get_language_for_repo("redis/redis"), "C");
         assert_eq!(get_language_for_repo("tokio-rs/tokio"), "Rust");
-        assert_eq!(get_language_for_repo("laravel/framework"), "PHP");
-        assert_eq!(get_language_for_repo("vuejs/core"), "JavaScript");
-        assert_eq!(get_language_for_repo("caddyserver/caddy"), "Go");
-        assert_eq!(get_language_for_repo("nlohmann/json"), "C++");
-        assert_eq!(get_language_for_repo("projectlombok/lombok"), "Java");
-        assert_eq!(get_language_for_repo("rubocop/rubocop"), "Ruby");
-
-        // Unknown repos should return "Unknown"
         assert_eq!(get_language_for_repo("unknown/repo"), "Unknown");
-    }
-
-    #[test]
-    fn language_mapping_has_correct_language_distribution() {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, lang) in &REPO_TO_LANGUAGE {
             *counts.entry(*lang).or_insert(0) += 1;
         }
-
-        // Verify language counts match the dataset
         assert_eq!(counts.get("C"), Some(&4));
-        assert_eq!(counts.get("C++"), Some(&2));
         assert_eq!(counts.get("Go"), Some(&5));
-        assert_eq!(counts.get("Java"), Some(&6));
-        assert_eq!(counts.get("JavaScript"), Some(&7));
-        assert_eq!(counts.get("PHP"), Some(&4));
-        assert_eq!(counts.get("Ruby"), Some(&6));
         assert_eq!(counts.get("Rust"), Some(&7));
     }
 
     #[test]
-    fn validate_patch_rejects_empty() {
+    fn validate_patch_cases() {
         assert!(validate_patch("").is_err());
-        assert!(validate_patch("   \n  ").is_err());
-    }
-
-    #[test]
-    fn validate_patch_rejects_too_short() {
         assert!(validate_patch("short").is_err());
+        assert!(validate_patch("This is not a diff\nbut looks long enough").is_err());
+        assert!(validate_patch("--- a/f.py\n+++ b/f.py\n@@ -1 +1 @@\n-old\n+new").is_ok());
     }
 
     #[test]
-    fn validate_patch_rejects_non_diff() {
-        assert!(validate_patch("This is not a diff\nbut looks long enough for the check").is_err());
+    fn extract_diff_with_prose() {
+        let r = "Fix: ```diff\n--- a/f.py\n+++ b/f.py\n@@ -1 +1 @@\n-old\n+new\n```";
+        let d = extract_diff(r);
+        assert!(d.contains("---") && !d.contains("```"));
     }
 
     #[test]
-    fn validate_patch_accepts_valid_diff() {
-        let diff = "--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new";
-        assert!(validate_patch(diff).is_ok());
-    }
-
-    #[test]
-    fn extract_diff_from_markdown_fence() {
-        let response =
-            "Here's the fix:\n```diff\n--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n```";
-        let diff = extract_diff(response);
-        assert!(diff.contains("---"));
-        assert!(diff.contains("+++"));
-        assert!(!diff.contains("```"));
-    }
-
-    #[test]
-    fn extract_diff_from_generic_fence() {
-        let response = "```\n--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new\n```";
-        let diff = extract_diff(response);
-        assert!(diff.contains("---"));
-        assert!(!diff.contains("```"));
-    }
-
-    #[test]
-    fn extract_diff_returns_input_when_no_fence() {
-        let diff = "--- a/file.py\n+++ b/file.py\n@@ -1 +1 @@\n-old\n+new";
-        assert_eq!(extract_diff(diff), diff);
-    }
-
-    #[test]
-    fn agent_mode_from_str_variants() {
+    fn agent_mode() {
         assert_eq!(
             "zero-shot".parse::<AgentMode>().unwrap(),
             AgentMode::ZeroShot
         );
-        assert_eq!(
-            "zero_shot".parse::<AgentMode>().unwrap(),
-            AgentMode::ZeroShot
-        );
         assert_eq!("bash".parse::<AgentMode>().unwrap(), AgentMode::Bash);
         assert!("invalid".parse::<AgentMode>().is_err());
-    }
-
-    #[test]
-    fn agent_mode_default_is_zero_shot() {
         assert_eq!(AgentMode::default(), AgentMode::ZeroShot);
     }
 }

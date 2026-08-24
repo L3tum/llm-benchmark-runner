@@ -47,7 +47,7 @@ fn load_popqa_dataset(max_items: usize) -> Result<Vec<PopQAItem>> {
         .join("llm-benchmark-runner")
         .join("popqa");
     let path = cache_dir.join("popqa.json");
-    let url = "https://huggingface.co/datasets/akariasai/PopQA/resolve/main/test.tsv";
+    let url = crate::datasets::POPQA.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;

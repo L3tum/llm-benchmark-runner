@@ -33,13 +33,10 @@ impl Default for ToolHallucinationBenchmark {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)] // details field kept for schema alignment
 struct ToolCallReport {
     #[serde(rename = "tool_name")]
     tool_name: String,
     success: bool,
-    #[allow(dead_code)] // details kept for schema alignment
-    details: Option<String>,
 }
 
 /// A single test case with a specific set of tools and the position of the failing tool.

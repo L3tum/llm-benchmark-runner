@@ -17,6 +17,3 @@ pub trait HtmlReport: ReportGenerator<Output = String> {}
 
 /// Marker trait for Markdown report generators.
 pub trait MarkdownReport: ReportGenerator<Output = String> {}
-
-/// Marker trait for Console report generators.
-pub trait ConsoleReport: ReportGenerator<Output = String> {}

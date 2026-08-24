@@ -40,7 +40,7 @@ fn load_true_false_dataset() -> Vec<TrueFalseItem> {
         .join("llm-benchmark-runner")
         .join("true_false");
     let path = cache_dir.join("statements.json");
-    let url = "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet";
+    let url = crate::datasets::TRUTHFUL_QA_GEN.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path).expect("Failed to read cached True-False dataset");

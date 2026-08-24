@@ -586,20 +586,34 @@
                                     const dataId = 'data-' + slugify(modelCell) + '-' + slugify(buildingName);
                                     const dataEl = document.getElementById(dataId);
                                     if (!dataEl) {
-                                        container.innerHTML = '<p style="padding:20px;">No valid build data for ' + buildingName + '</p>';
+                                        container.textContent = '';
+                                        const p = document.createElement('p');
+                                        p.style.padding = '20px';
+                                        p.textContent = 'No valid build data for ' + buildingName;
+                                        container.appendChild(p);
                                         return;
                                     }
                                     // <template> element: access via content.textContext
                                     const jsonText = dataEl.tagName === 'TEMPLATE' ? dataEl.content.textContent.trim() : dataEl.textContent;
                                     if (!jsonText) {
-                                        container.innerHTML = '<p style="padding:20px; color: red;">No valid build data for ' + buildingName + '</p>';
+                                        container.textContent = '';
+                                        const p = document.createElement('p');
+                                        p.style.padding = '20px';
+                                        p.style.color = 'red';
+                                        p.textContent = 'No valid build data for ' + buildingName;
+                                        container.appendChild(p);
                                         return;
                                     }
                                     try {
                                         const voxelBuild = JSON.parse(jsonText);
                                         createVoxelViewer('single-viewer-container', voxelBuild);
                                     } catch (e) {
-                                        container.innerHTML = '<p style="padding:20px; color: red;">Error loading build: ' + e.message + '</p>';
+                                        container.textContent = '';
+                                        const p = document.createElement('p');
+                                        p.style.padding = '20px';
+                                        p.style.color = 'red';
+                                        p.textContent = 'Error loading build: ' + e.message;
+                                        container.appendChild(p);
                                     }
                                 });
                             });
@@ -651,7 +665,12 @@
                                     const voxelBuildA = JSON.parse(jsonA);
                                     createVoxelViewer('viewer-a-container', voxelBuildA, { autoRotate: false });
                                 } catch (e) {
-                                    containerA.innerHTML = '<p style="padding:20px; color: red;">Error: ' + e.message + '</p>';
+                                    containerA.textContent = '';
+                                    const p = document.createElement('p');
+                                    p.style.padding = '20px';
+                                    p.style.color = 'red';
+                                    p.textContent = 'Error: ' + e.message;
+                                    containerA.appendChild(p);
                                 }
                             }
 
@@ -662,7 +681,12 @@
                                     const voxelBuildB = JSON.parse(jsonB);
                                     createVoxelViewer('viewer-b-container', voxelBuildB, { autoRotate: false });
                                 } catch (e) {
-                                    containerB.innerHTML = '<p style="padding:20px; color: red;">Error: ' + e.message + '</p>';
+                                    containerB.textContent = '';
+                                    const p = document.createElement('p');
+                                    p.style.padding = '20px';
+                                    p.style.color = 'red';
+                                    p.textContent = 'Error: ' + e.message;
+                                    containerB.appendChild(p);
                                 }
                             }
                         }

@@ -51,7 +51,7 @@ fn load_hdm_dataset() -> Vec<HDMItem> {
 
     fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
     println!("  Downloading HDM-Bench synthetic dataset...");
-    let url = "https://huggingface.co/datasets/dataframer/HDM-Bench/resolve/main/HDM-Bench.json";
+    let url = crate::datasets::HDM_BENCH.url;
     let bytes = download_with_retry_bytes(url, 3, 60, "llm-benchmark-runner")
         .expect("Failed to download HDM-Bench");
 

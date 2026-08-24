@@ -242,10 +242,7 @@ impl GpqaBenchmark {
         }
 
         let hf_token = std::env::var("HF_TOKEN").ok();
-        let url = format!(
-            "https://huggingface.co/datasets/idavidrein/gpqa/resolve/main/gpqa_{}.csv",
-            split
-        );
+        let url = crate::datasets::GPQA_URL_TEMPLATE.replace("{0}", split);
         println!(
             "  Downloading GPQA {} data... (requires HF_TOKEN env variable if gated)",
             split

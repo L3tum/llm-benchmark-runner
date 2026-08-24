@@ -5,8 +5,8 @@
 //! Internal data generation is tested via unit tests in each module.
 
 use llm_benchmark_runner::benchmarks::get_benchmark;
+use llm_benchmark_runner::reports::accuracy::build_accuracy_report;
 use llm_benchmark_runner::reports::model::{BenchmarkCategory, BenchmarkResult, BreakdownTable};
-use llm_benchmark_runner::reports::report_helpers::build_accuracy_report;
 use std::collections::BTreeMap;
 
 /// Test that build_accuracy_report correctly computes per-category breakdown.
@@ -336,4 +336,111 @@ fn registry_contains_all_expected_benchmarks() {
             "benchmark '{name}' missing from registry"
         );
     }
+}
+
+/// Integration test for the resume flow: verify that a partial results file
+/// can be deserialized and that completed/failed benchmarks are correctly identified.
+#[test]
+fn resume_flow_partial_results() {
+    use llm_benchmark_runner::reports::model::BenchmarkResult;
+    use std::collections::BTreeMap;
+
+    // Create a fake results JSON with one model that has completed one benchmark
+    // and failed another, plus one benchmark result we can deserialize.
+    let result = BenchmarkResult {
+        scores: BTreeMap::from([
+            (
+                "pass_rate".to_string(),
+                llm_benchmark_runner::shared::Score::float(
+                    75.0,
+                    llm_benchmark_runner::shared::ScoreUnit::Percent,
+                )
+                .primary(true),
+            ),
+            (
+                "total".to_string(),
+                llm_benchmark_runner::shared::Score::integer(
+                    4,
+                    llm_benchmark_runner::shared::ScoreUnit::Count,
+                ),
+            ),
+        ]),
+        breakdowns: BTreeMap::new(),
+        error_classification: BTreeMap::new(),
+        artifacts: vec![],
+        diagnostics: vec![],
+        raw: serde_json::json!({"total_tasks": 4, "passed_tasks": 3}),
+    };
+
+    let results_json = serde_json::json!({
+        "models": {
+            "test-model": {
+                "benchmarks": {
+                    "mmlu_pro": result
+                },
+                "benchmarks_completed": ["mmlu_pro"],
+                "benchmarks_failed": ["gpqa"]
+            }
+        }
+    });
+
+    // Write to a temp file and read back (simulating the resume flow)
+    let tmp = tempfile::TempDir::new().unwrap();
+    let results_path = tmp.path().join("results.json");
+    std::fs::write(
+        &results_path,
+        serde_json::to_string_pretty(&results_json).unwrap(),
+    )
+    .unwrap();
+
+    // Simulate what load_resume_state does: read the file, parse the structure
+    let content = std::fs::read_to_string(&results_path).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+
+    // Verify completed/failed lists
+    let model_data = parsed.get("models").unwrap().get("test-model").unwrap();
+    let completed: Vec<String> = model_data
+        .get("benchmarks_completed")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    assert_eq!(completed, vec!["mmlu_pro"]);
+
+    let failed: Vec<String> = model_data
+        .get("benchmarks_failed")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+    assert_eq!(failed, vec!["gpqa"]);
+
+    // Verify the benchmark result deserializes correctly
+    let bench_result = model_data
+        .get("benchmarks")
+        .unwrap()
+        .get("mmlu_pro")
+        .unwrap();
+    let deserialized: BenchmarkResult = serde_json::from_value(bench_result.clone()).unwrap();
+    let pass_rate = deserialized.scores.get("pass_rate").unwrap();
+    assert!(
+        matches!(pass_rate.value, llm_benchmark_runner::shared::ScoreValue::Float(f) if (f - 75.0).abs() < f64::EPSILON)
+    );
+    assert!(pass_rate.primary);
+
+    // Verify the runner would skip completed benchmarks:
+    // In the real flow, run_model receives `completed_benchmarks` and skips them.
+    let completed_set: std::collections::HashSet<&str> =
+        completed.iter().map(|s| s.as_str()).collect();
+    let all_benchmarks = ["mmlu_pro", "gpqa", "aime"];
+    let remaining: Vec<&str> = all_benchmarks
+        .iter()
+        .copied()
+        .filter(|b| !completed_set.contains(*b))
+        .collect();
+    assert_eq!(remaining, vec!["gpqa", "aime"]);
 }

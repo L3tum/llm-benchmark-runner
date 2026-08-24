@@ -55,7 +55,7 @@ fn load_snli_dataset(max_items: usize) -> Result<Vec<SnliItem>> {
     );
 
     // SNLI on HuggingFace is hosted as a parquet shard (plain_text/test).
-    let url = "https://huggingface.co/datasets/stanfordnlp/snli/resolve/main/plain_text/test-00000-of-00001.parquet";
+    let url = crate::datasets::SNLI.url;
     let rows = download_parquet_records(url, 3, 120, "llm-benchmark-runner")?;
 
     let mut items = Vec::new();

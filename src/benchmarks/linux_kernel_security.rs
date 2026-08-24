@@ -138,7 +138,7 @@ fn download_test_split(cache_dir: &Path) -> Result<PathBuf> {
         return Ok(parquet_path);
     }
 
-    let url = "https://huggingface.co/datasets/pebblebed/kernel-vuln-dataset-full/resolve/main/default/test/test-00000-of-00001.parquet";
+    let url = crate::datasets::LINUX_KERNEL_SECURITY.url;
     println!("  Downloading kernel-vuln-dataset-full test split from HuggingFace...");
 
     let resp = reqwest::blocking::get(url)

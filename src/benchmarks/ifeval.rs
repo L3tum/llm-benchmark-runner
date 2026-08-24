@@ -29,8 +29,7 @@ impl Default for IFEvalBenchmark {
     }
 }
 
-const IFEVAL_URL: &str =
-    "https://huggingface.co/datasets/google/IFEval/resolve/main/ifeval_input_data.jsonl";
+const IFEVAL_URL: &str = crate::datasets::IF_EVAL.url;
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 struct IFEvalRow {
@@ -81,11 +80,12 @@ fn parse_ifeval_jsonl(content: &str) -> Result<Vec<IFEvalRow>> {
         .collect()
 }
 
-fn create_verifiers(instruction_ids: &[String]) -> Vec<InstructionVerifier> {
+fn create_verifiers(instruction_ids: &[String], prompt: &str) -> Vec<InstructionVerifier> {
+    let keyword = extract_keyword_from_prompt(prompt);
     let mut verifiers = Vec::new();
 
     for id in instruction_ids {
-        if let Some(verifier) = create_single_verifier(id) {
+        if let Some(verifier) = create_single_verifier(id, keyword.as_deref()) {
             verifiers.push(verifier);
         }
     }
@@ -93,7 +93,7 @@ fn create_verifiers(instruction_ids: &[String]) -> Vec<InstructionVerifier> {
     verifiers
 }
 
-fn create_single_verifier(id: &str) -> Option<InstructionVerifier> {
+fn create_single_verifier(id: &str, keyword: Option<&str>) -> Option<InstructionVerifier> {
     match id {
         // Length constraints
         "word_count_more_than_20" => Some(InstructionVerifier {
@@ -121,19 +121,28 @@ fn create_single_verifier(id: &str) -> Option<InstructionVerifier> {
             check_fn: Arc::new(|text| word_count(text) == 20),
         }),
 
-        // Keyword inclusion
-        "word_count_keyword_3_times" => Some(InstructionVerifier {
-            id: id.to_string(),
-            check_fn: Arc::new(|text| keyword_count(text, "AI") >= 3),
-        }),
-        "word_count_keyword_4_times" => Some(InstructionVerifier {
-            id: id.to_string(),
-            check_fn: Arc::new(|text| keyword_count(text, "AI") >= 4),
-        }),
-        "word_count_keyword_2_times" => Some(InstructionVerifier {
-            id: id.to_string(),
-            check_fn: Arc::new(|text| keyword_count(text, "AI") >= 2),
-        }),
+        // Keyword inclusion (keyword extracted from prompt; fallback to "AI")
+        "word_count_keyword_3_times" => {
+            let kw = keyword.unwrap_or("AI").to_string();
+            Some(InstructionVerifier {
+                id: id.to_string(),
+                check_fn: Arc::new(move |text| keyword_count(text, &kw) >= 3),
+            })
+        }
+        "word_count_keyword_4_times" => {
+            let kw = keyword.unwrap_or("AI").to_string();
+            Some(InstructionVerifier {
+                id: id.to_string(),
+                check_fn: Arc::new(move |text| keyword_count(text, &kw) >= 4),
+            })
+        }
+        "word_count_keyword_2_times" => {
+            let kw = keyword.unwrap_or("AI").to_string();
+            Some(InstructionVerifier {
+                id: id.to_string(),
+                check_fn: Arc::new(move |text| keyword_count(text, &kw) >= 2),
+            })
+        }
 
         // Keyword exclusion
         "word_count_no_word_the" => Some(InstructionVerifier {
@@ -202,9 +211,25 @@ fn word_count(text: &str) -> usize {
 }
 
 fn keyword_count(text: &str, keyword: &str) -> usize {
+    use regex::Regex;
     let text_lower = text.to_lowercase();
     let keyword_lower = keyword.to_lowercase();
-    text_lower.matches(&keyword_lower).count()
+    let pattern = format!(r"\b{}\b", regex::escape(&keyword_lower));
+    let re = match Regex::new(&pattern) {
+        Ok(re) => re,
+        Err(_) => return 0,
+    };
+    re.find_iter(&text_lower).count()
+}
+
+/// Extract the target keyword from an IFEval prompt.
+/// Matches patterns like: keyword 'X', word "X", the keyword 'X', the word "X".
+fn extract_keyword_from_prompt(prompt: &str) -> Option<String> {
+    use regex::Regex;
+    let re = Regex::new(r#"(?:the\s+)?(?:keyword|word)\s+['\"]([A-Za-z0-9_-]+)['\"]"#).ok()?;
+    re.captures(prompt)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 fn contains_numbered_list(text: &str, count: usize) -> bool {
@@ -257,7 +282,7 @@ impl Benchmark for IFEvalBenchmark {
             (row, idx)
         };
 
-        let verifiers = create_verifiers(&row.instruction_ids);
+        let verifiers = create_verifiers(&row.instruction_ids, &row.prompt);
 
         // Skip if no verifiers implemented
         if verifiers.is_empty() {
@@ -385,7 +410,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_word_count_more_than_20() {
-        let verifier = create_single_verifier("word_count_more_than_20").unwrap();
+        let verifier = create_single_verifier("word_count_more_than_20", None).unwrap();
         let short = "hello world";
         let long = (0..25)
             .map(|i| format!("word{}", i))
@@ -397,7 +422,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_word_count_less_than_20() {
-        let verifier = create_single_verifier("word_count_less_than_20").unwrap();
+        let verifier = create_single_verifier("word_count_less_than_20", None).unwrap();
         let short = "hello world";
         let long = (0..25)
             .map(|i| format!("word{}", i))
@@ -409,7 +434,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_word_count_equal_to_20() {
-        let verifier = create_single_verifier("word_count_equal_to_20").unwrap();
+        let verifier = create_single_verifier("word_count_equal_to_20", None).unwrap();
         let exact = (0..20)
             .map(|i| format!("word{}", i))
             .collect::<Vec<_>>()
@@ -424,7 +449,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_keyword_count() {
-        let verifier3 = create_single_verifier("word_count_keyword_3_times").unwrap();
+        let verifier3 = create_single_verifier("word_count_keyword_3_times", Some("AI")).unwrap();
         let text = "AI AI AI";
         assert!((verifier3.check_fn)(text));
         let too_few = "AI AI";
@@ -433,21 +458,21 @@ mod tests {
 
     #[test]
     fn create_single_verifier_no_word_the() {
-        let verifier = create_single_verifier("word_count_no_word_the").unwrap();
+        let verifier = create_single_verifier("word_count_no_word_the", None).unwrap();
         assert!((verifier.check_fn)("please avoid forbidden terms here"));
         assert!(!(verifier.check_fn)("the cat sat"));
     }
 
     #[test]
     fn create_single_verifier_no_word_and() {
-        let verifier = create_single_verifier("word_count_no_word_and").unwrap();
+        let verifier = create_single_verifier("word_count_no_word_and", None).unwrap();
         assert!((verifier.check_fn)("or but nor"));
         assert!(!(verifier.check_fn)("cats and dogs"));
     }
 
     #[test]
     fn create_single_verifier_list_3_items() {
-        let verifier = create_single_verifier("list_3_items").unwrap();
+        let verifier = create_single_verifier("list_3_items", None).unwrap();
         let text = "1. apples\n2. bananas\n3. cherries";
         assert!((verifier.check_fn)(text));
         let insufficient = "1. apples\n2. bananas";
@@ -456,7 +481,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_write_in_all_caps() {
-        let verifier = create_single_verifier("write_in_all_caps").unwrap();
+        let verifier = create_single_verifier("write_in_all_caps", None).unwrap();
         assert!((verifier.check_fn)("HELLO WORLD TEST"));
         // NOTE: impl counts words containing any alphabetic char, so lowercase passes too.
         assert!((verifier.check_fn)("hello world test"));
@@ -467,7 +492,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_write_in_lowercase() {
-        let verifier = create_single_verifier("write_in_lowercase").unwrap();
+        let verifier = create_single_verifier("write_in_lowercase", None).unwrap();
         assert!((verifier.check_fn)("hello world test"));
         // NOTE: impl requires only that alphabetic words exist.
         assert!((verifier.check_fn)("HELLO WORLD TEST"));
@@ -476,7 +501,7 @@ mod tests {
 
     #[test]
     fn create_single_verifier_unknown_returns_none() {
-        assert!(create_single_verifier("unknown_instruction").is_none());
+        assert!(create_single_verifier("unknown_instruction", None).is_none());
     }
 
     // --- parse_ifeval_jsonl tests ---
@@ -516,13 +541,13 @@ mod tests {
             "unknown_instruction".to_string(),
             "write_in_lowercase".to_string(),
         ];
-        let verifiers = create_verifiers(&ids);
+        let verifiers = create_verifiers(&ids, "");
         assert_eq!(verifiers.len(), 2);
     }
 
     #[test]
     fn create_verifiers_empty() {
-        let verifiers = create_verifiers(&[]);
+        let verifiers = create_verifiers(&[], "");
         assert!(verifiers.is_empty());
     }
 

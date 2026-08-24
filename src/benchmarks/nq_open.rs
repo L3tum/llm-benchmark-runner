@@ -42,7 +42,7 @@ fn load_nq_open() -> Result<Vec<NQOpenItem>> {
         .join("llm-benchmark-runner")
         .join("nq_open");
     let path = cache_dir.join("NQ-Open.json");
-    let url = "https://huggingface.co/datasets/nq_open/resolve/main/nq_open/validation-00000-of-00001.parquet";
+    let url = crate::datasets::NQ_OPEN.url;
 
     if path.exists() {
         let content = fs::read_to_string(&path)?;

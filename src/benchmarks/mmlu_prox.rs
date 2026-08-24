@@ -31,7 +31,6 @@ impl Default for MmluProxBenchmark {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)] // subject field kept for schema alignment
 struct MmluProXItem {
     id: String,
     language: String,
@@ -39,7 +38,6 @@ struct MmluProXItem {
     question: String,
     choices: Vec<String>,
     correct_answer: String, // single letter
-    subject: String,
 }
 
 const ALL_LANGUAGES: &[&str] = &[
@@ -53,10 +51,7 @@ fn load_language(cache_dir: &std::path::Path, lang: &str) -> Result<Vec<MmluProX
         let content = fs::read_to_string(&path)?;
         return serde_json::from_str(&content).context("parse cached MMLU-ProX");
     }
-    let url = format!(
-        "https://huggingface.co/datasets/li-lab/MMLU-ProX/resolve/main/{}/test-00000-of-00001.parquet",
-        lang
-    );
+    let url = crate::datasets::MMLU_PROX_URL_TEMPLATE.replace("{0}", lang);
     println!("  Downloading MMLU-ProX language '{}'...", lang);
     let rows = download_parquet_records(&url, 3, 60, "llm-benchmark-runner")
         .with_context(|| format!("download MMLU-ProX {} parquet", lang))?;
@@ -88,11 +83,6 @@ fn load_language(cache_dir: &std::path::Path, lang: &str) -> Result<Vec<MmluProX
                 choices,
                 correct_answer: r
                     .get("answer")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                subject: r
-                    .get("src")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),

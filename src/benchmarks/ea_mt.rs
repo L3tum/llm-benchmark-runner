@@ -29,22 +29,12 @@ impl Default for EAMTBenchmark {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // entities field kept for schema alignment
 struct EAItem {
     sentence_id: String,
     source_language: String,
     target_language: String,
     sentence: String, // source sentence
     target: String,   // reference translation
-    entities: Vec<Entity>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)] // entity fields kept for schema alignment
-struct Entity {
-    translation: String,
-    #[serde(default)]
-    mention: String,
 }
 
 /// Raw schema of the current EA-MT per-language JSONL files.
@@ -62,23 +52,14 @@ struct RawEAItem {
 #[derive(Debug, Deserialize)]
 struct RawTarget {
     translation: String,
-    #[serde(default)]
-    mention: String,
 }
 
 impl From<RawEAItem> for EAItem {
     fn from(r: RawEAItem) -> Self {
-        let entities: Vec<Entity> = r
+        let target = r
             .targets
-            .into_iter()
-            .map(|t| Entity {
-                translation: t.translation,
-                mention: t.mention,
-            })
-            .collect();
-        let target = entities
             .first()
-            .map(|e| e.translation.clone())
+            .map(|t| t.translation.clone())
             .unwrap_or_default();
         EAItem {
             sentence_id: r.id,
@@ -86,7 +67,6 @@ impl From<RawEAItem> for EAItem {
             target_language: r.target_language,
             sentence: r.source,
             target,
-            entities,
         }
     }
 }
@@ -108,10 +88,7 @@ fn load_eamt_dataset() -> Vec<EAItem> {
         let path = cache_dir.join(format!("test-{}.jsonl", locale));
         if !path.exists() {
             println!("  Downloading EA-MT test ({})...", locale);
-            let url = format!(
-                "https://huggingface.co/datasets/sapienzanlp/ea-mt-benchmark/resolve/main/data/test/{}.jsonl",
-                locale
-            );
+            let url = crate::datasets::EA_MT_URL_TEMPLATE.replace("{0}", locale);
             let bytes = download_with_retry_bytes(&url, 3, 60, "llm-benchmark-runner")
                 .expect("Failed to download EA-MT");
             fs::write(&path, &bytes).expect("Failed to save EA-MT");
@@ -224,7 +201,6 @@ mod tests {
             source: "Hello world".into(),
             targets: vec![RawTarget {
                 translation: "你好世界".into(),
-                mention: "world".into(),
             }],
         };
         let item: EAItem = EAItem::from(raw);
@@ -233,8 +209,6 @@ mod tests {
         assert_eq!(item.source_language, "en");
         assert_eq!(item.target_language, "zh");
         assert_eq!(item.sentence, "Hello world");
-        assert_eq!(item.entities.len(), 1);
-        assert_eq!(item.entities[0].mention, "world");
     }
 
     #[test]
@@ -247,18 +221,15 @@ mod tests {
             targets: vec![
                 RawTarget {
                     translation: "premier".into(),
-                    mention: "".into(),
                 },
                 RawTarget {
                     translation: "second".into(),
-                    mention: "".into(),
                 },
             ],
         };
         let item: EAItem = EAItem::from(raw);
         // target should be the first translation
         assert_eq!(item.target, "premier");
-        assert_eq!(item.entities.len(), 2);
     }
 
     #[test]
@@ -272,7 +243,6 @@ mod tests {
         };
         let item: EAItem = EAItem::from(raw);
         assert_eq!(item.target, "");
-        assert!(item.entities.is_empty());
     }
 
     #[test]
