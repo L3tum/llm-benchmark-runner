@@ -26,6 +26,7 @@ pub struct EncodeInstance {
 pub struct EncodeState {
     pub instances: Vec<EncodeInstance>,
     pub current_idx: usize,
+    pub completed_ids: std::collections::HashSet<String>,
 }
 
 /// Configuration for a parameterized encode/decode benchmark instance.
@@ -75,6 +76,7 @@ impl EncodeDecodeBenchmark {
             state: Mutex::new(EncodeState {
                 instances: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -126,6 +128,7 @@ fn load_words(state: &mut EncodeState, config: &yaml_serde::Value, cfg: &EncodeD
         state.instances.truncate(n);
     }
     state.current_idx = 0;
+    state.completed_ids.clear();
 }
 
 impl Benchmark for EncodeDecodeBenchmark {
@@ -139,6 +142,21 @@ impl Benchmark for EncodeDecodeBenchmark {
 
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::StringManipulation
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.instances.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
@@ -155,13 +173,19 @@ impl Benchmark for EncodeDecodeBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (instance, task_id) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.instances.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.instances.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let instance = state.instances[idx].clone();
+                state.current_idx += 1;
+                break (instance, format!("task-{}", idx));
             }
-            let instance = state.instances[state.current_idx].clone();
-            let idx = state.current_idx;
-            state.current_idx += 1;
-            (instance, format!("task-{}", idx))
         };
 
         if self.cfg.use_tools {
@@ -922,6 +946,7 @@ mod tests {
                 is_encode: true,
             }],
             current_idx: 0,
+            completed_ids: std::collections::HashSet::new(),
         };
         let json = serde_json::to_string(&state).unwrap();
         let back: EncodeState = serde_json::from_str(&json).unwrap();

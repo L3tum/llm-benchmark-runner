@@ -83,6 +83,7 @@ pub struct KldBenchmark {
 struct KldState {
     prompts: Vec<String>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for KldBenchmark {
@@ -91,6 +92,7 @@ impl Default for KldBenchmark {
             state: Mutex::new(KldState {
                 prompts: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -155,6 +157,25 @@ impl Benchmark for KldBenchmark {
 
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::Similarity
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.prompts.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
@@ -275,6 +296,7 @@ impl Benchmark for KldBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.prompts = prompts;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -286,13 +308,19 @@ impl Benchmark for KldBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (prompt, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.prompts.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.prompts.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let prompt = state.prompts[idx].clone();
+                state.current_idx += 1;
+                break (prompt, idx);
             }
-            let idx = state.current_idx;
-            let prompt = state.prompts[idx].clone();
-            state.current_idx += 1;
-            (prompt, idx)
         };
 
         match tracker.chat_completion_logprobs_with_usage(

@@ -198,6 +198,10 @@ enum Commands {
         config: String,
         #[arg(long)]
         no_resume: bool,
+        /// Print each task's question, expected answer, and predicted answer
+        /// as a fixed-width block while running, for live inspection.
+        #[arg(long)]
+        live: bool,
     },
     TestModels {
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
@@ -222,6 +226,30 @@ enum Commands {
     },
     /// Generate a mock report with synthetic minebench data for testing the voxel viewer.
     MockReport,
+    /// Browse individual questions, the model's answer, and the expected answer
+    /// from a saved results file — useful for auditing why a pass rate is what it is.
+    Browse {
+        #[arg(short, long, default_value = RESULTS_FILE)]
+        results: String,
+        /// Only show tasks for this model (display name).
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Only show tasks for this benchmark (e.g. mmlu_pro).
+        #[arg(short, long)]
+        bench: Option<String>,
+        /// Only show failed tasks.
+        #[arg(long)]
+        wrong: bool,
+        /// Start offset (0-indexed) into the matching task list, for paging.
+        #[arg(short, long, default_value_t = 0)]
+        start: usize,
+        /// Max tasks to show (0 = all). Default 100.
+        #[arg(short, long, default_value_t = 100)]
+        limit: usize,
+        /// Dump each task's raw metadata as JSON instead of the pretty format.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -231,7 +259,7 @@ fn main() -> Result<()> {
     ctrlc::set_handler(stop_model_and_exit).expect("Failed to set Ctrl-C handler");
 
     match cli.command {
-        Commands::Run { config, no_resume } => run_benchmarks(&config, no_resume),
+        Commands::Run { config, no_resume, live } => run_benchmarks(&config, no_resume, live),
         Commands::TestModels { config } => test_models(&config),
         Commands::Report {
             results,
@@ -244,10 +272,19 @@ fn main() -> Result<()> {
             results,
             output,
         } => generate_comparison_reports(&config, &results, &output),
+        Commands::Browse {
+            results,
+            model,
+            bench,
+            wrong,
+            start,
+            limit,
+            json,
+        } => browse_results(&results, model.as_deref(), bench.as_deref(), wrong, start, limit, json),
     }
 }
 
-fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
+fn run_benchmarks(config_path: &str, no_resume: bool, live: bool) -> Result<()> {
     println!("Loading config: {}", config_path);
     let config = config::load_config(config_path)?;
     if config.docker.mount_docker_socket {
@@ -269,6 +306,7 @@ fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
     let existing_results = if !no_resume {
         load_existing_results(RESULTS_FILE)?
     } else {
+        runner::clear_all_checkpoints();
         None
     };
     // Build completed and failed benchmark tracking per model from any saved run
@@ -340,11 +378,31 @@ fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
             continue;
         }
 
-        // Only re-run the failed benchmarks; use completed list for context
-        let benchmarks_to_run: Vec<String> = if !model_failed_benchmarks.is_empty() {
-            model_failed_benchmarks.clone()
-        } else {
-            benchmarks.clone()
+        // Skip already-completed benchmarks; re-run the rest (failed + not-yet-attempted)
+        let benchmarks_to_run: Vec<String> = benchmarks
+            .iter()
+            .filter(|b| !model_completed_benchmarks.contains(b))
+            .cloned()
+            .collect();
+
+        // Persist results after each benchmark so an interrupted run (Ctrl-C)
+        // records the benchmarks completed so far: the next resume skips them
+        // instead of re-running. Previously this only happened after the whole
+        // model finished, so every interrupted restart re-ran earlier benchmarks
+        // (e.g. carwash) even though their results were already final.
+        let mut persist_progress = |partial: &HashMap<String, BenchmarkResult>,
+                                   successful: &[String],
+                                   failed: &[String]| -> Result<()> {
+            persist_model_progress(
+                &mut all_models_results,
+                &mut completed_benchmarks_per_model,
+                &mut failed_benchmarks_per_model,
+                &model.display_name,
+                partial,
+                successful,
+                failed,
+                RESULTS_FILE,
+            )
         };
 
         let (model_result, new_successful, new_failed, per_bench_timings) = runner::run_model(
@@ -353,6 +411,10 @@ fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
             &config.benchmark,
             &config.docker,
             &model_completed_benchmarks,
+            no_resume,
+            config.max_concurrency,
+            live,
+            &mut persist_progress,
         )?;
         // Merge per-model timings into running-sum accumulator.
         timings.merge(per_bench_timings);
@@ -426,7 +488,13 @@ fn run_benchmarks(config_path: &str, no_resume: bool) -> Result<()> {
 
     // Save final results JSON (with both models and kld_pairwise).
     let output_dir = Path::new("benchmark_results");
-    save_final_results(&all_models_results, &kld_pairwise)?;
+    save_final_results(
+        &all_models_results,
+        &completed_benchmarks_per_model,
+        &failed_benchmarks_per_model,
+        &kld_pairwise,
+        RESULTS_FILE,
+    )?;
 
     // Generate reports from in-memory results, passing per-benchmark, per-model BenchmarkResult objects
     report::generate_reports(
@@ -493,37 +561,40 @@ fn run_post_execute(
 }
 
 /// Write the final results JSON (models + kld_pairwise) atomically to RESULTS_FILE.
+///
+/// Reuses `build_model_json` so the persisted `benchmarks_completed`/
+/// `benchmarks_failed` resume metadata stays in sync with `save_results` —
+/// this final save overwrites the mid-run file, so it must preserve resume state
+/// or completed benchmarks would be re-run on the next launch.
 fn save_final_results(
     all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
+    completed_per_model: &HashMap<String, Vec<String>>,
+    failed_per_model: &HashMap<String, Vec<String>>,
     kld_pairwise: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
 ) -> Result<()> {
-    fs::create_dir_all(Path::new("benchmark_results"))?;
-
-    // Build the final JSON for saving: models with all benchmark results + kld_pairwise
-    let mut models_json = serde_json::Map::new();
-    for (model_name, bench_results) in all_models_results {
-        let mut model_data = serde_json::Map::new();
-        let mut bench_json = serde_json::Map::new();
-        for (bench_name, result) in bench_results {
-            bench_json.insert(
-                bench_name.clone(),
-                serde_json::to_value(result).unwrap_or(serde_json::json!(null)),
-            );
-        }
-        model_data.insert(
-            "benchmarks".to_string(),
-            serde_json::Value::Object(bench_json),
-        );
-        models_json.insert(model_name.clone(), serde_json::Value::Object(model_data));
+    if let Some(parent) = Path::new(path).parent() {
+        fs::create_dir_all(parent)?;
     }
+
+    let models_json: serde_json::Map<String, serde_json::Value> = all_models_results
+        .iter()
+        .map(|(model_name, bench_results)| {
+            (
+                model_name.clone(),
+                build_model_json(model_name, bench_results, completed_per_model, failed_per_model),
+            )
+        })
+        .collect();
+
     let final_results = serde_json::json!({
         "models": models_json,
         "kld_pairwise": kld_pairwise,
     });
-    let tmp_path = format!("{}.tmp", RESULTS_FILE);
+    let tmp_path = format!("{}.tmp", path);
     let json = serde_json::to_string_pretty(&final_results)?;
     fs::write(&tmp_path, json)?;
-    fs::rename(&tmp_path, RESULTS_FILE)?;
+    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -690,38 +761,265 @@ fn deserialize_models_results(
         .unwrap_or_default()
 }
 
+/// Build the per-model JSON object shared by both result writers.
+///
+/// Centralizing this keeps `save_results` (mid-run) and `save_final_results`
+/// (end-of-run) in sync — the final save overwrites the mid-run file, so a
+/// divergence here would silently drop `benchmarks_completed`/`benchmarks_failed`
+/// and break resume.
+fn build_model_json(
+    model_name: &str,
+    bench_results: &HashMap<String, BenchmarkResult>,
+    completed_per_model: &HashMap<String, Vec<String>>,
+    failed_per_model: &HashMap<String, Vec<String>>,
+) -> serde_json::Value {
+    let bench_values: serde_json::Map<String, serde_json::Value> = bench_results
+        .iter()
+        .map(|(bench_name, result)| {
+            (
+                bench_name.clone(),
+                serde_json::to_value(result).unwrap_or(serde_json::json!(null)),
+            )
+        })
+        .collect();
+    serde_json::json!({
+        "benchmarks": bench_values,
+        "benchmarks_completed": completed_per_model
+            .get(model_name)
+            .cloned()
+            .unwrap_or_default(),
+        "benchmarks_failed": failed_per_model
+            .get(model_name)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
+/// Browse individual questions / answers from a saved results file.
+///
+/// Results are stored at `models.<model>.benchmarks.<bench>.raw.per_task[]`,
+/// each entry carrying `task_id`, `passed`, `score`, `categories`, and a
+/// benchmark-specific `metadata` object (MCQ benchmarks store
+/// `question`/`expected`/`predicted`; ifeval stores `instruction_results`;
+/// carwash stores `response`). This command renders whatever is present.
+fn browse_results(
+    results_path: &str,
+    model_filter: Option<&str>,
+    bench_filter: Option<&str>,
+    wrong_only: bool,
+    start: usize,
+    limit: usize,
+    as_json: bool,
+) -> Result<()> {
+    let content = fs::read_to_string(results_path)
+        .map_err(|e| anyhow::anyhow!("Could not read results file '{}': {}", results_path, e))?;
+    let results_json: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| anyhow::anyhow!("Invalid JSON in '{}': {}", results_path, e))?;
+
+    let models = match results_json.get("models") {
+        Some(m) if m.is_object() => m.as_object().unwrap(),
+        _ => return Err(anyhow::anyhow!("No 'models' object in results file. Has a run completed?")),
+    };
+
+    // Collect (model, bench, task) tuples in a stable order.
+    let mut collected: Vec<(&str, &str, &serde_json::Value)> = Vec::new();
+    for (model_name, model_val) in models {
+        if let Some(model_filter) = model_filter
+            && model_name != model_filter
+        {
+            continue;
+        }
+        let Some(benchmarks) = model_val.get("benchmarks").and_then(|b| b.as_object()) else {
+            continue;
+        };
+        for (bench_name, bench_val) in benchmarks {
+            if let Some(bench_filter) = bench_filter
+                && bench_name != bench_filter
+            {
+                continue;
+            }
+            let Some(per_task) = bench_val
+                .get("raw")
+                .and_then(|r| r.get("per_task"))
+                .and_then(|t| t.as_array())
+            else {
+                continue;
+            };
+            for task in per_task {
+                if wrong_only && task.get("passed").and_then(|p| p.as_bool()) == Some(true) {
+                    continue;
+                }
+                collected.push((model_name.as_str(), bench_name.as_str(), task));
+            }
+        }
+    }
+
+    let total_matching = collected.len();
+    if total_matching == 0 {
+        println!("No tasks matched (model={:?}, bench={:?}, wrong_only={}).", model_filter, bench_filter, wrong_only);
+        return Ok(());
+    }
+
+    // Apply paging: [start, start+limit). limit == 0 means unlimited.
+    let end = if limit == 0 {
+        total_matching
+    } else {
+        (start + limit).min(total_matching)
+    };
+    let to_show = if start >= total_matching {
+        0
+    } else {
+        end.saturating_sub(start)
+    };
+
+    let limit_desc = if limit == 0 {
+        "all".to_string()
+    } else {
+        limit.to_string()
+    };
+    println!(
+        "{} matching task(s) (start={}, limit={}).\n",
+        total_matching, start, limit_desc
+    );
+
+    for (offset, (model_name, bench_name, task)) in collected.iter().enumerate().skip(start).take(to_show) {
+        let task_id = task.get("task_id").and_then(|v| v.as_str()).unwrap_or("?");
+        let passed = task.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let score = task.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let verdict = if passed { "PASSED" } else { "FAILED" };
+        let cats: Vec<String> = task
+            .get("categories")
+            .and_then(|c| c.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let cat_str = if cats.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", cats.join(", "))
+        };
+
+        println!(
+            "──── [{}] {}/{}  {}  score={:.2}{}  (#{})",
+            bench_name, model_name, task_id, verdict, score, cat_str, offset
+        );
+
+        if as_json {
+            let null = serde_json::Value::Null;
+            let meta = task.get("metadata").unwrap_or(&null);
+            println!("  {}", serde_json::to_string_pretty(meta).unwrap_or_else(|_| "null".into()));
+            continue;
+        }
+
+        let null = serde_json::Value::Null;
+        let meta = task.get("metadata").unwrap_or(&null);
+        // MCQ knowledge benchmarks: question / expected / predicted.
+        if let Some(q) = meta.get("question").and_then(|v| v.as_str()) {
+            println!("  Question : {}", q);
+        } else if let Some(inst) = meta.get("instruction_results") {
+            // IFEval: show how many instructions were followed plus their results.
+            let followed = meta.get("instruction_followed").and_then(|v| v.as_u64());
+            let total_inst = meta.get("instruction_total").and_then(|v| v.as_u64());
+            if let (Some(f), Some(t)) = (followed, total_inst) {
+                println!("  Instructions: {}/{} followed", f, t);
+            }
+            println!("  Results    : {}", inst.to_string());
+        } else if let Some(resp) = meta.get("response").and_then(|v| v.as_str()) {
+            // carwash: show the raw response.
+            println!("  Response   : {}", resp);
+        }
+
+        if let Some(expected) = meta.get("expected").and_then(|v| v.as_str()) {
+            let text = meta.get("expected_text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                println!("  Expected : {}", expected);
+            } else {
+                println!("  Expected : {} ({})", expected, text);
+            }
+        }
+        if let Some(predicted) = meta.get("predicted").and_then(|v| v.as_str()) {
+            let mark = if predicted.is_empty() { "(none)" } else { "" };
+            let text = meta.get("predicted_text").and_then(|v| v.as_str()).unwrap_or("");
+            if text.is_empty() {
+                println!("  Predicted: {}{}", predicted, mark);
+            } else {
+                println!("  Predicted: {} {} ({})", predicted, mark, text);
+            }
+        }
+        // Any other metadata keys we didn't surface explicitly.
+        let surfaced: Vec<&str> = vec![
+            "question",
+            "expected",
+            "predicted",
+            "expected_text",
+            "predicted_text",
+            "instruction_results",
+            "response",
+            "response_tail",
+        ];
+        if let Some(tail) = meta.get("response_tail").and_then(|v| v.as_str()) {
+            println!("  Tail     : …{}", tail);
+        }
+        let extra: Vec<String> = meta
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .filter(|(k, _)| !surfaced.contains(&k.as_str()))
+                    .map(|(k, v)| format!("{}: {}", k, v))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !extra.is_empty() {
+            println!("  Extra      : {}", extra.join("  "));
+        }
+    }
+
+    if to_show < total_matching {
+        println!("\n… {} more task(s) not shown. Use --start {} to continue.", total_matching - to_show, start + to_show);
+    }
+
+    Ok(())
+}
+
+/// Merge one model's partial in-run state into the resume bookkeeping and
+/// persist it to `path`, so a run interrupted mid-model records the benchmarks
+/// completed so far and the next resume skips them instead of re-running.
+///
+/// `successful` is the model's FULL completed list (run_model seeds it from
+/// previously-completed benchmarks); `failed` is this run's failures.
+fn persist_model_progress(
+    all_models_results: &mut HashMap<String, HashMap<String, BenchmarkResult>>,
+    completed_per_model: &mut HashMap<String, Vec<String>>,
+    failed_per_model: &mut HashMap<String, Vec<String>>,
+    model_name: &str,
+    partial_results: &HashMap<String, BenchmarkResult>,
+    successful: &[String],
+    failed: &[String],
+    path: &str,
+) -> Result<()> {
+    all_models_results
+        .entry(model_name.to_string())
+        .or_default()
+        .extend(partial_results.iter().map(|(k, v)| (k.clone(), v.clone())));
+    completed_per_model.insert(model_name.to_string(), successful.to_vec());
+    failed_per_model.insert(model_name.to_string(), failed.to_vec());
+    save_results(all_models_results, completed_per_model, failed_per_model, path)
+}
+
 fn save_results(
     all_models_results: &HashMap<String, HashMap<String, BenchmarkResult>>,
     completed_per_model: &HashMap<String, Vec<String>>,
     failed_per_model: &HashMap<String, Vec<String>>,
     path: &str,
 ) -> Result<()> {
-    // Convert all_models_results to serde_json::Value, attaching each model's
-    // OWN completed/failed lists (not the most recently processed model's).
+    // Each model carries its OWN completed/failed lists (not the most recently
+    // processed model's).
     let models_json: serde_json::Map<String, serde_json::Value> = all_models_results
         .iter()
         .map(|(model_name, bench_results)| {
-            let bench_values: serde_json::Map<String, serde_json::Value> = bench_results
-                .iter()
-                .map(|(bench_name, result)| {
-                    (
-                        bench_name.clone(),
-                        serde_json::to_value(result).unwrap_or(serde_json::json!(null)),
-                    )
-                })
-                .collect();
-            let model_value = serde_json::json!({
-                "benchmarks": bench_values,
-                "benchmarks_completed": completed_per_model
-                    .get(model_name)
-                    .cloned()
-                    .unwrap_or_default(),
-                "benchmarks_failed": failed_per_model
-                    .get(model_name)
-                    .cloned()
-                    .unwrap_or_default(),
-            });
-            (model_name.clone(), model_value)
+            (
+                model_name.clone(),
+                build_model_json(model_name, bench_results, completed_per_model, failed_per_model),
+            )
         })
         .collect();
 
@@ -838,6 +1136,117 @@ mod tests {
         assert!(st.completed_benchmarks_per_model.is_empty());
         assert!(st.failed_benchmarks_per_model.is_empty());
         assert!(st.all_models_results.is_empty());
+    }
+
+    // Regression: the end-of-run save overwrites the mid-run results file. If it
+    // omits benchmarks_completed/benchmarks_failed, the next launch can't tell
+    // which benchmarks are done and re-runs everything (e.g. carwash). The shared
+    // builder must always attach both lists per model.
+    #[test]
+    fn build_model_json_always_carries_resume_metadata() {
+        let completed = HashMap::from([("M".to_string(), vec!["carwash".to_string()])]);
+        let failed = HashMap::from([("M".to_string(), vec!["gpqa".to_string()])]);
+        let v = build_model_json("M", &HashMap::new(), &completed, &failed);
+
+        let got_completed: Vec<String> = v["benchmarks_completed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        let got_failed: Vec<String> = v["benchmarks_failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(got_completed, vec!["carwash".to_string()]);
+        assert_eq!(got_failed, vec!["gpqa".to_string()]);
+
+        // Unknown model → both lists present but empty (not omitted).
+        let v2 = build_model_json("Other", &HashMap::new(), &completed, &failed);
+        assert!(v2["benchmarks_completed"].as_array().unwrap().is_empty());
+        assert!(v2["benchmarks_failed"].as_array().unwrap().is_empty());
+    }
+
+    // Round-trip: a file written by the final save (models + kld_pairwise) must
+    // still be resumable — completed benchmarks are recognized on reload.
+    #[test]
+    fn final_save_roundtrip_preserves_completed() {        // The model must appear in all_models_results for its entry (and thus its
+        // completed/failed lists) to be written to the JSON.
+        let mut all = HashMap::new();
+        all.insert("M".to_string(), HashMap::new());
+        let completed = HashMap::from([("M".to_string(), vec!["carwash".to_string()])]);
+        let failed = HashMap::new();
+        let kld = serde_json::Map::new();
+        let path = std::env::temp_dir().join(format!("lbr_final_save_{}.json", std::process::id()));
+        let path_str = path.to_str().unwrap();
+        save_final_results(&all, &completed, &failed, &kld, path_str).unwrap();
+
+        let reloaded = load_existing_results(path_str).unwrap().unwrap();
+        let st = load_resume_state(Some(&reloaded));
+        assert_eq!(
+            st.completed_benchmarks_per_model.get("M"),
+            Some(&vec!["carwash".to_string()])
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // Regression: an interrupted run (Ctrl-C mid-model) must still record the
+    // benchmarks that completed earlier in the model, or the next resume
+    // re-runs them (e.g. carwash). Per-benchmark persistence + reload must
+    // round-trip the completed list AND the results themselves.
+    #[test]
+    fn persist_model_progress_survives_interrupted_run() {
+        let mut all: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
+        let mut completed: HashMap<String, Vec<String>> = HashMap::new();
+        let mut failed: HashMap<String, Vec<String>> = HashMap::new();
+
+        // carwash finishes; run_model's completed list carries it.
+        let mut partial: HashMap<String, BenchmarkResult> = HashMap::new();
+        partial.insert(
+            "carwash".to_string(),
+            BenchmarkResult {
+                scores: std::collections::BTreeMap::new(),
+                breakdowns: std::collections::BTreeMap::new(),
+                error_classification: std::collections::BTreeMap::new(),
+                artifacts: vec![],
+                diagnostics: vec![],
+                raw: serde_json::json!({ "pass": true }),
+            },
+        );
+        let path = std::env::temp_dir().join(format!("lbr_mid_run_{}.json", std::process::id()));
+        let path_str = path.to_str().unwrap();
+        persist_model_progress(
+            &mut all,
+            &mut completed,
+            &mut failed,
+            "Medium",
+            &partial,
+            &["carwash".to_string()],
+            &[],
+            path_str,
+        )
+        .unwrap();
+
+        // Simulate the Ctrl-C: reload the file exactly like a fresh `run` does.
+        let reloaded = load_existing_results(path_str).unwrap().unwrap();
+        let st = load_resume_state(Some(&reloaded));
+        assert_eq!(
+            st.completed_benchmarks_per_model.get("Medium"),
+            Some(&vec!["carwash".to_string()]),
+            "carwash must be recognized as completed after an interrupted run"
+        );
+        assert!(
+            st.failed_benchmarks_per_model.get("Medium").unwrap().is_empty()
+        );
+        let model = st.all_models_results.get("Medium").unwrap();
+        assert!(
+            model.contains_key("carwash"),
+            "the completed benchmark's result must be persisted, not just its status"
+        );
+        assert_eq!(model["carwash"].raw["pass"], true);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

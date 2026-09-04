@@ -15,6 +15,16 @@ pub struct Config {
     /// Optional list of model comparisons to generate filtered reports for.
     #[serde(default)]
     pub comparisons: Vec<Comparison>,
+    /// Max number of tasks to run concurrently within a benchmark (default 1 =
+    /// sequential). Only takes effect for benchmarks that opt in via
+    /// `Benchmark::max_parallel`. Note: each worker gets its own HTTP session,
+    /// so a per-model `rate_limit_ms` applies *per worker*, not in total.
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+}
+
+fn default_max_concurrency() -> usize {
+    1
 }
 
 #[derive(Debug, Deserialize)]

@@ -16,6 +16,7 @@ pub struct HaluBenchBenchmark {
 struct HalUBenchState {
     items: Vec<HalUBenchItem>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for HaluBenchBenchmark {
@@ -24,6 +25,7 @@ impl Default for HaluBenchBenchmark {
             state: Mutex::new(HalUBenchState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -169,7 +171,27 @@ impl Benchmark for HaluBenchBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
     }
 
     fn execute_one(
@@ -180,13 +202,19 @@ impl Benchmark for HaluBenchBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (item, idx);
             }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
-            (item, idx)
         };
 
         let system_prompt = "You are a question-answering assistant that must answer based ONLY on the provided context. If the context doesn't contain enough information to answer the question, respond with 'I cannot answer this from the given context.' Do not use outside knowledge.";

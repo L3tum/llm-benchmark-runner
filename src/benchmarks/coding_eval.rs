@@ -20,6 +20,7 @@ pub struct CodingEvalBenchmark {
 struct CodingEvalState {
     items: Vec<serde_json::Value>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: Option<CodingEvalConfig>,
 }
 
@@ -29,6 +30,7 @@ impl Default for CodingEvalBenchmark {
             state: Mutex::new(CodingEvalState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: None,
             }),
         }
@@ -41,6 +43,7 @@ pub struct HumanEvalBenchmark {
 struct HumanEvalState {
     items: Vec<serde_json::Value>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: Option<CodingEvalConfig>,
 }
 
@@ -50,6 +53,7 @@ impl Default for HumanEvalBenchmark {
             state: Mutex::new(HumanEvalState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: None,
             }),
         }
@@ -62,6 +66,7 @@ pub struct HumanEvalPlusBenchmark {
 struct HumanEvalPlusState {
     items: Vec<serde_json::Value>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: Option<CodingEvalConfig>,
 }
 
@@ -71,6 +76,7 @@ impl Default for HumanEvalPlusBenchmark {
             state: Mutex::new(HumanEvalPlusState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: None,
             }),
         }
@@ -83,6 +89,7 @@ pub struct MbppPlusBenchmark {
 struct MbppPlusState {
     items: Vec<serde_json::Value>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: Option<CodingEvalConfig>,
 }
 
@@ -92,6 +99,7 @@ impl Default for MbppPlusBenchmark {
             state: Mutex::new(MbppPlusState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: None,
             }),
         }
@@ -303,6 +311,21 @@ impl Benchmark for CodingEvalBenchmark {
         BenchmarkCategory::ShortContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let cfg = parse_config(config)?;
         let data_path = download_taskset(&cfg.tasksets[0])?;
@@ -312,6 +335,7 @@ impl Benchmark for CodingEvalBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items.into_iter().take(limit).collect();
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = Some(cfg);
         Ok(())
     }
@@ -324,14 +348,20 @@ impl Benchmark for CodingEvalBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (idx, item, cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
             let cfg = state.config.as_ref().expect("config not set").clone();
-            (idx, item, cfg)
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (idx, item, cfg);
+            }
         };
 
         let task_name = item
@@ -407,6 +437,21 @@ impl Benchmark for HumanEvalBenchmark {
         BenchmarkCategory::ShortContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let preset = preset_config(config, "humaneval", TaskType::HumanEval);
         let cfg = parse_config(&preset)?;
@@ -418,6 +463,7 @@ impl Benchmark for HumanEvalBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items.into_iter().take(limit).collect();
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = Some(cfg);
         Ok(())
     }
@@ -430,14 +476,20 @@ impl Benchmark for HumanEvalBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (idx, item, cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
             let cfg = state.config.as_ref().expect("config not set").clone();
-            (idx, item, cfg)
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (idx, item, cfg);
+            }
         };
 
         let task_name = item
@@ -484,6 +536,21 @@ impl Benchmark for HumanEvalPlusBenchmark {
         BenchmarkCategory::ShortContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let preset = preset_config(config, "humaneval_plus", TaskType::HumanEvalPlus);
         let cfg = parse_config(&preset)?;
@@ -495,6 +562,7 @@ impl Benchmark for HumanEvalPlusBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items.into_iter().take(limit).collect();
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = Some(cfg);
         Ok(())
     }
@@ -507,14 +575,20 @@ impl Benchmark for HumanEvalPlusBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (idx, item, cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
             let cfg = state.config.as_ref().expect("config not set").clone();
-            (idx, item, cfg)
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (idx, item, cfg);
+            }
         };
 
         let task_name = item
@@ -561,6 +635,21 @@ impl Benchmark for MbppPlusBenchmark {
         BenchmarkCategory::ShortContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let preset = preset_config(config, "mbpp_plus", TaskType::Mbpp);
         let cfg = parse_config(&preset)?;
@@ -572,6 +661,7 @@ impl Benchmark for MbppPlusBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items.into_iter().take(limit).collect();
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = Some(cfg);
         Ok(())
     }
@@ -584,14 +674,20 @@ impl Benchmark for MbppPlusBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (idx, item, cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
             let cfg = state.config.as_ref().expect("config not set").clone();
-            (idx, item, cfg)
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (idx, item, cfg);
+            }
         };
 
         let task_name = item

@@ -19,6 +19,7 @@ struct CruxEvalState {
     items: Vec<CruxEvalItem>,
     current_idx: usize,
     subset: CruxEvalSubset,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -35,6 +36,7 @@ impl Default for CruxEvalBenchmark {
                 items: Vec::new(),
                 current_idx: 0,
                 subset: CruxEvalSubset::Output,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -298,7 +300,23 @@ impl Benchmark for CruxEvalBenchmark {
         state.items = items;
         state.current_idx = 0;
         state.subset = subset;
+        state.completed_ids.clear();
         Ok(())
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
     }
 
     fn execute_one(
@@ -309,14 +327,20 @@ impl Benchmark for CruxEvalBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (item, idx, subset) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                let subset = state.subset;
+                break (item, idx, subset);
             }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
-            let subset = state.subset;
-            (item, idx, subset)
         };
 
         let system_prompt = match subset {

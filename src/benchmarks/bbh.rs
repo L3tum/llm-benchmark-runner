@@ -17,6 +17,7 @@ pub struct BbhBenchmark {
 struct BbhState {
     tasks: Vec<BbhTask>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for BbhBenchmark {
@@ -25,6 +26,7 @@ impl Default for BbhBenchmark {
             state: Mutex::new(BbhState {
                 tasks: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -246,7 +248,27 @@ impl Benchmark for BbhBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.tasks = tasks;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.tasks.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
     }
 
     fn execute_one(
@@ -257,13 +279,19 @@ impl Benchmark for BbhBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (task, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.tasks.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.tasks.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let task = state.tasks[idx].clone();
+                state.current_idx += 1;
+                break (task, idx);
             }
-            let idx = state.current_idx;
-            let task = state.tasks[idx].clone();
-            state.current_idx += 1;
-            (task, idx)
         };
 
         let system_prompt = task_instruction(&task.task_name);

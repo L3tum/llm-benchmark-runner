@@ -22,6 +22,7 @@ pub struct CnnDailyMailBenchmark {
 struct CnnDmState {
     items: Vec<CnnDmItem>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for CnnDailyMailBenchmark {
@@ -30,6 +31,7 @@ impl Default for CnnDailyMailBenchmark {
             state: Mutex::new(CnnDmState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -94,11 +96,31 @@ impl Benchmark for CnnDailyMailBenchmark {
         BenchmarkCategory::Hallucination
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_cnn_dailymail();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -110,13 +132,19 @@ impl Benchmark for CnnDailyMailBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (item, idx);
             }
-            let idx = state.current_idx;
-            let item = state.items[idx].clone();
-            state.current_idx += 1;
-            (item, idx)
         };
 
         let system_prompt = "You are a summarisation expert. Given a news article, write a few-sentence summary (3-5 sentences) that captures the key points. Do not include any information not present in the article.";

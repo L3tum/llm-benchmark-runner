@@ -34,6 +34,7 @@ struct MedqaState {
     items: Vec<MedqaItem>,
     current_idx: usize,
     wrong_classes: BTreeMap<WrongAnswerClass, i64>,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for MedqaBenchmark {
@@ -43,6 +44,7 @@ impl Default for MedqaBenchmark {
                 items: Vec::new(),
                 current_idx: 0,
                 wrong_classes: BTreeMap::new(),
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -233,6 +235,25 @@ impl Benchmark for MedqaBenchmark {
         BenchmarkCategory::Knowledge
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples: Option<usize> = config
             .get("num_samples")
@@ -265,6 +286,7 @@ impl Benchmark for MedqaBenchmark {
         state.items = items_to_eval;
         state.current_idx = 0;
         state.wrong_classes = BTreeMap::new();
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -276,13 +298,19 @@ impl Benchmark for MedqaBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let q = state.items[idx].clone();
+                state.current_idx += 1;
+                break (q, idx);
             }
-            let idx = state.current_idx;
-            let q = state.items[idx].clone();
-            state.current_idx += 1;
-            (q, idx)
         };
         let topic = &q.topic;
         let mut prompt = format!(

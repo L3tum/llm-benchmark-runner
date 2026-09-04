@@ -55,6 +55,7 @@ struct MazeInstance {
 struct MazeState {
     instances: Vec<MazeInstance>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     seed: u64,
     max_moves: usize,
 }
@@ -69,6 +70,7 @@ impl Default for MazeEvalBenchmark {
             state: Mutex::new(MazeState {
                 instances: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 seed: 42,
                 max_moves: 100,
             }),
@@ -248,6 +250,21 @@ impl Benchmark for MazeEvalBenchmark {
         BenchmarkCategory::Reasoning
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.instances.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples: Option<usize> = config
             .get("num_samples")
@@ -336,6 +353,7 @@ impl Benchmark for MazeEvalBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.instances = instances;
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.seed = seed;
         state.max_moves = max_moves;
         Ok(())
@@ -349,13 +367,19 @@ impl Benchmark for MazeEvalBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (instance, idx, max_moves) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.instances.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.instances.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let instance = state.instances[idx].clone();
+                state.current_idx += 1;
+                break (instance, idx, state.max_moves);
             }
-            let idx = state.current_idx;
-            let instance = state.instances[idx].clone();
-            state.current_idx += 1;
-            (instance, idx, state.max_moves)
         };
 
         let difficulty = instance.difficulty.label();

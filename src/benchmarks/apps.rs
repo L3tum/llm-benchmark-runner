@@ -30,6 +30,7 @@ pub struct AppsBenchmark {
 struct AppsState {
     items: Vec<AppsInstance>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: AppsConfig,
     /// Generated solutions per instance
     generated_solutions: HashMap<String, AppsSolution>,
@@ -41,6 +42,7 @@ impl Default for AppsBenchmark {
             state: Mutex::new(AppsState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: AppsConfig::default(),
                 generated_solutions: HashMap::new(),
             }),
@@ -349,6 +351,21 @@ impl Benchmark for AppsBenchmark {
         BenchmarkCategory::ShortContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let cfg = if let Some(raw) = config.get("apps") {
             serde_json::from_value(serde_json::to_value(raw).unwrap_or_default())
@@ -370,6 +387,7 @@ impl Benchmark for AppsBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = cfg;
         Ok(())
     }
@@ -382,13 +400,19 @@ impl Benchmark for AppsBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (instance, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let instance = state.items[idx].clone();
+                state.current_idx += 1;
+                break (instance, idx);
             }
-            let idx = state.current_idx;
-            let instance = state.items[idx].clone();
-            state.current_idx += 1;
-            (instance, idx)
         };
 
         let prompt = build_prompt(&instance);

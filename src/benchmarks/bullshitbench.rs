@@ -28,6 +28,7 @@ struct BullshitBenchState {
     questions: Vec<BullshitBenchQuestion>,
     current_idx: usize,
     config: BullshitBenchConfig,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for BullshitBenchBenchmark {
@@ -37,6 +38,7 @@ impl Default for BullshitBenchBenchmark {
                 questions: Vec::new(),
                 current_idx: 0,
                 config: BullshitBenchConfig::default(),
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -187,6 +189,21 @@ impl Benchmark for BullshitBenchBenchmark {
         BenchmarkCategory::Hallucination
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| state.questions.iter().any(|q| q.id == **id)).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let cfg = if let Some(raw) = config.get("bullshitbench") {
             serde_json::from_value(serde_json::to_value(raw).unwrap_or_default())
@@ -203,6 +220,7 @@ impl Benchmark for BullshitBenchBenchmark {
         state.questions = questions;
         state.current_idx = 0;
         state.config = cfg;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -214,13 +232,20 @@ impl Benchmark for BullshitBenchBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (question, _idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.questions.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.questions.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                let qid = state.questions[idx].id.clone();
+                if state.completed_ids.contains(&qid) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let question = state.questions[idx].clone();
+                state.current_idx += 1;
+                break (question, idx);
             }
-            let idx = state.current_idx;
-            let question = state.questions[idx].clone();
-            state.current_idx += 1;
-            (question, idx)
         };
 
         let response =

@@ -9,15 +9,48 @@ use std::time::Duration;
 fn pooled_http_client() -> reqwest::blocking::Client {
     static POOL: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     POOL.get_or_init(|| {
+        // Follow redirects (HuggingFace `resolve/main` URLs 302 to their CDN),
+        // but re-validate every hop: any redirect targeting a private/reserved
+        // host is refused, preserving the original SSRF protection.
+        let redirect_policy = reqwest::redirect::Policy::custom(
+            |attempt: reqwest::redirect::Attempt| -> reqwest::redirect::Action {
+                if attempt.previous().len() > 10 {
+                    return attempt.error("Too many redirects (max 10)");
+                }
+                let target = attempt.url();
+                if let Some(host) = target.host_str()
+                    && !is_unsafe_host(host)
+                {
+                    return attempt.follow();
+                }
+                eprintln!("  Refusing redirect to unsafe target: {}", target);
+                attempt.error("Redirect target failed SSRF validation")
+            },
+        );
         reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
-            .redirect(reqwest::redirect::Policy::none()) // reject redirects to prevent SSRF
+            .redirect(redirect_policy)
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .expect("failed to build pooled HTTP client")
     })
     .clone()
+}
+
+/// Returns true when a host is loopback, private, link-local, or "localhost".
+/// Used both for initial URL validation and per-hop redirect validation.
+fn is_unsafe_host(host_str: &str) -> bool {
+    if host_str.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host_str.parse::<std::net::IpAddr>() {
+        Ok(ip) => match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        },
+        Err(_) => false, // hostname (not an IP literal) — fine
+    }
 }
 
 /// Validate a URL for SSRF safety.
@@ -42,21 +75,10 @@ fn validate_url(url: &str) -> Result<()> {
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("URL has no host component: {}", url))?;
 
-    if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
-        let is_bad = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
-        };
-        if is_bad {
-            return Err(anyhow::anyhow!(
-                "URL host '{}' is a private/reserved IP address: {}",
-                ip,
-                url
-            ));
-        }
-    } else if host_str.eq_ignore_ascii_case("localhost") {
+    if is_unsafe_host(host_str) {
         return Err(anyhow::anyhow!(
-            "URL host 'localhost' is not permitted: {}",
+            "URL host '{}' is a private/reserved address: {}",
+            host_str,
             url
         ));
     }
@@ -76,29 +98,32 @@ pub fn download_with_retry_bytes(
     timeout_secs: u64,
     user_agent: &str,
 ) -> Result<bytes::Bytes> {
-    download_with_retry_bytes_opt(url, max_retries, timeout_secs, user_agent, None)
+    download_with_retry_checked(url, max_retries, timeout_secs, user_agent, None, None)
 }
 
-/// Download a URL with retry, exponential backoff, and timeout, with an optional Authorization header.
-///
-/// This is useful for gated datasets on HuggingFace that require an access token.
-///
-/// * `url` - the URL to download
-/// * `max_retries` - number of retry attempts (0 = no retry)
-/// * `timeout_secs` - per-request timeout in seconds
-/// * `user_agent` - User-Agent header to identify the caller
-/// * `auth_header` - optional Bearer token (e.g., from HF_TOKEN env var)
-pub fn download_with_retry_bytes_opt(
+/// Download a URL with retry, exponential backoff, and timeout, with an optional
+/// Shared download implementation: retries with exponential backoff on
+/// transport errors, HTTP error statuses, and checksum mismatches (all of
+/// which are commonly transient, e.g. CDN glitches or a proxy serving a
+/// truncated body). `expected_sha256` takes precedence over the pinned
+/// registry entry for `url` when both are present.
+fn download_with_retry_checked(
     url: &str,
     max_retries: u32,
     timeout_secs: u64,
     user_agent: &str,
     auth_header: Option<&str>,
+    expected_sha256: Option<&str>,
 ) -> Result<bytes::Bytes> {
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| lookup_checksum(url).map(str::to_string));
     #[cfg(not(test))]
     validate_url(url)?;
     let client = pooled_http_client();
-    let mut last_err = None;
+    let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..=max_retries {
         let mut request = client
             .get(url)
@@ -107,49 +132,70 @@ pub fn download_with_retry_bytes_opt(
         if let Some(token) = auth_header {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
-        let resp = request.send();
-        match resp {
+        let outcome = match request.send() {
             Ok(resp) => {
                 // Reject non-success HTTP statuses (4xx/5xx) instead of
                 // treating the error page body as a successful download.
-                let resp = resp.error_for_status()?;
-                let bytes = resp.bytes()?;
-                // Enforce pinned checksum when this URL is registered.
-                if let Some(expected) = lookup_checksum(url) {
-                    let actual = sha256_hex(&bytes);
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        return Err(anyhow::anyhow!(
-                            "Checksum mismatch for {}: expected {}, got {}",
-                            url,
-                            expected,
-                            actual
-                        ));
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    Err(anyhow::anyhow!("HTTP {status} while downloading {url}"))
+                } else {
+                    match resp.bytes() {
+                        Ok(bytes) => {
+                            if let Some(expected) = &expected {
+                                let actual = sha256_hex(&bytes);
+                                if !actual.eq_ignore_ascii_case(expected) {
+                                    Err(anyhow::anyhow!(
+                                        "Checksum mismatch for {}: expected {}, got {} ({} bytes downloaded)",
+                                        url,
+                                        expected,
+                                        actual,
+                                        bytes.len()
+                                    ))
+                                } else {
+                                    Ok(bytes)
+                                }
+                            } else {
+                                Ok(bytes)
+                            }
+                        }
+                        Err(e) => Err(anyhow::Error::from(e)),
                     }
                 }
-                return Ok(bytes);
             }
-            Err(e) => {
+            Err(e) => Err(anyhow::Error::from(e)),
+        };
+        match outcome {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) => {
                 if attempt < max_retries {
                     let wait_time = Duration::from_secs(2u64.pow(attempt));
                     eprintln!(
-                        "  Download {} failed (attempt {}/{}) after waiting {}s: {}",
+                        "  Download {} attempt {}/{} failed: {}; retrying in {}s",
                         url,
                         attempt + 1,
                         max_retries,
-                        wait_time.as_secs(),
-                        e
+                        err,
+                        wait_time.as_secs()
                     );
                     std::thread::sleep(wait_time);
                 }
-                last_err = Some(e);
+                last_err = Some(err);
             }
         }
     }
+    // Include the underlying cause inline so the top-level message (which is
+    // what callers print) preserves actionable detail like the exact
+    // "Checksum mismatch … expected … got …" text rather than hiding it in
+    // the anyhow source chain.
     let last_err = last_err.unwrap();
-    Err(anyhow::Error::from(last_err).context(format!(
-        "Failed to download {} after {} retries ({}s timeout)",
-        url, max_retries, timeout_secs
-    )))
+    Err(anyhow::anyhow!(
+        "Failed to download {} after {} retries ({}s timeout): {}",
+        url,
+        max_retries,
+        timeout_secs,
+        last_err
+    ))
 }
 
 /// Compute the lowercase hex SHA-256 digest of the given bytes.
@@ -502,32 +548,26 @@ pub fn download_with_retry_bytes_sha256(
     user_agent: &str,
     expected_sha256: Option<&str>,
 ) -> Result<(bytes::Bytes, String)> {
-    // Download first (this also verifies against the registry if the URL is registered)
-    let bytes = download_with_retry_bytes(url, max_retries, timeout_secs, user_agent)?;
-    // If the URL is in the checksum registry, the hash was already computed and
-    // verified inside download_with_retry_bytes — reuse it to avoid a second
-    // O(n) SHA-256 pass (P4.5e).
-    let actual = if let Some(registry_hash) = lookup_checksum(url) {
-        registry_hash.to_string()
-    } else {
-        sha256_hex(&bytes)
-    };
-    if let Some(expected) = expected_sha256
-        && !actual.eq_ignore_ascii_case(expected.trim())
-    {
-        return Err(anyhow::anyhow!(
-            "Checksum mismatch for {}: expected {}, got {}",
-            url,
-            expected,
-            actual
-        ));
-    }
-    Ok((bytes, actual))
+    // Enforce the explicit hash inside the download loop (with retries),
+    // falling back to the pinned registry entry when none is given.
+    let bytes =
+        download_with_retry_checked(url, max_retries, timeout_secs, user_agent, None, expected_sha256)?;
+    // Reuse a known hash when verification already succeeded, to avoid a
+    // second O(n) SHA-256 pass (P4.5e): verification proved the bytes match.
+    let expected = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let hash = expected
+        .or_else(|| lookup_checksum(url).map(str::to_string))
+        .unwrap_or_else(|| sha256_hex(&bytes));
+    Ok((bytes, hash))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datasets;
     use mockito::{Server, ServerGuard};
     use std::io::Write;
 
@@ -572,8 +612,11 @@ mod tests {
 
     // P5.6: Retry success-after-failure seam.
     // Uses a raw TCP listener that drops the first connection (causing a
-    // transport-level error) and then serves a proper HTTP 200 on the second
-    // connection, exercising the retry loop in `download_with_retry_bytes_opt`.
+    // transport-level error) and then serves a proper HTTP 200 on every
+    // subsequent connection, exercising the retry loop in
+    // `download_with_retry_bytes`. The server loops (rather than handling
+    // exactly two connections) so the test is robust to however many
+    // connections the client actually opens under load.
     #[test]
     fn test_download_retry_then_success() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -581,12 +624,19 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/data");
 
         let handle = std::thread::spawn(move || {
-            // First connection: accept and immediately close (transport error)
-            if let Ok((stream, _)) = listener.accept() {
-                drop(stream);
-            }
-            // Second connection: serve a proper HTTP 200 response
-            if let Ok((mut stream, _)) = listener.accept() {
+            let mut first = true;
+            for result in listener.incoming() {
+                let mut stream = match result {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                if first {
+                    // First connection: drop immediately (transport error).
+                    first = false;
+                    drop(stream);
+                    continue;
+                }
+                // Every later connection: serve a proper HTTP 200 response.
                 let body = b"hello world";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -597,6 +647,7 @@ mod tests {
                 // Flush and allow shutdown
                 let _ = stream.flush();
                 drop(stream);
+                return;
             }
         });
 
@@ -727,6 +778,21 @@ mod tests {
         let result = validate_url("https://localhost/data");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("localhost"));
+    }
+
+    /// Live-network regression test proving the pinned MMLU-Pro checksum matches
+    /// the bytes HuggingFace actually serves (the original bug: the client did
+    /// not follow the 302 redirect to the CDN, so it hashed the tiny redirect
+    /// body instead of the parquet and reported a spurious mismatch).
+    #[test]
+    #[ignore = "requires network access to huggingface.co"]
+    fn test_mmlu_pro_live_download_matches_pinned_checksum() {
+        let url = datasets::MMLU_PRO.url;
+        let expected = lookup_checksum(url).expect("MMLU-Pro URL should have a pinned checksum");
+        let bytes = download_with_retry_bytes(url, 2, 120, "llm-benchmark-runner (checksum-regression-test)")
+            .expect("live MMLU-Pro download should succeed after redirect-following fix");
+        assert_eq!(sha256_hex(&bytes), expected.to_lowercase());
+        assert_eq!(bytes.len(), 4_144_185);
     }
 
     #[test]

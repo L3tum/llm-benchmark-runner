@@ -22,6 +22,7 @@ pub struct MultiPLEBenchmark {
 struct MultiPLEState {
     items: Vec<MultiPLEInstance>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: Option<MultiPLEConfig>,
     /// Generated code per task, populated during execute_one for batch evaluation
     generated_code: HashMap<String, String>,
@@ -33,6 +34,7 @@ impl Default for MultiPLEBenchmark {
             state: Mutex::new(MultiPLEState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: None,
                 generated_code: HashMap::new(),
             }),
@@ -112,6 +114,21 @@ impl Benchmark for MultiPLEBenchmark {
         BenchmarkCategory::ShortContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let cfg = parse_config(config)?;
         let items = download_and_filter(&cfg)?;
@@ -124,6 +141,7 @@ impl Benchmark for MultiPLEBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = Some(cfg);
         drop(state);
 
@@ -138,16 +156,22 @@ impl Benchmark for MultiPLEBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (instance, task_id, _cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            state.current_idx += 1;
-            let item = state.items[idx].clone();
             let cfg = state.config.clone().ok_or_else(|| {
                 anyhow::anyhow!("MultiPL-E config not initialized, did pre_execute run?")
             })?;
-            (item, format!("task-{}", idx), cfg)
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (item, format!("task-{}", idx), cfg);
+            }
         };
 
         // Build the prompt — send the translated HumanEval prompt to the model

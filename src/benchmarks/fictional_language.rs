@@ -96,6 +96,25 @@ impl Benchmark for FictionalLanguageBenchmark {
         BenchmarkCategory::Reasoning
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("test-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.instances.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples = crate::config::extract_usize(config, "num_samples");
         let seed = config.get("seed").and_then(|s| s.as_u64());
@@ -121,6 +140,7 @@ impl Benchmark for FictionalLanguageBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.instances = instances;
         state.current_idx = 0;
+        state.completed_ids.clear();
         drop(state);
 
         Ok(())
@@ -134,13 +154,19 @@ impl Benchmark for FictionalLanguageBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (instance, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.instances.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.instances.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("test-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let instance = state.instances[idx].clone();
+                state.current_idx += 1;
+                break (instance, idx);
             }
-            let idx = state.current_idx;
-            let instance = state.instances[idx].clone();
-            state.current_idx += 1;
-            (instance, idx)
         };
 
         let system_prompt = "You are a translation expert. Given examples of a fictional language, translate new sentences to English.";

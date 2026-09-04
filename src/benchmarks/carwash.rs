@@ -37,6 +37,14 @@ impl Benchmark for CarwashBenchmark {
         crate::reports::model::BenchmarkCategory::Reasoning
     }
 
+    // Re-arm: reset the single-task cursor so each model in a multi-model
+    // run executes the carwash (rearm_benchmarks calls pre_execute per model).
+    fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.done = false;
+        Ok(())
+    }
+
     fn execute_one(
         &self,
         model: &Model,
@@ -183,6 +191,26 @@ mod tests {
             let pass = contains_drive || rejects_walking;
             assert_eq!(pass, expected, "Failed for response: '{}'", resp);
         }
+    }
+
+    #[test]
+    fn pre_execute_rearm_resets_single_task_cursor() {
+        let bench = CarwashBenchmark::default();
+        // Fresh state: task not done.
+        {
+            let state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(!state.done);
+        }
+        // Simulate the task having run (execute_one sets done=true on first call).
+        {
+            let mut state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.done = true;
+        }
+        assert!(bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
+        // Re-arm (what run_model does at the start of each model's run) must
+        // make the task available again for the next model.
+        bench.pre_execute(&yaml_serde::Value::Null).unwrap();
+        assert!(!bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
     }
 
     #[test]

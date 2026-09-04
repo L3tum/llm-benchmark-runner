@@ -117,6 +117,7 @@ pub struct SweBenchBenchmark {
 struct SweBenchState {
     items: Vec<SweBenchInstance>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     /// Generated patches per instance, stored during execute_one for batch evaluation
     generated_patches: HashMap<usize, String>,
     /// Config for agent mode support
@@ -130,6 +131,7 @@ impl SweBenchBenchmark {
             state: Mutex::new(SweBenchState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 generated_patches: HashMap::new(),
                 config: None,
             }),
@@ -201,6 +203,21 @@ impl Benchmark for SweBenchBenchmark {
         BenchmarkCategory::LongContextCoding
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let cfg = parse_config(self.variant, config)?;
         prepare_swebench(&cfg)?;
@@ -212,6 +229,7 @@ impl Benchmark for SweBenchBenchmark {
             None => items,
         };
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.config = Some(cfg);
         Ok(())
     }
@@ -224,14 +242,19 @@ impl Benchmark for SweBenchBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (instance, idx, cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let item = state.items[idx].clone();
+                state.current_idx += 1;
+                break (item, idx, state.config.clone());
             }
-            let idx = state.current_idx;
-            state.current_idx += 1;
-            let item = state.items[idx].clone();
-            let cfg = state.config.clone();
-            (item, idx, cfg)
         };
 
         let include_language = self.variant.metadata_includes_language();

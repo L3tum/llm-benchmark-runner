@@ -87,6 +87,35 @@ impl Benchmark for EfficientLanguageBenchmark {
         BenchmarkCategory::Reasoning
     }
 
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            let Some(rest) = id.strip_prefix("task-") else {
+                return false;
+            };
+            let Some((i_s, t_s)) = rest.rsplit_once('-') else {
+                return false;
+            };
+            let Ok(i) = i_s.parse::<usize>() else {
+                return false;
+            };
+            let Ok(t) = t_s.parse::<usize>() else {
+                return false;
+            };
+            state.instances.get(i).is_some_and(|inst| t < inst.tests.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples = crate::config::extract_usize(config, "num_samples");
         let seed = config.get("seed").and_then(|s| s.as_u64());
@@ -110,6 +139,7 @@ impl Benchmark for EfficientLanguageBenchmark {
         state.instances = instances;
         state.current_idx = 0;
         state.test_idx = 0;
+        state.completed_ids.clear();
         drop(state);
 
         Ok(())
@@ -128,14 +158,24 @@ impl Benchmark for EfficientLanguageBenchmark {
                 if state.current_idx >= state.instances.len() {
                     break 'outer None;
                 }
-                let inst = &state.instances[state.current_idx];
-                if state.test_idx < inst.tests.len() {
-                    let instance = inst.clone();
-                    let test = inst.tests[state.test_idx].clone();
-                    let idx = state.current_idx;
+                let idx = state.current_idx;
+                let tests_len = state.instances[idx].tests.len();
+                if state.test_idx < tests_len {
                     let tid = state.test_idx;
+                    if state
+                        .completed_ids
+                        .contains(&format!("task-{}-{}", idx, tid))
+                    {
+                        state.test_idx += 1;
+                        if state.test_idx >= tests_len {
+                            state.current_idx += 1;
+                            state.test_idx = 0;
+                        }
+                        continue 'outer;
+                    }
+                    let instance = state.instances[idx].clone();
+                    let test = instance.tests[tid].clone();
                     // Advance state after cloning all data we need
-                    let tests_len = inst.tests.len();
                     state.test_idx += 1;
                     if state.test_idx >= tests_len {
                         state.current_idx += 1;

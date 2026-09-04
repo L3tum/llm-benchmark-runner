@@ -16,6 +16,7 @@ pub struct IFEvalBenchmark {
 struct IFEvalState {
     items: Vec<IFEvalRow>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for IFEvalBenchmark {
@@ -24,6 +25,7 @@ impl Default for IFEvalBenchmark {
             state: Mutex::new(IFEvalState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -257,11 +259,36 @@ impl Benchmark for IFEvalBenchmark {
         BenchmarkCategory::InstructionFollowing
     }
 
+    fn progress(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some((state.current_idx, state.items.len()))
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let dataset = load_ifeval_dataset()?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = dataset;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -273,13 +300,19 @@ impl Benchmark for IFEvalBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (row, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let row = state.items[idx].clone();
+                state.current_idx += 1;
+                break (row, idx);
             }
-            let idx = state.current_idx;
-            let row = state.items[idx].clone();
-            state.current_idx += 1;
-            (row, idx)
         };
 
         let verifiers = create_verifiers(&row.instruction_ids, &row.prompt);
@@ -328,6 +361,7 @@ impl Benchmark for IFEvalBenchmark {
                 "instruction_followed": followed,
                 "instruction_total": total,
                 "instruction_results": instruction_results,
+                "response_tail": crate::shared::tail_of(&response, 200),
             }))),
         ))
     }

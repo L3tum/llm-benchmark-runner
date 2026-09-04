@@ -537,6 +537,8 @@ pub struct TranslationState<T> {
     pub current_idx: usize,
     /// Inner test index for instances with multiple tests.
     pub test_idx: usize,
+    /// Task ids completed in a previous (checkpointed) run, used to resume.
+    pub completed_ids: std::collections::HashSet<String>,
 }
 
 impl<T> TranslationState<T> {
@@ -545,6 +547,7 @@ impl<T> TranslationState<T> {
             instances,
             current_idx: 0,
             test_idx: 0,
+            completed_ids: std::collections::HashSet::new(),
         }
     }
 }
@@ -555,6 +558,7 @@ impl<T> Default for TranslationState<T> {
             instances: Vec::new(),
             current_idx: 0,
             test_idx: 0,
+            completed_ids: std::collections::HashSet::new(),
         }
     }
 }
@@ -581,6 +585,50 @@ pub fn truncate(value: &str, max_chars: usize) -> String {
     let mut out: String = value.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+/// Keep only the LAST `max_chars` characters of a string (Unicode-safe).
+/// Used to store a bounded `response_tail` in task metadata so per-task
+/// answers are auditable without bloating results.json/checkpoints with
+/// full CoT transcripts.
+pub fn tail_of(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let start = value
+        .char_indices()
+        .nth(value.chars().count() - max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    value[start..].to_string()
+}
+
+#[cfg(test)]
+mod tail_of_tests {
+    use super::tail_of;
+
+    #[test]
+    fn returns_whole_string_when_short_enough() {
+        assert_eq!(tail_of("abc", 5), "abc");
+        assert_eq!(tail_of("abc", 3), "abc");
+        assert_eq!(tail_of("", 10), "");
+    }
+
+    #[test]
+    fn keeps_last_n_chars() {
+        assert_eq!(tail_of("hello world", 5), "world");
+        assert_eq!(tail_of("abcdefghijklmnop", 4), "mnop");
+    }
+
+    #[test]
+    fn unicode_safe() {
+        // Multi-byte chars must not split mid-codepoint.
+        // Chars: a → b → c → d → e (9 chars); last 3 are d → e.
+        let s = "a→b→c→d→e";
+        let t = tail_of(s, 3);
+        assert_eq!(t, "d→e");
+        assert_eq!(t.chars().count(), 3);
+    }
 }
 
 /// Gracefully kill a process and its process group on Unix.

@@ -167,6 +167,13 @@ fn is_local_host(host: Option<&str>) -> bool {
     )
 }
 
+/// Per-request timeout. Covers the whole request lifecycle in reqwest terms:
+/// connecting, sending, waiting for headers, AND reading the full response
+/// body. Raised from 120s to 300s because long CoT generations on the
+/// external server can exceed 120s, and mid-stream aborts contributed to
+/// Ollama's cross-request KV-cache contamination (ollama/ollama#17475).
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Shared, pooled HTTP client. A single `reqwest::blocking::Client` reuses
 /// connections and TLS sessions across all models/benchmarks instead of building
 /// a fresh client (and connection pool) on every construction.
@@ -174,7 +181,7 @@ fn pooled_http_client() -> reqwest::blocking::Client {
     static POOL: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(REQUEST_TIMEOUT)
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
@@ -183,13 +190,42 @@ fn pooled_http_client() -> reqwest::blocking::Client {
     .clone()
 }
 
+/// Outcome of a single `send_chat_request_once` attempt that failed.
+///
+/// Carries whether the failure is *transient* (transport errors, HTTP 429/5xx,
+/// empty/truncated bodies) so the retry loop can decide whether to back off and
+/// retry, without string-matching the error text.
+struct ChatAttemptError {
+    transient: bool,
+    inner: anyhow::Error,
+}
+
+impl ChatAttemptError {
+    /// Convert into the final `anyhow::Error` returned to the caller, annotating
+    /// the message when the failure exhausted the retry budget.
+    fn into_error(self, attempts: u32) -> anyhow::Error {
+        if attempts > 1 {
+            self.inner.context(format!("after {attempts} attempts"))
+        } else {
+            self.inner
+        }
+    }
+}
+
 impl Client {
     /// Create a client with optional model-level parameters.
     pub fn new_with_model_params(
         base_url: &str,
         model_params: Option<&HashMap<String, serde_json::Value>>,
     ) -> Result<Self> {
-        let base_url = reqwest::Url::parse(base_url)?;
+        let mut base_url = reqwest::Url::parse(base_url)?;
+        // Normalize: ensure the base ends with '/' so that URL path joining
+        // preserves every segment (e.g. ".../v1" + "chat/completions" would
+        // otherwise drop the last segment and hit ".../chat/completions").
+        if base_url.path() != "/" && !base_url.path().ends_with('/') {
+            base_url.set_path(&format!("{}/", base_url.path()));
+            base_url.set_query(None);
+        }
         // Warn when a non-local proxy URL uses plaintext HTTP (no TLS), since
         // prompts and model outputs are sensitive.
         if base_url.scheme() == "http" && !is_local_host(base_url.host_str()) {
@@ -309,16 +345,99 @@ impl Client {
     /// Send a chat completion request and return the parsed response.
     /// Generic over the body type so callers can pass a `Value` or a struct
     /// that borrows data (avoiding O(n) history clones on every turn).
+    ///
+    /// Retries transient failures (transport errors, HTTP 429/5xx, empty
+    /// choices) up to `CHAT_MAX_ATTEMPTS` times with exponential backoff, so a
+    /// single dropped request does not abort an entire benchmark run.
     fn send_chat_request<T: serde::Serialize + Send>(&self, body: &T) -> Result<ChatResponse> {
-        self.throttle();
+        const CHAT_MAX_ATTEMPTS: u32 = 5;
         let url = self.base_url.join("chat/completions")?;
-        let resp = self.http.post(url).json(body).send()?;
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("API error: {}", resp.status()));
+
+        for attempt in 1..=CHAT_MAX_ATTEMPTS {
+            match self.send_chat_request_once(&url, body) {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    if !err.transient || attempt == CHAT_MAX_ATTEMPTS {
+                        return Err(err.into_error(attempt));
+                    }
+                    let delay =
+                        std::time::Duration::from_millis(500u64.saturating_mul(1u64 << (attempt - 1)));
+                    eprintln!(
+                        "  Chat request failed: {} (retry {}/{} in {}ms)",
+                        err.inner, attempt, CHAT_MAX_ATTEMPTS, delay.as_millis()
+                    );
+                    std::thread::sleep(delay);
+                }
+            }
         }
-        let response: ChatResponse = resp.json()?;
+        unreachable!("retry loop always returns")
+    }
+
+    /// Single chat request attempt. No retry logic — the caller decides.
+    fn send_chat_request_once<T: serde::Serialize + Send>(
+        &self,
+        url: &reqwest::Url,
+        body: &T,
+    ) -> Result<ChatResponse, ChatAttemptError> {
+        self.throttle();
+        let resp = match self.http.post(url.clone()).json(body).send() {
+            Ok(r) => r,
+            Err(e) => {
+                // Classify for observability: a client-side timeout is a
+                // different failure mode from a dropped connection / DNS / TLS
+                // error, and we want to see which one is actually happening.
+                let kind = if e.is_timeout() {
+                    format!("timeout after {}s", REQUEST_TIMEOUT.as_secs())
+                } else if e.is_connect() {
+                    "connection failure".to_string()
+                } else {
+                    "transport error".to_string()
+                };
+                return Err(ChatAttemptError {
+                    // Transport failure (timeout, connection reset, DNS...): transient.
+                    transient: true,
+                    inner: anyhow::anyhow!("{}: {}", kind, e),
+                });
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            // 429 (rate limit) and 5xx (server-side blips) are worth retrying;
+            // other 4xx failures (auth, bad request) are not.
+            let code = status.as_u16();
+            let transient = code == 429 || (500..600).contains(&code);
+            return Err(ChatAttemptError {
+                transient,
+                inner: anyhow::anyhow!("API error: {}", status),
+            });
+        }
+        let response: ChatResponse = match resp.json() {
+            Ok(r) => r,
+            Err(e) => {
+                // A timeout here means the server stopped streaming mid-body
+                // after REQUEST_TIMEOUT (reqwest's client timeout covers body
+                // reads). That is a very different diagnostic than a
+                // genuinely malformed body.
+                let kind = if e.is_timeout() {
+                    format!(
+                        "timeout after {}s while reading response",
+                        REQUEST_TIMEOUT.as_secs()
+                    )
+                } else {
+                    // Malformed/truncated body: treat as transient.
+                    "malformed or truncated response body".to_string()
+                };
+                return Err(ChatAttemptError {
+                    transient: true,
+                    inner: anyhow::anyhow!("{}: {}", kind, e),
+                });
+            }
+        };
         if response.choices.is_empty() {
-            return Err(anyhow::anyhow!("Empty response"));
+            return Err(ChatAttemptError {
+                transient: true,
+                inner: anyhow::anyhow!("Empty response"),
+            });
         }
         Ok(response)
     }
@@ -577,6 +696,25 @@ mod tests {
     }
 
     #[test]
+    fn base_url_is_normalized_to_trailing_slash() {
+        // Without a trailing slash, Url::join drops the last path segment
+        // (".../v1" + "chat/completions" -> ".../chat/completions"), so the
+        // client normalizes the base URL at construction time.
+        let c = Client::new("https://example.com/v1").expect("parse");
+        assert_eq!(c.base_url.as_str(), "https://example.com/v1/");
+        assert_eq!(
+            c.base_url.join("chat/completions").unwrap().as_str(),
+            "https://example.com/v1/chat/completions"
+        );
+
+        let c = Client::new("http://127.0.0.1:8080").expect("parse");
+        assert_eq!(
+            c.base_url.join("chat/completions").unwrap().as_str(),
+            "http://127.0.0.1:8080/chat/completions"
+        );
+    }
+
+    #[test]
     fn token_usage_from_completion_tokens() {
         let r = resp(Some(usage(Some(5), None, None, None, None)));
         let (out, think) = token_usage_from_response(&r, &msg());
@@ -741,5 +879,56 @@ mod tests {
         assert_eq!(all_logprobs.len(), 4);
         assert_eq!(all_logprobs[0].token, "Hello");
         assert_eq!(all_logprobs[2].token, " world");
+    }
+
+    /// Transient HTTP 5xx responses are retried (with backoff) until one
+    /// attempt succeeds, so a single dropped request does not abort a benchmark.
+    #[test]
+    fn chat_retries_transient_5xx_then_succeeds() {
+        let mut server = mockito::Server::new();
+        // Mockito matches the oldest matching mock that still has unmet
+        // expected hits, so create in the order the requests should hit:
+        // 503, then 502, then 200.
+        let fail2 = server
+            .mock("POST", "/chat/completions")
+            .with_status(503)
+            .expect(1)
+            .create();
+        let fail1 = server
+            .mock("POST", "/chat/completions")
+            .with_status(502)
+            .expect(1)
+            .create();
+        let ok = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(r#"{"choices":[{"message":{"content":"hi"}}]}"#)
+            .expect(1)
+            .create();
+
+        let client = Client::new(&server.url()).unwrap();
+        let (text, _, _) = client.chat_completion("m", "", "hi").unwrap();
+        assert_eq!(text, "hi");
+        fail1.assert();
+        fail2.assert();
+        ok.assert();
+    }
+
+    /// Non-transient 4xx failures (auth, bad request, not found) must fail fast
+    /// — retrying them would just burn time and hammer the proxy.
+    #[test]
+    fn chat_fails_fast_on_non_transient_4xx() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(404)
+            .expect(1)
+            .create();
+
+        let client = Client::new(&server.url()).unwrap();
+        let err = client.chat_completion("m", "", "hi").unwrap_err();
+        assert!(err.to_string().contains("API error: 404"));
+        // Exactly one hit: no retry on non-transient 4xx.
+        mock.assert();
     }
 }

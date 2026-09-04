@@ -85,6 +85,17 @@ pub trait Benchmark: Send + Sync {
     /// Category for report grouping.
     fn category(&self) -> BenchmarkCategory;
 
+    /// Reset the benchmark to the start-of-model state.
+    ///
+    /// Called by `rearm_benchmarks` at the start of every model's run (and
+    /// once up front by the model loop). A benchmark that keeps any state
+    /// MUST override this to: (re)load/re-derive its dataset and config from
+    /// `_config`, and zero out all per-run progress — iteration cursors,
+    /// done flags, error-class accumulators, completed-id sets.
+    ///
+    /// The default no-op is correct only for benchmarks with no state. A
+    /// stateful benchmark that inherits it will silently score 0% (or skip
+    /// all tasks) for every model after the first in a multi-model run.
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         Ok(())
     }
@@ -99,6 +110,36 @@ pub trait Benchmark: Send + Sync {
         config: &yaml_serde::Value,
         tracker: &mut crate::token_tracker::TokenTracker,
     ) -> Result<Option<TaskResult>>;
+
+    /// Optional progress for in-progress benchmarks: `(completed, total)` tasks.
+    /// Return `None` when the total is unknown (open-ended benchmarks).
+    fn progress(&self) -> Option<(usize, usize)> {
+        None
+    }
+
+    /// Whether this benchmark supports resuming from a per-task checkpoint
+    /// (i.e. it implements `load_completed_ids`).
+    fn supports_task_resume(&self) -> bool {
+        false
+    }
+
+    /// Load the set of task ids that were already completed in a previous
+    /// (interrupted) run of this benchmark for this model. The benchmark stores
+    /// the set and skips matching tasks during iteration. Must be called after
+    /// `pre_execute` has loaded the items. Returns the number of provided ids
+    /// that matched a task in the current item list.
+    fn load_completed_ids(&self, _ids: &std::collections::HashSet<String>) -> usize {
+        0
+    }
+
+    /// Maximum number of tasks this benchmark can execute concurrently
+    /// (default 1 = sequential only). The runner clamps this against the
+    /// top-level `max_concurrency` config setting. Tasks must be independent:
+    /// no shared per-task state beyond the iteration cursor, no Docker or local
+    /// process execution.
+    fn max_parallel(&self) -> usize {
+        1
+    }
 
     /// Convert an in-memory `BenchmarkResult` (from a previous run or resume) into a
     /// `BenchmarkResult` for reports. Should typically just return `Ok(b.clone())`.

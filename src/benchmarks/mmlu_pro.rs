@@ -28,6 +28,7 @@ pub struct MmluProBenchmark {
 struct MmluProState {
     items: Vec<MmluItem>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for MmluProBenchmark {
@@ -36,6 +37,7 @@ impl Default for MmluProBenchmark {
             state: Mutex::new(MmluProState {
                 items: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -126,6 +128,30 @@ impl Benchmark for MmluProBenchmark {
         BenchmarkCategory::Knowledge
     }
 
+    fn progress(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some((state.current_idx, state.items.len()))
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let data_path = self.download_dataset("test")?;
         let all_items = self.load_dataset(&data_path)?;
@@ -133,6 +159,7 @@ impl Benchmark for MmluProBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = all_items;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -144,33 +171,38 @@ impl Benchmark for MmluProBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let q = state.items[idx].clone();
+                state.current_idx += 1;
+                break (q, idx);
             }
-            let idx = state.current_idx;
-            let q = state.items[idx].clone();
-            state.current_idx += 1;
-            (q, idx)
         };
 
         let question_text = q.question.clone();
-        let mut prompt = format!(
-            "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
-            q.category
-        );
-        prompt.push_str(&format!("Question: {}\nOptions: ", question_text));
-        let choice_map = "ABCDEFGH";
-        for (i, opt) in q.options.iter().enumerate() {
-            if i < choice_map.len() {
-                prompt.push_str(&format!("{}: {}\n", &choice_map[i..i + 1], opt));
-            }
-        }
-        prompt.push_str("Answer: ");
+        let prompt = build_prompt(&q.category, &question_text, &q.options);
 
         let response = tracker.chat_completion(&model.model_name, "", &prompt)?;
         let pred = extract_answer(&response);
         let expected = q.answer.chars().next();
         let is_correct = pred == expected;
+        // Human-readable option text for a letter (for live display / auditing).
+        let option_text = |letter: Option<char>| -> Option<String> {
+            let c = letter?;
+            let i = c as u8 - b'A';
+            if i < 26 {
+                q.options.get(i as usize).cloned()
+            } else {
+                None
+            }
+        };
 
         Ok(Some(
             TaskResult::new(
@@ -183,7 +215,10 @@ impl Benchmark for MmluProBenchmark {
                 "question": question_text,
                 "expected": expected.map(|c| c.to_string()),
                 "predicted": pred.map(|c| c.to_string()),
+                "expected_text": option_text(expected),
+                "predicted_text": option_text(pred),
                 "correct": is_correct,
+                "response_tail": crate::shared::tail_of(&response, 200),
             }))),
         ))
     }
@@ -197,6 +232,26 @@ impl Benchmark for MmluProBenchmark {
             None,
         )
     }
+}
+
+/// Build the MMLU-Pro zero-shot-CoT prompt.
+///
+/// Options are labeled A.. by index — MMLU-Pro has up to 10 options (A–J).
+/// A fixed 8-char choice_map would silently drop options I and J, making
+/// ~17% of the benchmark (all I/J answers) unsolvable; the regression test
+/// `build_prompt_labels_ten_options` guards this.
+fn build_prompt(category: &str, question: &str, options: &[String]) -> String {
+    let mut prompt = format!(
+        "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
+        category
+    );
+    prompt.push_str(&format!("Question: {}\nOptions: ", question));
+    for (i, opt) in options.iter().enumerate() {
+        let label = (b'A' + i.min(25) as u8) as char;
+        prompt.push_str(&format!("{}: {}\n", label, opt));
+    }
+    prompt.push_str("Answer: ");
+    prompt
 }
 
 static RE_ANSWER_IS: LazyLock<Regex> =
@@ -226,7 +281,10 @@ fn extract_answer(text: &str) -> Option<char> {
     for caps in RE_LETTER.captures_iter(text) {
         if let Some(letter_match) = caps.get(1) {
             let letter_start = letter_match.start();
-            let context = &text[letter_start..text.len().min(letter_start + 6)];
+            let end = text.len().min(letter_start + 6);
+            // Floor to nearest char boundary so we don't panic on multi-byte chars (e.g. '→')
+            let end = floor_char_boundary(text, end);
+            let context = &text[letter_start..end];
             if RE_SEQUENCE.find(context).is_some() {
                 continue;
             }
@@ -236,9 +294,36 @@ fn extract_answer(text: &str) -> Option<char> {
     last_letter
 }
 
+/// Walk backwards from byte index `i` to the nearest valid UTF-8 char boundary.
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_prompt_labels_ten_options() {
+        // Regression: MMLU-Pro questions have up to 10 options (A–J). A fixed
+        // 8-char choice_map would drop I and J, making those answers unsolvable.
+        let options: Vec<String> = (0..10).map(|i| format!("opt {}", i)).collect();
+        let prompt = build_prompt("math", "Pick one?", &options);
+        for (i, expected) in "ABCDEFGHIJ".chars().enumerate() {
+            assert!(
+                prompt.contains(&format!("{}: opt {}", expected, i)),
+                "missing option label {}:\n{}",
+                expected,
+                prompt
+            );
+        }
+        // And it must not invent a 9th/10th label beyond J.
+        assert!(!prompt.contains("K: "));
+    }
 
     #[test]
     fn extract_answer_from_answer_is() {
@@ -269,6 +354,15 @@ mod tests {
     fn extract_answer_ignores_letters_running_out_of_range() {
         // 'Z' is not A-J, so it must not be returned.
         assert_eq!(extract_answer("The answer is Z"), None);
+    }
+
+    #[test]
+    fn extract_answer_with_multibyte_chars_does_not_panic() {
+        // Regression: slicing by `start + N` bytes panicked when the 6-byte
+        // context window ended inside a multi-byte UTF-8 char (e.g. '→').
+        assert_eq!(extract_answer("Answer: C →"), Some('C'));
+        assert_eq!(extract_answer("E →"), Some('E'));
+        assert_eq!(extract_answer("C → D → final"), Some('D'));
     }
 
     #[test]
@@ -370,6 +464,113 @@ mod tests {
                 "expected 0.0 accuracy, got {}",
                 accuracy
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod resume {
+        use super::*;
+        use crate::benchmarks::Benchmark;
+        use crate::client::Client;
+        use crate::config::Model;
+        use crate::token_tracker::TokenTracker;
+
+        const MOCK_OK: &str = r#"{"choices":[{"message":{"content":"The answer is B"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+
+        fn make_item(i: usize) -> MmluItem {
+            MmluItem {
+                question: format!("Q{}?", i),
+                options: vec!["a".into(), "b".into()],
+                cot_content: None,
+                answer: "A".into(),
+                category: "test".into(),
+            }
+        }
+
+        fn dummy_model() -> Model {
+            Model {
+                model_name: "m".into(),
+                display_name: "Model".into(),
+                cmd: "true".into(),
+                proxy: "http://127.0.0.1:1".into(),
+                cmd_stop: None,
+                set_params: None,
+                rate_limit_ms: None,
+            }
+        }
+
+        fn fill_items(bench: &MmluProBenchmark, n: usize) {
+            let mut s = bench.state.lock().unwrap();
+            s.items = (0..n).map(make_item).collect();
+            s.current_idx = 0;
+            s.completed_ids.clear();
+        }
+
+        #[test]
+        fn load_completed_ids_counts_only_known_tasks() {
+            let bench = MmluProBenchmark::default();
+            fill_items(&bench, 5);
+            let ids: std::collections::HashSet<String> =
+                ["task-0", "task-1", "task-2", "task-9", "bogus"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+            assert_eq!(bench.load_completed_ids(&ids), 3);
+        }
+
+        #[test]
+        fn execute_one_returns_none_when_all_completed() {
+            let bench = MmluProBenchmark::default();
+            fill_items(&bench, 5);
+            let ids: std::collections::HashSet<String> =
+                (0..5).map(|i| format!("task-{}", i)).collect();
+            bench.load_completed_ids(&ids);
+            let client = Client::new("http://127.0.0.1:1").unwrap();
+            let mut tracker = TokenTracker::new(client);
+            let model = dummy_model();
+            // Must not attempt any network call — every task is skipped.
+            assert!(bench
+                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                .unwrap()
+                .is_none());
+        }
+
+        #[test]
+        fn execute_one_skips_completed_and_executes_in_order() {
+            let mut server = mockito::Server::new();
+            let mock = server
+                .mock("POST", "/v1/chat/completions")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(MOCK_OK)
+                .create();
+            let bench = MmluProBenchmark::default();
+            fill_items(&bench, 4);
+            // tasks 0 and 2 were completed in an earlier run
+            let ids: std::collections::HashSet<String> =
+                ["task-0", "task-2"].iter().map(|s| s.to_string()).collect();
+            bench.load_completed_ids(&ids);
+
+            let base = format!("{}/v1", server.url());
+            let client = Client::new(&base).unwrap();
+            let mut tracker = TokenTracker::new(client);
+            let model = dummy_model();
+
+            let r1 = bench
+                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                .unwrap()
+                .expect("task-1 should run");
+            assert_eq!(r1.task_id, "task-1");
+            let r2 = bench
+                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                .unwrap()
+                .expect("task-3 should run");
+            assert_eq!(r2.task_id, "task-3");
+            assert!(bench
+                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                .unwrap()
+                .is_none());
+            mock.expect(2).assert(); // only tasks 1 and 3 hit the API
         }
     }
 }

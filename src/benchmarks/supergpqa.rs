@@ -41,6 +41,7 @@ struct SuperGpqaState {
     current_idx: usize,
     wrong_classes:
         std::collections::BTreeMap<crate::benchmarks::answer_classifier::WrongAnswerClass, i64>,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for SuperGpqaBenchmark {
@@ -50,6 +51,7 @@ impl Default for SuperGpqaBenchmark {
                 items: Vec::new(),
                 current_idx: 0,
                 wrong_classes: std::collections::BTreeMap::new(),
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -108,6 +110,24 @@ fn group_all(items: Vec<SuperGpqaItem>) -> GroupedData {
     (by_discipline, by_field, by_subfield, by_difficulty)
 }
 
+/// Build the CoT multiple-choice prompt for a SuperGPQA question.
+///
+/// SuperGPQA questions have up to 10 options (A–J), not just four, so option
+/// labels are derived from the index rather than sliced from a fixed string.
+fn build_prompt(question_text: &str, options: &[String], discipline: &str) -> String {
+    let mut prompt = format!(
+        "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
+        discipline
+    );
+    prompt.push_str(&format!("Question: {}\nOptions: ", question_text));
+    for (i, opt) in options.iter().enumerate() {
+        let label = (b'A' + i.min(25) as u8) as char;
+        prompt.push_str(&format!("{label}: {opt}\n"));
+    }
+    prompt.push_str("Answer: ");
+    prompt
+}
+
 impl Benchmark for SuperGpqaBenchmark {
     fn name(&self) -> &str {
         "supergpqa"
@@ -119,6 +139,30 @@ impl Benchmark for SuperGpqaBenchmark {
 
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::Knowledge
+    }
+
+    fn progress(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some((state.current_idx, state.items.len()))
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
@@ -180,6 +224,7 @@ impl Benchmark for SuperGpqaBenchmark {
         state.items = items;
         state.current_idx = 0;
         state.wrong_classes = BTreeMap::new();
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -193,31 +238,39 @@ impl Benchmark for SuperGpqaBenchmark {
 
         let (q, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let q = state.items[idx].clone();
+                state.current_idx += 1;
+                break (q, idx);
             }
-            let idx = state.current_idx;
-            let q = state.items[idx].clone();
-            state.current_idx += 1;
-            (q, idx)
         };
 
         let question_text = q.question.clone();
-        let choice_map = "ABCD";
-        let mut prompt = format!(
-            "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
-            q.discipline
-        );
-        prompt.push_str(&format!("Question: {}\nOptions: ", question_text));
-        for (i, opt) in q.options.iter().enumerate() {
-            prompt.push_str(&format!("{}: {}\n", &choice_map[i..i + 1], opt));
-        }
-        prompt.push_str("Answer: ");
+        let prompt = build_prompt(&question_text, &q.options, &q.discipline);
 
         let response = tracker.chat_completion(&model.model_name, "", &prompt)?;
         let pred = extract_answer(&response);
         let expected = q.answer_letter.chars().next();
         let is_correct = pred == expected;
+        // Human-readable option text for a letter (for live display / auditing).
+        // SuperGPQA options are labeled A.. in build_prompt (A + index).
+        let option_text = |letter: Option<char>| -> Option<String> {
+            let c = letter?;
+            let i = c as u8 - b'A';
+            if i < 26 {
+                q.options.get(i as usize).cloned()
+            } else {
+                None
+            }
+        };
 
         if !is_correct {
             let wrong_class =
@@ -246,7 +299,10 @@ impl Benchmark for SuperGpqaBenchmark {
                 "question": question_text,
                 "expected": expected.map(|c| c.to_string()),
                 "predicted": pred.map(|c| c.to_string()),
+                "expected_text": option_text(expected),
+                "predicted_text": option_text(pred),
                 "correct": is_correct,
+                "response_tail": crate::shared::tail_of(&response, 200),
                 "discipline": q.discipline,
                 "field": q.field,
                 "subfield": q.subfield,
@@ -378,6 +434,19 @@ mod tests {
             writeln!(file, "{}", serde_json::to_string(&item).unwrap()).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn build_prompt_supports_ten_options() {
+        // SuperGPQA questions have up to 10 options (A–J); the old
+        // `choice_map = "ABCD"` sliced panicked at option index 4. Regression
+        // guard for the 10-option shape found in the real dataset.
+        let options: Vec<String> = (0..10).map(|i| format!("opt {}", i)).collect();
+        let prompt = build_prompt("What is X?", &options, "Physics");
+        assert!(prompt.contains("A: opt 0"));
+        assert!(prompt.contains("E: opt 4"));
+        assert!(prompt.contains("J: opt 9"));
+        assert!(prompt.ends_with("Answer: "));
     }
 
     #[test]

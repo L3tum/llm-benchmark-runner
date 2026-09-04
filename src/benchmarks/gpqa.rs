@@ -29,6 +29,7 @@ struct GpqaState {
     items: Vec<GpqaItem>,
     current_idx: usize,
     wrong_classes: BTreeMap<WrongAnswerClass, i64>,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for GpqaBenchmark {
@@ -38,6 +39,7 @@ impl Default for GpqaBenchmark {
                 items: Vec::new(),
                 current_idx: 0,
                 wrong_classes: BTreeMap::new(),
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -91,6 +93,30 @@ impl Benchmark for GpqaBenchmark {
 
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::Knowledge
+    }
+
+    fn progress(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some((state.current_idx, state.items.len()))
+    }
+
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.items.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
@@ -156,6 +182,7 @@ impl Benchmark for GpqaBenchmark {
         state.items = items;
         state.current_idx = 0;
         state.wrong_classes = BTreeMap::new();
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -167,13 +194,19 @@ impl Benchmark for GpqaBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let q = state.items[idx].clone();
+                state.current_idx += 1;
+                break (q, idx);
             }
-            let idx = state.current_idx;
-            let q = state.items[idx].clone();
-            state.current_idx += 1;
-            (q, idx)
         };
 
         let category = &q.category;
@@ -193,6 +226,12 @@ impl Benchmark for GpqaBenchmark {
         let pred = extract_answer(&response);
         let expected = q.answer.chars().next();
         let is_correct = pred == expected;
+        // Human-readable option text for a letter (for live display / auditing).
+        let option_text = |letter: Option<char>| -> Option<String> {
+            let c = letter?;
+            let i = choice_map.find(c)?;
+            q.options.get(i).cloned()
+        };
 
         if !is_correct {
             let wrong_class =
@@ -213,7 +252,10 @@ impl Benchmark for GpqaBenchmark {
                 "question": question_text,
                 "expected": expected.map(|c| c.to_string()),
                 "predicted": pred.map(|c| c.to_string()),
+                "expected_text": option_text(expected),
+                "predicted_text": option_text(pred),
                 "correct": is_correct,
+                "response_tail": crate::shared::tail_of(&response, 200),
             }))),
         ))
     }
@@ -249,28 +291,52 @@ impl GpqaBenchmark {
         );
 
         let request = reqwest::blocking::get(&url)?;
-        // If the response is 401, try with the HF_TOKEN header
-        if request.status() == 401 {
-            if let Some(token) = &hf_token {
-                let client = reqwest::blocking::Client::new();
-                let response = client
-                    .get(&url)
-                    .header("Authorization", format!("Bearer {}", token))
-                    .header("Accept", "text/csv")
-                    .send()?;
-                if response.status().is_success() {
-                    let bytes = response.bytes()?;
-                    fs::write(&path, bytes)?;
-                    return Ok(path);
+
+        // Gated dataset: an unauthenticated 401 means we need HF_TOKEN. Retry
+        // with the token if available; otherwise fail loudly.
+        let response = if request.status() == 401 {
+            match &hf_token {
+                Some(token) => {
+                    let client = reqwest::blocking::Client::new();
+                    let resp = client
+                        .get(&url)
+                        .header("Authorization", format!("Bearer {}", token))
+                        .header("Accept", "text/csv")
+                        .send()?;
+                    if resp.status().is_success() {
+                        resp
+                    } else {
+                        let status = resp.status();
+                        return Err(anyhow::anyhow!(
+                            "GPQA download failed: HTTP {} with HF_TOKEN. The dataset is gated — \
+                             accept the license at https://huggingface.co/datasets/idavidrein/gpqa \
+                             with the same Hugging Face account.",
+                            status
+                        ));
+                    }
+                }
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "GPQA download failed: HTTP 401. The dataset is gated — set HF_TOKEN \
+                         and accept the license at https://huggingface.co/datasets/idavidrein/gpqa"
+                    ));
                 }
             }
-            // Re-try the original response's body anyway
-            let bytes = request.bytes()?;
-            fs::write(&path, bytes)?;
+        } else if !request.status().is_success() {
+            let status = request.status();
+            return Err(anyhow::anyhow!(
+                "GPQA download failed: HTTP {} for {}. If the dataset is gated, accept the \
+                 license at https://huggingface.co/datasets/idavidrein/gpqa and set HF_TOKEN.",
+                status, url
+            ));
         } else {
-            let bytes = request.bytes()?;
-            fs::write(&path, bytes)?;
-        }
+            request
+        };
+
+        // Only ever cache successful downloads — an HTML error page written to
+        // the cache would otherwise masquerade as an empty dataset forever.
+        let bytes = response.bytes()?;
+        fs::write(&path, bytes)?;
 
         Ok(path)
     }

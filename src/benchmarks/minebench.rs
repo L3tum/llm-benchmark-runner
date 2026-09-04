@@ -16,6 +16,7 @@ pub struct MinebenchBenchmark {
 struct MinebenchState {
     buildings: Vec<(String, String)>, // (key, build description)
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for MinebenchBenchmark {
@@ -24,6 +25,7 @@ impl Default for MinebenchBenchmark {
             state: Mutex::new(MinebenchState {
                 buildings: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -277,11 +279,27 @@ impl Benchmark for MinebenchBenchmark {
         BenchmarkCategory::Creative
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.buildings.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let buildings = configured_buildings(config)?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.buildings = buildings;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -293,13 +311,19 @@ impl Benchmark for MinebenchBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (idx, building_key, build) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.buildings.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.buildings.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let (building_key, build) = state.buildings[idx].clone();
+                state.current_idx += 1;
+                break (idx, building_key, build);
             }
-            let idx = state.current_idx;
-            let (building_key, build) = state.buildings[idx].clone();
-            state.current_idx += 1;
-            (idx, building_key, build)
         };
 
         let prompt = MINEBENCH_PROMPT_TEMPLATE.replace("{build}", &build);
@@ -516,6 +540,7 @@ impl Default for MinebenchToolsBenchmark {
             state: Mutex::new(MinebenchState {
                 buildings: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -534,11 +559,27 @@ impl Benchmark for MinebenchToolsBenchmark {
         BenchmarkCategory::Creative
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.buildings.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let buildings = configured_buildings(config)?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.buildings = buildings;
         state.current_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -550,13 +591,19 @@ impl Benchmark for MinebenchToolsBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (idx, building_key, build) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.buildings.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.buildings.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let (building_key, build) = state.buildings[idx].clone();
+                state.current_idx += 1;
+                break (idx, building_key, build);
             }
-            let idx = state.current_idx;
-            let (building_key, build) = state.buildings[idx].clone();
-            state.current_idx += 1;
-            (idx, building_key, build)
         };
 
         let system = "You are a master 3D voxel architect. Use the provided tools to add building elements. Call each tool as needed to construct the requested building.";

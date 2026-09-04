@@ -113,6 +113,7 @@ struct LksState {
     items: Vec<KernelCommit>,
     current_idx: usize,
     config: LksConfig,
+    completed_ids: std::collections::HashSet<String>,
 }
 
 impl Default for LinuxKernelSecurityBenchmark {
@@ -122,6 +123,7 @@ impl Default for LinuxKernelSecurityBenchmark {
                 items: Vec::new(),
                 current_idx: 0,
                 config: LksConfig::default(),
+                completed_ids: std::collections::HashSet::new(),
             }),
         }
     }
@@ -576,6 +578,21 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
         BenchmarkCategory::Security
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| state.items.iter().any(|c| c.hash == **id)).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
+    fn max_parallel(&self) -> usize {
+        usize::MAX
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let cfg: LksConfig = if let Some(raw) = config.get("linux_kernel_security") {
             serde_json::from_value(serde_json::to_value(raw).unwrap_or_default())
@@ -591,6 +608,7 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
         state.items = items;
         state.current_idx = 0;
         state.config = cfg;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -602,14 +620,21 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (commit, cfg) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.items.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.items.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                let hash = state.items[idx].hash.clone();
+                if state.completed_ids.contains(&hash) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let commit = state.items[idx].clone();
+                state.current_idx += 1;
+                let cfg = state.config.clone();
+                break (commit, cfg);
             }
-            let idx = state.current_idx;
-            let commit = state.items[idx].clone();
-            state.current_idx += 1;
-            let cfg = state.config.clone();
-            (commit, cfg)
         };
 
         let prompt = build_classification_prompt(&commit, cfg.diff_max_lines);
@@ -810,5 +835,75 @@ mod tests {
         assert!(cfg.include_negative);
         assert_eq!(cfg.diff_max_lines, 200);
         assert_eq!(cfg.seed, 42);
+    }
+
+    #[cfg(test)]
+    mod resume {
+        use super::*;
+        use crate::benchmarks::Benchmark;
+        use crate::client::Client;
+        use crate::config::Model;
+        use crate::token_tracker::TokenTracker;
+
+        fn make_commit(hash: &str) -> KernelCommit {
+            KernelCommit {
+                hash: hash.to_string(),
+                subject: "subj".into(),
+                body: "body".into(),
+                trailers: String::new(),
+                diff_raw: String::new(),
+                insertions: 1,
+                deletions: 0,
+                files_changed: 1,
+                label: 1,
+                subsystem: "net".into(),
+            }
+        }
+
+        #[test]
+        fn load_completed_ids_matches_by_hash() {
+            let bench = LinuxKernelSecurityBenchmark::default();
+            {
+                let mut s = bench.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.items = vec![
+                    make_commit("abc123"),
+                    make_commit("def456"),
+                    make_commit("ghi789"),
+                ];
+            }
+            let ids: std::collections::HashSet<String> =
+                ["abc123", "def456", "nope"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+            assert_eq!(bench.load_completed_ids(&ids), 2);
+        }
+
+        #[test]
+        fn execute_one_returns_none_when_all_completed() {
+            let bench = LinuxKernelSecurityBenchmark::default();
+            {
+                let mut s = bench.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.items = vec![make_commit("abc"), make_commit("def")];
+            }
+            let ids: std::collections::HashSet<String> =
+                ["abc", "def"].iter().map(|s| s.to_string()).collect();
+            bench.load_completed_ids(&ids);
+            let client = Client::new("http://127.0.0.1:1").unwrap();
+            let mut tracker = TokenTracker::new(client);
+            let model = Model {
+                model_name: "m".into(),
+                display_name: "M".into(),
+                cmd: "true".into(),
+                proxy: "http://127.0.0.1:1".into(),
+                cmd_stop: None,
+                set_params: None,
+                rate_limit_ms: None,
+            };
+            assert!(bench
+                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                .unwrap()
+                .is_none());
+        }
     }
 }

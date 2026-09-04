@@ -80,6 +80,10 @@ impl Benchmark for SvgMoonwalkBenchmark {
             config::extract_string(config, "output_dir").unwrap_or_else(|| "output".to_string());
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            // Re-arm: reset the single-task cursor so each model in a
+            // multi-model run executes the benchmark (rearm_benchmarks calls
+            // pre_execute per model).
+            state.done = false;
             state.output_dir = PathBuf::from(output_dir);
             fs::create_dir_all(&state.output_dir)?;
         }
@@ -181,6 +185,10 @@ impl Benchmark for SvgBikeBenchmark {
             config::extract_string(config, "output_dir").unwrap_or_else(|| "output".to_string());
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            // Re-arm: reset the single-task cursor so each model in a
+            // multi-model run executes the benchmark (rearm_benchmarks calls
+            // pre_execute per model).
+            state.done = false;
             state.output_dir = PathBuf::from(output_dir);
             fs::create_dir_all(&state.output_dir)?;
         }
@@ -457,5 +465,27 @@ mod tests {
         assert!(result.scores.contains_key("accuracy"));
         assert!(result.scores.contains_key("total"));
         assert!(result.scores.contains_key("correct"));
+    }
+
+    #[test]
+    fn pre_execute_rearm_resets_single_task_cursor() {
+        // Moonwalk: re-arming (what run_model does per model) must make the
+        // task available again for the next model.
+        let bench = SvgMoonwalkBenchmark::default();
+        {
+            let mut state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.done = true;
+        }
+        bench.pre_execute(&yaml_serde::Value::Null).unwrap();
+        assert!(!bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
+
+        // Bike: same contract.
+        let bench = SvgBikeBenchmark::default();
+        {
+            let mut state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.done = true;
+        }
+        bench.pre_execute(&yaml_serde::Value::Null).unwrap();
+        assert!(!bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
     }
 }

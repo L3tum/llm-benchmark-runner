@@ -70,6 +70,7 @@ pub struct TerminalBenchBenchmark {
 struct TerminalBenchState {
     tasks: Vec<TerminalBenchTask>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     config: TerminalBenchConfig,
 }
 
@@ -147,6 +148,7 @@ impl Default for TerminalBenchBenchmark {
             state: Mutex::new(TerminalBenchState {
                 tasks: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 config: TerminalBenchConfig {
                     max_iterations: 50,
                     timeout_secs: 900, // 15 min default
@@ -175,6 +177,21 @@ impl Benchmark for TerminalBenchBenchmark {
         BenchmarkCategory::ToolUse
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.tasks.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples = config::extract_usize(config, "num_samples");
         let max_iterations = config::extract_usize(config, "max_iterations").unwrap_or(50);
@@ -191,6 +208,7 @@ impl Benchmark for TerminalBenchBenchmark {
             timeout_secs,
         };
         state.current_idx = 0;
+        state.completed_ids.clear();
 
         println!("  TerminalBench: {} tasks loaded", state.tasks.len());
         Ok(())
@@ -204,14 +222,20 @@ impl Benchmark for TerminalBenchBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (task, cfg, idx) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.tasks.len() {
-                return Ok(None);
+            loop {
+                if state.current_idx >= state.tasks.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let task = state.tasks[idx].clone();
+                let cfg = state.config.clone();
+                state.current_idx += 1;
+                break (task, cfg, idx);
             }
-            let idx = state.current_idx;
-            let task = state.tasks[idx].clone();
-            let cfg = state.config.clone();
-            state.current_idx += 1;
-            (task, cfg, idx)
         };
 
         let result = execute_single_task(&task, idx, model, &cfg, tracker)?;

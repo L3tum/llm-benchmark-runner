@@ -60,6 +60,7 @@ struct SqlQuestion {
 struct SqlState {
     questions: Vec<SqlQuestion>,
     current_idx: usize,
+    completed_ids: std::collections::HashSet<String>,
     db_path: Option<PathBuf>,
 }
 
@@ -73,6 +74,7 @@ impl Default for SqlBenchmark {
             state: Mutex::new(SqlState {
                 questions: Vec::new(),
                 current_idx: 0,
+                completed_ids: std::collections::HashSet::new(),
                 db_path: None,
             }),
         }
@@ -443,6 +445,21 @@ impl Benchmark for SqlBenchmark {
         BenchmarkCategory::ToolUse
     }
 
+    fn supports_task_resume(&self) -> bool {
+        true
+    }
+
+    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = ids.iter().filter(|id| {
+            id.strip_prefix("task-")
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n < state.questions.len())
+        }).count();
+        state.completed_ids = ids.clone();
+        matched
+    }
+
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples: Option<usize> = config
             .get("num_samples")
@@ -500,6 +517,7 @@ impl Benchmark for SqlBenchmark {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.questions = questions;
         state.current_idx = 0;
+        state.completed_ids.clear();
         state.db_path = Some(db_path);
         Ok(())
     }
@@ -512,16 +530,22 @@ impl Benchmark for SqlBenchmark {
     ) -> Result<Option<TaskResult>> {
         let (question, idx, db_path) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.current_idx >= state.questions.len() {
-                return Ok(None);
-            }
-            let idx = state.current_idx;
-            let q = state.questions[idx].clone();
-            state.current_idx += 1;
             let path = state.db_path.clone().ok_or_else(|| {
                 anyhow::anyhow!("SQL database not initialized, call pre_execute first")
             })?;
-            (q, idx, path)
+            loop {
+                if state.current_idx >= state.questions.len() {
+                    return Ok(None);
+                }
+                let idx = state.current_idx;
+                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                    state.current_idx += 1;
+                    continue;
+                }
+                let q = state.questions[idx].clone();
+                state.current_idx += 1;
+                break (q, idx, path);
+            }
         };
 
         let difficulty = question.difficulty.label();
