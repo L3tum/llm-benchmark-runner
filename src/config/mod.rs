@@ -97,9 +97,11 @@ fn default_docker_socket_path() -> String {
 fn default_docker_images() -> HashMap<String, String> {
     HashMap::from([
         ("python".to_string(), "python:3.12".to_string()),
+        // SECURITY (H1): the SWE-Bench harness image default is a pinned
+        // release tag, never `:latest` — see SWE_BENCH_HARNESS_IMAGE.
         (
             "swebench_harness".to_string(),
-            "llm-benchmark-runner/swebench-harness:latest".to_string(),
+            crate::benchmarks::swe_bench::SWE_BENCH_HARNESS_IMAGE.to_string(),
         ),
     ])
 }
@@ -109,6 +111,12 @@ pub struct Model {
     #[serde(alias = "model")]
     pub model_name: String,
     pub display_name: String,
+    /// Exact shell command used to start this model's server.
+    ///
+    /// SECURITY (M-SEC5): trusted host input by design — `cmd` is executed
+    /// verbatim with the runner's user privileges (no sandbox, no allowlist).
+    /// Only YAML config files you wrote or fully reviewed belong on this host
+    /// (see the README "Security notes" section).
     pub cmd: String,
     pub proxy: String,
     #[serde(default)]

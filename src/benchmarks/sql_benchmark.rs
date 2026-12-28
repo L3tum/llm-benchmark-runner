@@ -221,7 +221,13 @@ struct RemoteSqlQuestion {
 /// Download questions.json from the nlothian repo and parse into SqlQuestion list.
 fn load_questions() -> Result<Vec<SqlQuestion>> {
     let bytes = download_with_retry_bytes(QUESTIONS_URL, 3, 120, "llm-benchmark-runner")?;
-    let remote: RemoteQuestions = serde_json::from_slice(&bytes)
+    load_questions_from_bytes(&bytes)
+}
+
+/// Parse AdventureWorks questions.json bytes into an SqlQuestion list.
+/// Pure (no I/O) — exercised against the vendored fixture in tests.
+fn load_questions_from_bytes(bytes: &[u8]) -> Result<Vec<SqlQuestion>> {
+    let remote: RemoteQuestions = serde_json::from_slice(bytes)
         .map_err(|e| anyhow::anyhow!("Failed to parse AdventureWorks questions.json: {}", e))?;
 
     let mut questions = Vec::new();
@@ -717,19 +723,40 @@ Note: Column names with spaces (like "Sales Amount", "Business Type", "Fiscal Ye
 mod tests {
     use super::*;
 
-    #[test]
-    fn load_questions_returns_expected_count() {
-        let questions = load_questions().expect("Failed to download AdventureWorks questions");
-        assert_eq!(
-            questions.len(),
-            25,
-            "Should have 25 AdventureWorks questions"
-        );
+    // Vendored fixture provenance: fetched once from QUESTIONS_URL
+    // (nlothian/llm-sql-benchmark, data-adventureworks/questions.json) —
+    // re-vendor (and update this digest) if the upstream file changes.
+    const VENDOR_FIXTURE_SHA256: &str =
+        "056cd6aeff5d87997e768ab32e0b13d0702fef4d27baf51824a2d9f155a0dae3";
+
+    fn fixture_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/questions.json")
     }
 
     #[test]
-    fn load_questions_has_all_difficulties() {
-        let questions = load_questions().expect("Failed to download AdventureWorks questions");
+    fn load_questions_fixture_matches_schema() {
+        let bytes = std::fs::read(fixture_path())
+            .expect("read vendored tests/fixtures/questions.json");
+        let questions = load_questions_from_bytes(&bytes)
+            .expect("vendored fixture should parse with the production loader");
+        assert!(!questions.is_empty(), "fixture should contain questions");
+        for q in &questions {
+            assert!(!q.question.is_empty(), "question {} has empty text", q.id);
+            assert!(
+                !q.expected_columns.is_empty(),
+                "question {} has no expected columns",
+                q.id
+            );
+            if let Some(ref row) = q.expected_first_row {
+                assert!(
+                    row.is_array() || row.is_object(),
+                    "question {} first_row must be an array or object",
+                    q.id
+                );
+            }
+        }
+        let ids: std::collections::HashSet<u32> = questions.iter().map(|q| q.id).collect();
+        assert_eq!(ids.len(), questions.len(), "question ids must be unique");
         let has_trivial = questions
             .iter()
             .any(|q| q.difficulty == SqlDifficulty::Trivial);
@@ -742,10 +769,33 @@ mod tests {
         let has_hard = questions
             .iter()
             .any(|q| q.difficulty == SqlDifficulty::Hard);
-        assert!(has_trivial, "Should have trivial questions");
-        assert!(has_easy, "Should have easy questions");
-        assert!(has_medium, "Should have medium questions");
-        assert!(has_hard, "Should have hard questions");
+        assert!(has_trivial, "fixture should have trivial questions");
+        assert!(has_easy, "fixture should have easy questions");
+        assert!(has_medium, "fixture should have medium questions");
+        assert!(has_hard, "fixture should have hard questions");
+    }
+
+    #[ignore = "requires network access to raw.githubusercontent.com"]
+    #[test]
+    fn test_questions_live_download_matches_vendored_fixture() {
+        let fixture = std::fs::read(fixture_path())
+            .expect("read vendored tests/fixtures/questions.json");
+        let bytes = download_with_retry_bytes(
+            QUESTIONS_URL,
+            2,
+            120,
+            "llm-benchmark-runner (fixture-regression-test)",
+        )
+        .expect("live questions.json download should succeed");
+        assert_eq!(
+            crate::download::sha256_hex(&bytes),
+            VENDOR_FIXTURE_SHA256,
+            "upstream questions.json changed — re-vendor tests/fixtures/questions.json"
+        );
+        assert_eq!(
+            bytes, fixture,
+            "live download must match the vendored fixture byte-for-byte"
+        );
     }
 
     #[test]

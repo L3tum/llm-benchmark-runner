@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 pub struct SquadV2Benchmark {
@@ -46,23 +47,42 @@ struct SquadV2Answer {
 }
 
 fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
-    use anyhow::Context;
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("squad_v2");
+    load_squad_v2_data(&cache_dir, crate::datasets::SQUAD_V2.url)
+}
+
+/// Load SQuAD 2.0 from the local cache or download it. A corrupt or truncated
+/// cache entry (e.g. from an interrupted download) is replaced by a fresh
+/// download instead of failing the run.
+fn load_squad_v2_data(cache_dir: &Path, url: &str) -> Result<Vec<SquadV2Item>> {
+    use anyhow::Context;
     let path = cache_dir.join("SQuAD2.0.json");
-    let url = crate::datasets::SQUAD_V2.url;
 
     if path.exists() {
-        let content = fs::read_to_string(&path)?;
-        return serde_json::from_str(&content).context("parse cached SQuAD 2.0");
+        match fs::read_to_string(&path)
+            .with_context(|| format!("read cached SQuAD 2.0 {}", path.display()))
+            .and_then(|content| {
+                serde_json::from_str(&content)
+                    .with_context(|| format!("parse cached SQuAD 2.0 {}", path.display()))
+            })
+        {
+            Ok(items) => return Ok(items),
+            Err(e) => eprintln!(
+                "  Warning: SQuAD 2.0 cache corrupt, redownloading ({}: {})",
+                path.display(),
+                e
+            ),
+        }
     }
 
-    fs::create_dir_all(&cache_dir).context("create squad cache dir")?;
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("create squad cache dir {}", cache_dir.display()))?;
     println!("  Downloading SQuAD 2.0 dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .context("download SQuAD parquet")?;
+        .with_context(|| format!("download SQuAD 2.0 from {}", url))?;
     let items: Vec<SquadV2Item> = rows
         .iter()
         .map(|r| {
@@ -98,7 +118,8 @@ fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
             }
         })
         .collect();
-    fs::write(&path, serde_json::to_vec(&items)?).context("save SQuAD cache")?;
+    fs::write(&path, serde_json::to_vec(&items)?)
+        .with_context(|| format!("save SQuAD 2.0 cache {}", path.display()))?;
     Ok(items)
 }
 
@@ -563,5 +584,49 @@ mod tests {
             ScoreValue::Float(f) => assert_eq!(*f, 0.0),
             _ => panic!("expected float"),
         }
+    }
+
+    // --- corrupt-cache robustness (H6) ---
+
+    #[test]
+    fn corrupt_cache_triggers_redownload_squad_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(cache_dir.join("SQuAD2.0.json"), b"truncated \x01\x02 junk").unwrap();
+
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/validation.parquet")
+            .with_status(200)
+            .with_body("not a parquet file")
+            .create();
+        let url = format!("{}/validation.parquet", server.url());
+
+        // Must not panic: corrupt cache falls through to the download path;
+        // the fake body is not a parquet file, so the error surfaces instead.
+        let err = load_squad_v2_data(&cache_dir, &url).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("SQuAD 2.0"),
+            "error should name the dataset: {msg}"
+        );
+        mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn valid_cache_is_loaded_without_download_squad_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        let items = vec![SquadV2Item {
+            context: "ctx".into(),
+            question: "q".into(),
+            answers: Some(vec![SquadV2Answer { text: "a".into() }]),
+            is_impossible: Some(false),
+        }];
+        fs::write(cache_dir.join("SQuAD2.0.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+
+        let loaded = load_squad_v2_data(&cache_dir, "https://example.invalid/unused").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].question, "q");
     }
 }

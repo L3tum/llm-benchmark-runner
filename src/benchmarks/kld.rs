@@ -148,7 +148,7 @@ fn compute_kl_from_logprobs(logprobs_a: &[LogprobEntry], logprobs_b: &[LogprobEn
 
 impl Benchmark for KldBenchmark {
     fn name(&self) -> &str {
-        "kld"
+        super::BENCHMARK_KLD
     }
 
     fn display_name(&self) -> &'static str {

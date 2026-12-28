@@ -103,6 +103,59 @@ fn build_raw_results_json(
     serde_json::json!({ "models": models })
 }
 
+/// Persist `results.json` by merging freshly-computed per-benchmark results
+/// into any existing on-disk document at `output_dir/results.json`.
+///
+/// `all_models_results` only carries benchmark scores/breakdowns — it does NOT
+/// contain the resume metadata (`benchmarks_completed`/`benchmarks_failed`) or
+/// the top-level `kld_pairwise` matrix. Those are written by the runner via
+/// `save_final_results` before report generation, so we treat the on-disk file
+/// as the source of truth for those fields and only refresh each model's
+/// `benchmarks`. Without this merge the report step would clobber `results.json`
+/// down to `{ "models": { ... "benchmarks" } }`, silently dropping resume state
+/// and the KLD matrix.
+fn write_results_json(output_dir: &Path, raw_results: &serde_json::Value) -> Result<()> {
+    let path = output_dir.join("results.json");
+
+    // Load the existing document (if any) so we preserve fields we do not
+    // recompute here. A missing or corrupt file falls back to an empty object.
+    let mut merged: serde_json::Value = match fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str::<serde_json::Value>(&content)
+            .ok()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({})),
+        Err(_) => serde_json::json!({}),
+    };
+
+    let raw_models = raw_results.get("models").and_then(|v| v.as_object());
+    if let Some(raw_models) = raw_models {
+        let merged_models = match merged.as_object_mut() {
+            Some(m) => m,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "existing results.json at '{}' is not a JSON object; cannot merge",
+                    path.display()
+                ))
+            }
+        };
+        for (model_name, model_val) in raw_models {
+            let benchmarks = model_val.get("benchmarks").cloned();
+            let existing_model = merged_models
+                .entry(model_name.clone())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(existing_obj) = existing_model.as_object_mut()
+                && let Some(benchmarks) = benchmarks
+            {
+                existing_obj.insert("benchmarks".to_string(), benchmarks);
+            }
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&merged)?;
+    fs::write(&path, json)?;
+    Ok(())
+}
+
 /// Generate a summary list from the normalized test data.
 /// Finds the best model per benchmark using primary scores.
 fn generate_summary_from_tests(tests: &BTreeMap<TestName, TestReportData>) -> Vec<String> {
@@ -232,10 +285,11 @@ pub fn generate_reports(
     fs::write(output_dir.join("benchmark_report.md"), md)?;
     println!("Markdown report: benchmark_report.md");
 
-    // Save raw results as JSON (for backwards compatibility)
-    // Reuse the already-built raw_results from the input (P4.1).
-    let json = serde_json::to_string_pretty(&input.raw_results)?;
-    fs::write(output_dir.join("results.json"), json)?;
+    // Save raw results as JSON (for backwards compatibility).
+    // Merge into the existing results.json (if present) so the resume metadata
+    // (benchmarks_completed/benchmarks_failed) and kld_pairwise matrix written
+    // by save_final_results are not clobbered by the report step.
+    write_results_json(output_dir, &input.raw_results)?;
     println!("Raw results: results.json");
 
     // Per-comparison reports (filter the already-built input, no re-build)
@@ -272,7 +326,8 @@ fn filter_report_input(input: &ReportInput, comparison: &Comparison) -> ReportIn
             .collect();
 
         // For KLD, also filter the aggregate pairwise rows to the comparison models.
-        let filtered_aggregate = if name.0 == "kld" && td.aggregate.is_some() {
+        let filtered_aggregate =
+            if name.0 == crate::benchmarks::BENCHMARK_KLD && td.aggregate.is_some() {
             let filtered_kld = crate::benchmarks::kld::filter_kld_by_models(
                 &BenchmarkResult {
                     scores: BTreeMap::new(),

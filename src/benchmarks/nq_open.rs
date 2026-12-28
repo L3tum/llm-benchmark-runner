@@ -6,6 +6,7 @@ use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 pub struct NQOpenBenchmark {
@@ -38,23 +39,42 @@ struct NQOpenItem {
 }
 
 fn load_nq_open() -> Result<Vec<NQOpenItem>> {
-    use anyhow::Context;
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("nq_open");
+    load_nq_open_data(&cache_dir, crate::datasets::NQ_OPEN.url)
+}
+
+/// Load NQ-Open from the local cache or download it. A corrupt or truncated
+/// cache entry (e.g. from an interrupted download) is replaced by a fresh
+/// download instead of failing the run.
+fn load_nq_open_data(cache_dir: &Path, url: &str) -> Result<Vec<NQOpenItem>> {
+    use anyhow::Context;
     let path = cache_dir.join("NQ-Open.json");
-    let url = crate::datasets::NQ_OPEN.url;
 
     if path.exists() {
-        let content = fs::read_to_string(&path)?;
-        return serde_json::from_str(&content).context("parse cached NQ-Open");
+        match fs::read_to_string(&path)
+            .with_context(|| format!("read cached NQ-Open {}", path.display()))
+            .and_then(|content| {
+                serde_json::from_str(&content)
+                    .with_context(|| format!("parse cached NQ-Open {}", path.display()))
+            })
+        {
+            Ok(items) => return Ok(items),
+            Err(e) => eprintln!(
+                "  Warning: NQ-Open cache corrupt, redownloading ({}: {})",
+                path.display(),
+                e
+            ),
+        }
     }
 
-    fs::create_dir_all(&cache_dir).context("create nq_open cache dir")?;
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("create nq_open cache dir {}", cache_dir.display()))?;
     println!("  Downloading NQ-Open dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .context("download NQ-Open parquet")?;
+        .with_context(|| format!("download NQ-Open from {}", url))?;
     let items: Vec<NQOpenItem> = rows
         .iter()
         .map(|r| NQOpenItem {
@@ -74,7 +94,8 @@ fn load_nq_open() -> Result<Vec<NQOpenItem>> {
                 .unwrap_or_default(),
         })
         .collect();
-    fs::write(&path, serde_json::to_vec(&items)?).context("save NQ-Open cache")?;
+    fs::write(&path, serde_json::to_vec(&items)?)
+        .with_context(|| format!("save NQ-Open cache {}", path.display()))?;
     Ok(items)
 }
 
@@ -289,5 +310,47 @@ mod tests {
             ScoreValue::Integer(n) => assert_eq!(*n, 100),
             _ => panic!("expected integer"),
         }
+    }
+
+    // --- corrupt-cache robustness (H6) ---
+
+    #[test]
+    fn corrupt_cache_triggers_redownload_nq_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(cache_dir.join("NQ-Open.json"), b"truncated \x01\x02 junk").unwrap();
+
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/validation.parquet")
+            .with_status(200)
+            .with_body("not a parquet file")
+            .create();
+        let url = format!("{}/validation.parquet", server.url());
+
+        // Must not panic: corrupt cache falls through to the download path;
+        // the fake body is not a parquet file, so the error surfaces instead.
+        let err = load_nq_open_data(&cache_dir, &url).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("NQ-Open"),
+            "error should name the dataset: {msg}"
+        );
+        mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn valid_cache_is_loaded_without_download_nq_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        let items = vec![NQOpenItem {
+            question: "q".into(),
+            answers: vec!["a".into()],
+        }];
+        fs::write(cache_dir.join("NQ-Open.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+
+        let loaded = load_nq_open_data(&cache_dir, "https://example.invalid/unused").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].question, "q");
     }
 }

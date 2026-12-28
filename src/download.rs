@@ -38,26 +38,79 @@ fn pooled_http_client() -> reqwest::blocking::Client {
     .clone()
 }
 
-/// Returns true when a host is loopback, private, link-local, or "localhost".
+/// Returns true when an IP is loopback, private (RFC1918), link-local,
+/// unique-local (fc00::/7), unspecified, or an IPv4-mapped-IPv6 form
+/// (`::ffff:a.b.c.d`) of any of those.
+fn is_unsafe_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+                // IPv4-mapped-IPv6 is judged as the mapped IPv4 address.
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_unsafe_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Returns true when a host is "localhost" or an unsafe IP literal.
 /// Used both for initial URL validation and per-hop redirect validation.
+/// (Resolved addresses are checked separately in `validate_url`.)
+/// Note: `url` serializes IPv6 hosts with brackets ("[::1]"), so strip
+/// them before parsing as an IP literal.
 fn is_unsafe_host(host_str: &str) -> bool {
     if host_str.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    match host_str.parse::<std::net::IpAddr>() {
-        Ok(ip) => match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
-        },
-        Err(_) => false, // hostname (not an IP literal) — fine
+    let literal = host_str.trim_start_matches('[').trim_end_matches(']');
+    matches!(literal.parse::<std::net::IpAddr>(), Ok(ip) if is_unsafe_ip(ip))
+}
+
+/// Resolve a host to socket addresses for SSRF validation. Production uses
+/// the blocking system resolver; tests use a fake that never performs live
+/// DNS (IP literals resolve to themselves, hostnames resolve to nothing),
+/// and the resolution tests pass an explicit resolver instead.
+#[cfg(not(test))]
+fn resolve_host_for_validation(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    (host, port)
+        .to_socket_addrs()
+        .map(|addrs| addrs.collect())
+        .map_err(|e| anyhow::anyhow!("Failed to resolve URL host '{}': {}", host, e))
+}
+
+#[cfg(test)]
+fn resolve_host_for_validation(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    // No live DNS in unit tests: literals resolve to themselves, hostnames to nothing.
+    use std::net::{IpAddr, SocketAddr};
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
+    Ok(Vec::new())
 }
 
 /// Validate a URL for SSRF safety.
 /// - Scheme must be `https`
-/// - Host must not resolve to a private/reserved IP
+/// - Host must not be a private/reserved IP literal
+/// - Host must not *resolve* to a private/reserved IP (any A/AAAA record)
 /// - Must be a valid, parseable URL with a host component
 fn validate_url(url: &str) -> Result<()> {
+    validate_url_with_resolver(url, resolve_host_for_validation)
+}
+
+/// `validate_url` with an injectable resolver seam so unit tests can assert
+/// resolution-based rejections without live DNS.
+fn validate_url_with_resolver<R>(url: &str, resolve: R) -> Result<()>
+where
+    R: FnOnce(&str, u16) -> Result<Vec<std::net::SocketAddr>>,
+{
     let parsed =
         reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url, e))?;
 
@@ -79,6 +132,21 @@ fn validate_url(url: &str) -> Result<()> {
         return Err(anyhow::anyhow!(
             "URL host '{}' is a private/reserved address: {}",
             host_str,
+            url
+        ));
+    }
+
+    // Also reject hosts that resolve to a private/reserved address
+    // (DNS rebinding, hostname spellings of 127.0.0.1, ...): ANY resolved
+    // address in the unsafe range is refused.
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Some(unsafe_addr) =
+        resolve(host_str, port)?.into_iter().find(|addr| is_unsafe_ip(addr.ip()))
+    {
+        return Err(anyhow::anyhow!(
+            "URL host '{}' resolved to a private/reserved address {}: {}",
+            host_str,
+            unsafe_addr,
             url
         ));
     }
@@ -569,7 +637,7 @@ mod tests {
     use super::*;
     use crate::datasets;
     use mockito::{Server, ServerGuard};
-    use std::io::Write;
+    use std::io::{Read, Write};
 
     fn start_mock_server() -> ServerGuard {
         Server::new()
@@ -611,12 +679,20 @@ mod tests {
     }
 
     // P5.6: Retry success-after-failure seam.
-    // Uses a raw TCP listener that drops the first connection (causing a
-    // transport-level error) and then serves a proper HTTP 200 on every
-    // subsequent connection, exercising the retry loop in
-    // `download_with_retry_bytes`. The server loops (rather than handling
-    // exactly two connections) so the test is robust to however many
-    // connections the client actually opens under load.
+    // Uses a raw TCP listener that drops the first connection immediately
+    // (causing a transport-level error) and then serves a proper HTTP 200 on
+    // EVERY subsequent connection, exercising the retry loop in
+    // `download_with_retry_bytes`. Because the HTTP client is connection-
+    // pooled, the number of connections the client actually opens is not
+    // exactly "fail once, then succeed once": under parallel-suite load a
+    // retried request can open a fresh connection, a connection reset can
+    // cost an attempt, or the single served 200 could be consumed by an
+    // attempt that still fails. Serving the 200 on every later connection
+    // (instead of returning after the first success) makes the test robust
+    // to however many connections the client opens. The accept loop is
+    // terminated with an explicit "QUIT" sentinel connection after the
+    // download completes, so the server thread can be joined cleanly and
+    // does not leak across test runs.
     #[test]
     fn test_download_retry_then_success() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -636,6 +712,21 @@ mod tests {
                     drop(stream);
                     continue;
                 }
+                // Read the request head; "QUIT" is the shutdown sentinel
+                // sent by the test once the download has completed.
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let mut buf = [0u8; 1024];
+                let n = match stream.read(&mut buf) {
+                    Ok(n) => n,
+                    Err(_) => continue,
+                };
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.trim().eq_ignore_ascii_case("quit") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    break;
+                }
                 // Every later connection: serve a proper HTTP 200 response.
                 let body = b"hello world";
                 let response = format!(
@@ -646,8 +737,6 @@ mod tests {
                 let _ = stream.write_all(body);
                 // Flush and allow shutdown
                 let _ = stream.flush();
-                drop(stream);
-                return;
             }
         });
 
@@ -655,6 +744,12 @@ mod tests {
         // This test takes ~1s due to the exponential backoff sleep.
         let bytes = download_with_retry_bytes(&url, 1, 10, "test-agent").unwrap();
         assert_eq!(String::from_utf8(bytes.to_vec()).unwrap(), "hello world");
+
+        // Stop the server thread: the accept loop blocks on read, so send
+        // the sentinel and join to avoid leaking a hung thread.
+        if let Ok(mut quit) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = quit.write_all(b"QUIT\r\n");
+        }
         handle.join().unwrap();
     }
 
@@ -805,6 +900,62 @@ mod tests {
     #[test]
     fn validate_url_allows_public_https() {
         let result = validate_url("https://huggingface.co/datasets/test/data");
+        assert!(result.is_ok());
+    }
+
+    // M-SEC1: literal private/reserved IP hosts must be rejected, including
+    // IPv6 forms and IPv4-mapped-IPv6 (`::ffff:`) forms.
+    #[test]
+    fn validate_url_rejects_reserved_ip_literals() {
+        let bad = [
+            "https://127.0.0.1/data",
+            "https://[::1]/data",
+            "https://192.168.1.1/data",
+            "https://10.0.0.5/data",
+            "https://169.254.1.1/data",
+            "https://[fc00::1]/data",
+            "https://[::ffff:127.0.0.1]/data",
+        ];
+        for url in bad {
+            let result = validate_url(url);
+            assert!(result.is_err(), "{} must be rejected", url);
+        }
+    }
+
+    #[test]
+    fn validate_url_allows_public_ip_literal() {
+        assert!(validate_url("https://93.184.216.34/data").is_ok());
+    }
+
+    // M-SEC1: DNS-rebinding style hosts — the literal string is a normal
+    // hostname, but the resolved address is loopback. Uses the resolver seam
+    // (no live DNS).
+    #[test]
+    fn validate_url_rejects_hostname_resolving_to_loopback() {
+        let result = validate_url_with_resolver(
+            "https://rebinding.example.com/data",
+            |_host, port| {
+                Ok(vec![std::net::SocketAddr::new(
+                    "127.0.0.1".parse().unwrap(),
+                    port,
+                )])
+            },
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("resolved"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn validate_url_allows_hostname_resolving_to_public_ip() {
+        let result = validate_url_with_resolver(
+            "https://public.example.com/data",
+            |_host, port| {
+                Ok(vec![std::net::SocketAddr::new(
+                    "93.184.216.34".parse().unwrap(),
+                    port,
+                )])
+            },
+        );
         assert!(result.is_ok());
     }
 }

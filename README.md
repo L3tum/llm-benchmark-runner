@@ -169,7 +169,7 @@ docker:
   default_timeout_secs: 8
   images:
     python: python:3.12
-    swebench_harness: llm-benchmark-runner/swebench-harness:latest
+    swebench_harness: llm-benchmark-runner/swebench-harness:v1.0.0
   build_images: true
   max_workers: 1
   mount_docker_socket: true
@@ -234,6 +234,14 @@ comparisons:
 
 When running code benchmarks inside Docker, mounting `/var/run/docker.sock` grants host-level access — only do this in trusted environments. Use `docker.host_repo_path` to set the host-visible repository path so bind mounts resolve correctly.
 
+**Security notes:**
+
+- **Docker socket scope:** the host Docker socket is mounted **only** into the SWE-Bench *evaluation harness* container, and only when `mount_docker_socket: true`. Containers that execute LLM-generated commands (TerminalBench agents, the SWE-Bench bash-agent sandbox) never receive the socket — the command denylist is defense-in-depth only, not a security boundary.
+- **⚠️ Dangerous combination:** when `mount_docker_socket: true` *and* a token env var (`token_env: HF_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`) is active at the same time, the network-enabled harness container has both full host Docker access **and** your credentials in its environment. A compromised harness image or dataset would then yield host root plus the tokens. The runner logs a prominent warning at startup when this combination is active. Only enable it on hosts you fully trust.
+- **Image pinning:** the SWE-Bench harness image is pinned to a release tag (`llm-benchmark-runner/swebench-harness:v1.0.0`, see `SWE_BENCH_HARNESS_IMAGE`), never `:latest`. The image is built from `docker/swebench-harness/Dockerfile` — bump the tag when the Dockerfile changes, and keep any `docker.images.swebench_harness` override on a pinned tag.
+- **Dataset pinning:** the TerminalBench dataset is fetched from the unpinned `main` branch of `harbor-framework/terminal-bench-2-1` by default. Pin it with `TERMINAL_BENCH_COMMIT=<commit>` and verify that commit is a dataset version you trust — task fields (including `allow_internet`) come from this external source. The runner logs which dataset ref is in use, and warns whenever a task enables network access for its agent container.
+- **Trusted YAML config:** each model's `cmd:` is an arbitrary shell command run on the host with your user privileges **by design** — there is no sandbox or allowlist. The YAML config is trusted host input: only run configs you wrote or fully reviewed, and keep config files (and any secrets they reference) readable only by you.
+
 ### Comparison Reports
 
 Define a `comparisons` section to auto-generate filtered reports for specific model groups:
@@ -289,9 +297,23 @@ cargo run -- compare --config models_config.yaml
 
 Options: `--results` (results JSON path), `--output` (output directory), `--config` (comparison definitions).
 
+### Mock Report (dev utility)
+
+```bash
+cargo run -- mock-report
+```
+
+Generates a report with **synthetic** minebench data (two mock models, multi-building voxel output). This is a **development/preview utility** for report-template work only — it is not part of the benchmarking workflow, and its results say nothing about any real model.
+
+## Memory Usage
+
+Datasets are loaded **fully into memory** — there is no streaming. Each benchmark parses its entire dataset into an in-memory item list on first use (and re-arms per model), and the loaded list is then kept alive for the rest of the run. Peak memory is therefore roughly the sum of the item lists of every benchmark used in the run, plus the growing in-memory `results.json` payload.
+
+Very large datasets (e.g. `mmlu_pro_plus`, `ifeval`) × many models may need more RAM than one run can hold. If so, split the work: run fewer models per launch using separate configs — resuming (re-running the same command) skips models/benchmarks that already completed, so splitting does not re-run finished work.
+
 ## Available Benchmarks
 
-All benchmarks are registered by name and can be listed with the `benchmarks` key in your config. **59 benchmarks** are available across 14 categories. (A further 4 benchmarks are *disabled* — see [Disabled Benchmarks](#disabled-benchmarks) below.)
+All benchmarks are registered by name and can be listed with the `benchmarks` key in your config. **59 benchmarks** are available across 14 categories.
 
 ### Knowledge (9)
 
@@ -422,19 +444,6 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 | Morse Code (Tools) | `morse_code_tools` | Morse code translation with tool-calling interface. |
 | Reverse Writing | `reverse` | Reverse the characters of a given word/string. |
 | Reverse Writing (Tools) | `reverse_tools` | Reverse writing with tool-calling interface. |
-
-## Disabled Benchmarks
-
-These benchmarks were removed from the registry (disabled) and are **not available** for runs. Their registration and module compilation are turned off in `src/benchmarks/mod.rs`. They were disabled because the upstream data source was unavailable, unsuitable, or not aligned with the suite's goals.
-
-| Benchmark | Config Key | Category | Reason disabled |
-|---|---|---|---|
-| FactBench | `factbench` | Research | Data is tiered CSV (`user_prompts`/`hallucination_score`) that doesn't fit the claim/label task schema; regarded as low-value. |
-| SciFact | `scifact` | Research | Primarily an RAG/retrieval benchmark; not aligned with the suite's evaluation goals. |
-| HDM-Bench | `hdm_bench` | Hallucination | Dataset is AI-generated (low value) and its HF parquet shards are corrupt/unreadable. |
-| StableToolBench | `stable_toolbench` | Tool Use | Upstream data source could not be located; solvable-queries API is unavailable. |
-
-To re-enable a benchmark, restore its `pub mod <name>;` declaration and its `map.insert("...", ...)` registration in `src/benchmarks/mod.rs`, and re-add the corresponding dataset source/loader.
 
 ---
 
@@ -578,6 +587,10 @@ Harness images auto-build from `docker/swebench-harness/Dockerfile` when `docker
 make swebench-harness-image
 ```
 
+The harness image is referenced by a **pinned release tag** (`llm-benchmark-runner/swebench-harness:v1.0.0`; see `SWE_BENCH_HARNESS_IMAGE`) rather than `:latest` — bump the tag when the Dockerfile changes instead of reusing `latest`.
+
+Note that the official SWE-bench harness needs the host Docker socket (opt in with `mount_docker_socket: true`) and network access; see the **Security notes** under “Docker for Code Benchmarks” for the dangerous socket + token combination.
+
 Predictions are saved under `benchmark_results/swe_bench_runs/...`. Runs can be slow due to repository-specific environment builds.
 
 **Config options:** `num_samples`, `split` (e.g., `test`), `timeout_secs` (per-task timeout), `token_env` (env var for API key), `dataset_id` (HuggingFace dataset for pro version).
@@ -586,7 +599,9 @@ Predictions are saved under `benchmark_results/swe_bench_runs/...`. Runs can be 
 
 Docker-backed **agentic terminal** benchmark. Each task provides a Linux shell environment with an instruction (e.g., "find all files containing a pattern", "debug a failing script"). The model acts as a terminal agent, executing shell commands iteratively via structured tool calls until the task is complete. Tasks are validated by running the repository's test suite inside the container.
 
-Dataset downloaded from `harbor-framework/terminal-bench-2-1` on GitHub and cached locally.
+Dataset downloaded from `harbor-framework/terminal-bench-2-1` on GitHub and cached locally. **By default the dataset is fetched from the unpinned `main` branch** — pin a specific commit with the `TERMINAL_BENCH_COMMIT` env var (e.g. `TERMINAL_BENCH_COMMIT=<sha>`) and verify that commit is a dataset version you trust before relying on its task definitions. The runner logs which dataset ref is in use for every run.
+
+**Security:** agent containers never receive the host Docker socket and run with `--network none` by default. If a task's external `allow_internet` flag is `true`, the runner logs a prominent warning that the LLM-command-executing container will have network access.
 
 **Config options:** `num_samples` (89 total), `max_iterations` (max tool-call turns per task, default 50), `timeout_secs` (per-task timeout, default 900), `categories` (filter by category: `file_management`, `shell_commands`, `debugging`, `programming`, `data_processing`, `linux`, `other`).
 

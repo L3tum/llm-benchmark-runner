@@ -354,6 +354,26 @@ impl BenchmarkResult {
         scores
     }
 
+    /// Number of per-task results this benchmark covers, read from `raw`
+    /// (`total_tasks`, falling back to the `per_task` array length). 0 for
+    /// results without per-task data (e.g. error results).
+    ///
+    /// Used by the throttled full-rewrite persistence in `main` to decide how
+    /// much new work has accumulated since the last results.json write.
+    pub fn task_count(&self) -> usize {
+        self.raw
+            .get("total_tasks")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .or_else(|| {
+                self.raw
+                    .get("per_task")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+            })
+            .unwrap_or(0)
+    }
+
     /// Build a `BenchmarkResult` from a list of per-task results.
     /// Used by both the runner (execute_one path) and individual benchmarks (execute path).
     /// Pre-populates common scores: pass_rate, output_tokens, thinking_tokens,

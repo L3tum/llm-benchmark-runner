@@ -101,6 +101,9 @@ pub struct Client {
     /// Minimum interval between requests (rate limiting), and the time of the
     /// last request. Set via `set_rate_limit` from the model config.
     rate_limit: std::sync::Mutex<(std::time::Duration, Option<std::time::Instant>)>,
+    /// Optional shared pacer for aggregate (cross-worker) rate limiting.
+    /// `Mutex` (not just the `Arc`) because it is set after construction, mirroring `rate_limit`.
+    shared_pacing: std::sync::Mutex<Option<std::sync::Arc<PacingState>> >,
 }
 
 fn rough_token_count(text: &str) -> u64 {
@@ -212,6 +215,88 @@ impl ChatAttemptError {
     }
 }
 
+/// Global send pacing shared across all clients/workers of one model run.
+///
+/// A per-client rate limit (`set_rate_limit`) paces each worker independently, so
+/// `max_concurrency = N` yields up to N× the intended provider rate. Sharing one
+/// `PacingState` behind an `Arc` makes the AGGREGATE send rate across all workers
+/// ≤ 1 send per `interval`, regardless of worker count.
+///
+/// Mechanism: a slot allocator. Each `acquire` atomically claims the next free
+/// slot (a window of `interval`) and sleeps until that slot opens. The first
+/// caller is granted immediately; concurrent callers are granted slots exactly
+/// `interval` apart, so sends from all workers are serialized at the provider.
+#[derive(Debug)]
+pub struct PacingState {
+    interval_ns: u64,
+    /// Start time (nanoseconds since `anchor`) of the next free slot.
+    next_slot_ns: std::sync::atomic::AtomicU64,
+    /// Monotonic anchor for the nanosecond clock — `Instant` values are not
+    /// comparable across threads, so all comparisons happen in elapsed-ns space.
+    anchor: std::time::Instant,
+}
+
+impl PacingState {
+    /// Create a pacer enforcing at most one send per `interval`.
+    /// A zero interval disables pacing (acquire returns immediately).
+    pub fn new(interval: std::time::Duration) -> Self {
+        Self {
+            interval_ns: interval.as_nanos() as u64,
+            next_slot_ns: std::sync::atomic::AtomicU64::new(0),
+            anchor: std::time::Instant::now(),
+        }
+    }
+
+    /// Pure core of `acquire`: no atomics, no clock — fully unit-testable.
+    ///
+    /// Given the length of each slot, the current next-free-slot time, and the
+    /// current time (all in ns), returns `(granted_slot, next_free_slot)`:
+    /// the caller gets the next free slot, or "now" if it arrives after the
+    /// slot already opened (late callers never re-claim a past slot, so the
+    /// slot sequence stays monotonic and gaps only grow, never shrink).
+    pub(crate) fn alloc_slot(interval_ns: u64, next_free_ns: u64, now_ns: u64) -> (u64, u64) {
+        let granted = next_free_ns.max(now_ns);
+        (granted, granted.saturating_add(interval_ns))
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.anchor.elapsed().as_nanos() as u64
+    }
+
+    /// Claim the next send slot, sleeping until it opens.
+    /// Returns the granted slot start as a `Duration` since this state's anchor
+    /// (useful for observability/tests).
+    pub fn acquire(&self) -> std::time::Duration {
+        let interval = self.interval_ns;
+        if interval == 0 {
+            return std::time::Duration::from_nanos(self.now_ns());
+        }
+        loop {
+            let now = self.now_ns();
+            let cur = self.next_slot_ns.load(std::sync::atomic::Ordering::SeqCst);
+            let (granted, next) = Self::alloc_slot(interval, cur, now);
+            match self
+                .next_slot_ns
+                .compare_exchange_weak(
+                    cur,
+                    next,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ) {
+                Ok(_) => {
+                    let wait = granted.saturating_sub(now);
+                    if wait > 0 {
+                        std::thread::sleep(std::time::Duration::from_nanos(wait));
+                    }
+                    return std::time::Duration::from_nanos(granted);
+                }
+                // Another worker claimed the slot first — re-read and retry.
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
 impl Client {
     /// Create a client with optional model-level parameters.
     pub fn new_with_model_params(
@@ -247,6 +332,7 @@ impl Client {
             history: Vec::new(),
             last_healthy: std::sync::Mutex::new(None),
             rate_limit: std::sync::Mutex::new((std::time::Duration::ZERO, None)),
+            shared_pacing: std::sync::Mutex::new(None),
         })
     }
 
@@ -268,18 +354,39 @@ impl Client {
                     .map(|g| (g.0, None))
                     .unwrap_or_default(),
             ),
+            // Sessions inherit the model's shared pacer so parallel workers
+            // stay within one aggregate provider rate (see PacingState).
+            shared_pacing: std::sync::Mutex::new(self.shared_pacing.lock().ok().and_then(|g| g.clone())),
         }
     }
 
     /// Set a minimum interval between requests (`0` disables throttling).
+    ///
+    /// Per-client state: this paces THIS client only. For the aggregate rate
+    /// across parallel workers, use `set_shared_pacing` (see `PacingState`).
     pub fn set_rate_limit(&self, min_interval_ms: u64) {
         if let Ok(mut guard) = self.rate_limit.lock() {
             guard.0 = std::time::Duration::from_millis(min_interval_ms);
         }
     }
 
+    /// Attach a shared pacer so all clients sharing it together stay within
+    /// one aggregate send rate (`1 / interval`) regardless of how many workers
+    /// there are. Takes precedence over the per-client `set_rate_limit` state.
+    pub fn set_shared_pacing(&self, pacing: Option<std::sync::Arc<PacingState>>) {
+        if let Ok(mut guard) = self.shared_pacing.lock() {
+            *guard = pacing;
+        }
+    }
+
     /// Sleep if needed to respect the configured minimum request interval.
     pub fn throttle(&self) {
+        // Global pacing first: with parallel workers, per-client state would
+        // multiply the provider rate by the worker count.
+        if let Some(pacing) = self.shared_pacing.lock().ok().and_then(|g| g.clone()) {
+            pacing.acquire();
+            return;
+        }
         let (interval, last) = {
             let Ok(guard) = self.rate_limit.lock() else {
                 return;
@@ -662,6 +769,82 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- PacingState tests ----
+
+    /// Pure alloc_slot: with rate 100ms, four sequential acquires at now=0 are
+    /// granted slots at 0, 100ms, 200ms, 300ms — exactly 100ms apart.
+    #[test]
+    fn pacing_alloc_slot_spaces_grants_by_interval() {
+        let interval = 100_000_000u64; // 100ms in ns
+        let mut next_free = 0u64;
+        let mut now = 0u64;
+        let mut granted = Vec::new();
+        for _ in 0..4 {
+            let (g, nf) = PacingState::alloc_slot(interval, next_free, now);
+            granted.push(g);
+            next_free = nf;
+            // All four calls happen "now" (concurrent burst at t=0).
+            now = 0;
+        }
+        assert_eq!(
+            granted,
+            vec![0, interval, 2 * interval, 3 * interval],
+            "granted slots must be exactly one interval apart"
+        );
+    }
+
+    /// A caller arriving after the slot already opened gets "now", not the
+    /// stale past slot — the slot sequence stays monotonic.
+    #[test]
+    fn pacing_alloc_slot_late_caller_gets_now() {
+        let interval = 100_000_000u64;
+        // First call at t=0 grabs slot [0, 100ms).
+        let (g0, next_free) = PacingState::alloc_slot(interval, 0, 0);
+        assert_eq!(g0, 0);
+        // Second call at t=500ms (long after slot 0 opened): granted = now.
+        let (g1, _nf) = PacingState::alloc_slot(interval, next_free, 500_000_000);
+        assert_eq!(g1, 500_000_000, "late caller must be granted 'now', not the stale slot");
+    }
+
+    /// Integration: 4 concurrent acquire() calls against one shared pacer at
+    /// rate 100ms must yield granted slots that are ≥ 100ms apart.
+    #[test]
+    fn pacing_concurrent_acquires_respect_aggregate_rate() {
+        let pacing = std::sync::Arc::new(PacingState::new(std::time::Duration::from_millis(100)));
+        let n = 4;
+        let mut handles = Vec::new();
+        for _ in 0..n {
+            let p = std::sync::Arc::clone(&pacing);
+            handles.push(std::thread::spawn(move || p.acquire()));
+        }
+        let granted: Vec<std::time::Duration> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut granted: Vec<u128> = granted.into_iter().map(|d| d.as_nanos()).collect();
+        granted.sort();
+        for w in granted.windows(2) {
+            let gap = w[1] - w[0];
+            assert!(
+                gap >= 100_000_000,
+                "granted slots must be ≥100ms apart, got gap {}ns",
+                gap
+            );
+        }
+    }
+
+    /// A zero interval disables pacing: acquire returns immediately.
+    #[test]
+    fn pacing_zero_interval_no_sleep() {
+        let pacing = PacingState::new(std::time::Duration::ZERO);
+        let t = std::time::Instant::now();
+        for _ in 0..5 {
+            pacing.acquire();
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(50),
+            "zero-interval pacer must not sleep"
+        );
+    }
 
     fn msg() -> Message {
         Message {

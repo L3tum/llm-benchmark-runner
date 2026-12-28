@@ -11,14 +11,11 @@ fn main() {
     let orbitcontrols_output = "src/reports/templates/voxel-viewer-orbitcontrols.js";
     let threejs_output = "src/reports/templates/voxel-viewer-three.js";
 
-    // Download Three.js if missing
-    if !Path::new(threejs_output).exists() || !Path::new(orbitcontrols_output).exists() {
-        println!(
-            "cargo:warning=Downloading Three.js r{} from CDN...",
-            three_version
-        );
-        download_and_embed_threejs(three_version, threejs_output, orbitcontrols_output);
-    }
+    // Ensure the embedded Three.js artifacts are present and verified.
+    // Cached copies are re-checked against their pinned SHA-256 on every
+    // build (one hash over the file, no network); a missing or
+    // checksum-invalid file triggers a re-download.
+    ensure_threejs_artifacts(three_version, threejs_output, orbitcontrols_output);
 
     // Conditionally compile official renderer
     if cfg!(feature = "renderer-official") {
@@ -26,49 +23,67 @@ fn main() {
     }
 }
 
-fn download_and_embed_threejs(version: &str, threejs_path: &str, orbitcontrols_path: &str) {
+/// Ensure both embedded JS artifacts exist and match their pinned SHA-256.
+fn ensure_threejs_artifacts(version: &str, threejs_path: &str, orbitcontrols_path: &str) {
     let threejs_url = format!(
         "https://cdn.jsdelivr.net/npm/three@{}/build/three.min.js",
         version
     );
-    let threejs_content = reqwest::blocking::get(&threejs_url)
-        .expect("Failed to fetch Three.js")
-        .bytes()
-        .expect("Failed to read Three.js response");
-    verify_download_checksum(&threejs_url, &threejs_content).unwrap_or_else(|e| panic!("{e}"));
-
-    let mut f = fs::File::create(threejs_path).expect("Failed to create Three.js file");
-    writeln!(
-        f,
-        "// Embedded Three.js r{}\n// Source: {}\n",
-        version, threejs_url
-    )
-    .expect("Failed to write Three.js header");
-    write!(f, "{}", String::from_utf8_lossy(&threejs_content))
-        .expect("Failed to write Three.js content");
-
     let orbitcontrols_url = format!(
         "https://cdn.jsdelivr.net/npm/three@{}/examples/js/controls/OrbitControls.js",
         version
     );
-    let orbitcontrols_content = reqwest::blocking::get(&orbitcontrols_url)
-        .expect("Failed to fetch OrbitControls")
+    download_or_verify_embedded(
+        &threejs_url,
+        threejs_path,
+        &format!("// Embedded Three.js r{version}\n// Source: {threejs_url}\n\n"),
+    );
+    download_or_verify_embedded(
+        &orbitcontrols_url,
+        orbitcontrols_path,
+        &format!("// Embedded OrbitControls from three.js r{version}\n// Source: {orbitcontrols_url}\n\n"),
+    );
+
+    println!("cargo:warning=Three.js r{} embedded/verified successfully.", version);
+}
+
+/// Ensure `output_path` holds the verified download from `url` prefixed by
+/// `header`.
+///
+/// Fast path (normal rebuilds): the cached file exists and its body
+/// (everything after the header) still hashes to the pinned SHA-256 — one
+/// sha256 over the cached file, no network.
+/// Slow path (first build, or a cached file that no longer verifies): 
+/// download, verify, and write header + body. Previously any existing file 
+/// was trusted, so a corrupted or tampered embed survived every rebuild; a 
+/// cached file that fails re-verification is now treated as missing and 
+/// re-fetched, and a fresh download that fails verification aborts the build.
+fn download_or_verify_embedded(url: &str, output_path: &str, header: &str) {
+    let path = Path::new(output_path);
+    if let Ok(cached) = fs::read(path)
+        && let Some(body) = cached.strip_prefix(header.as_bytes())
+    {
+        match verify_download_checksum(url, body) {
+            Ok(()) => {
+                println!("cargo:warning=Verified cached {output_path} (checksum OK).");
+                return;
+            }
+            Err(e) => println!(
+                "cargo:warning=Cached {output_path} failed checksum re-verification ({e}) — re-downloading."
+            ),
+        }
+    }
+
+    let content = reqwest::blocking::get(url)
+        .unwrap_or_else(|e| panic!("Failed to fetch {url}: {e}"))
         .bytes()
-        .expect("Failed to read OrbitControls response");
-    verify_download_checksum(&orbitcontrols_url, &orbitcontrols_content)
-        .unwrap_or_else(|e| panic!("{e}"));
+        .expect("Failed to read artifact response");
+    verify_download_checksum(url, &content).unwrap_or_else(|e| panic!("{e}"));
 
-    let mut f = fs::File::create(orbitcontrols_path).expect("Failed to create OrbitControls file");
-    writeln!(
-        f,
-        "// Embedded OrbitControls from three.js r{}\n// Source: {}\n",
-        version, orbitcontrols_url
-    )
-    .expect("Failed to write OrbitControls header");
-    write!(f, "{}", String::from_utf8_lossy(&orbitcontrols_content))
-        .expect("Failed to write OrbitControls content");
-
-    println!("cargo:warning=Three.js r{} embedded successfully.", version);
+    let mut f = fs::File::create(output_path).expect("Failed to create artifact file");
+    f.write_all(header.as_bytes())
+        .expect("Failed to write artifact header");
+    f.write_all(&content).expect("Failed to write artifact content");
 }
 
 /// Compile official minebench renderer from TypeScript (requires Node.js)
@@ -165,7 +180,18 @@ fn compile_official_renderer() {
     for (name, url) in files {
         let path = tmp_dir.join(name);
         if path.exists() {
-            continue;
+            // Re-verify the cached copy against its pinned SHA-256 (one hash
+            // over the file) instead of trusting it blindly: a corrupted
+            // cache entry is re-downloaded rather than silently reused.
+            let verified = fs::read(&path)
+                .map(|content| verify_download_checksum(url, &content).is_ok())
+                .unwrap_or(false);
+            if verified {
+                continue;
+            }
+            println!(
+                "cargo:warning=Cached {name} failed checksum re-verification — re-downloading."
+            );
         }
         match reqwest::blocking::get(url) {
             Ok(resp) if resp.status().is_success() => {
@@ -286,86 +312,8 @@ fn compile_official_renderer() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
-/// Hex-encode the SHA-256 digest of `data`.
-fn sha256_hex(data: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        write!(hex, "{:02x}", byte).expect("write to String is infallible");
-    }
-    hex
-}
-
-/// Verify `data` against an expected SHA-256 (hex, case-insensitive) if one is
-/// registered for `url`. Returns an error on mismatch so tampered downloads fail
-/// the build rather than silently embedding bad content.
-fn verify_download_checksum(url: &str, data: &[u8]) -> Result<(), String> {
-    // Register expected SHA-256 (lowercase hex) for any pinned download.
-    // Compute with: curl -sL "<url>" | sha256sum
-    // Minebench files pinned to commit f3921316c7025f4c896f4de4d52c5eb0c2a36652
-    // Pinned checksums verified 2026-08-07
-    // Three.js r0.139.0 from jsDelivr CDN
-    // Minebench files from commit f3921316c7025f4c896f4de4d52c5eb0c2a36652
-    let expected = match url.rsplit('/').next() {
-        Some("three.min.js") => {
-            Some("6bae6112e3c69c3ed2fe32d68eebb1bb41492484aed467b155bd4570aa10b914")
-        }
-        Some("OrbitControls.js") => {
-            Some("84e74621b76f7c063dd04dfa6aa8d09b55c8b1c774532ebe0edbe0ce778bab85")
-        }
-        Some("mesh.ts") => Some("fd301b97c0d68912eca18eee1732a51023f3d12a69345e7fad34183f6c91c8ee"),
-        Some("meshPayloadCache.ts") => {
-            Some("f89fab59e5c66f0c1febf4306bc1b95bb14fbebc01d818e32db63c1b254d2835")
-        }
-        Some("renderVisibility.ts") => {
-            Some("0b2a1522256da31d59453d19da71628a67c0675a6717e93b582c9ef2ca05d4d7")
-        }
-        Some("types.ts") => {
-            Some("98ece17723945e31abc3a3d47d75cc2ef4f838887d23afb7fdfad9b9e328df4c")
-        }
-        Some("mesh.worker.ts") => {
-            Some("5b9343b37cfcfd3e01c70514dba5e033b67614a5a14789d5dc0f436ec6b9048b")
-        }
-        Some("palettes.ts") => {
-            Some("752fffda5d869b619fba5fb2d8a6a35e00c9c77f3f4049168603ade89794cd26")
-        }
-        Some("registry.ts") => {
-            Some("b2a0ff3a63974bacd1a0f6c9c1764c37407fee994e1e06217bc206f1fe42f668")
-        }
-        Some("atlas.ts") => {
-            Some("8beda849f863c9416a768832c080e87277474113c95f041cbfba36b892660e3e")
-        }
-        Some("atlas-map.json") => {
-            Some("976b010aa1bd9fd4294c170bf46ab26dd21a412fd6e16edfdc51c23d43401ea6")
-        }
-        Some("textures.ts") => {
-            Some("516b7d554861c9eb209fa0495744240fafb5aecd8813ae56392079c93d16d1bd")
-        }
-        Some("blockUtils.ts") => {
-            Some("d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed")
-        }
-        Some("textureSets.ts") => {
-            Some("d5558cd419c8d46bdc958064cb97f963d1ea793866414c025906ec15033512ed")
-        }
-        Some("palettes.json") => {
-            Some("ba4a51d94563911ae69152ce40b47c71c61aec9767c9cd98f5339d30220f98b8")
-        }
-        Some("atlas.png") => {
-            Some("9587ea8bdff3a17cdfacc4c7fe918314bbe17c26b2fde2dfdbfce89eb06791d0")
-        }
-        _ => return Ok(()), // unknown files pass through
-    };
-    if let Some(expected) = expected {
-        let actual = sha256_hex(data);
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(format!(
-                "Checksum mismatch for {url}: expected {expected}, got {actual}"
-            ));
-        }
-    }
-    Ok(())
-}
+// SHA-256 verification helpers (`sha256_hex`, `verify_download_checksum`) live
+// in `src/checksum.rs`, included verbatim here because a build script cannot
+// depend on the crate being built. The same code is unit-tested via the
+// crate's `cargo test` target.
+include!("src/checksum.rs");

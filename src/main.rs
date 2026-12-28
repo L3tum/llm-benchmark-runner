@@ -33,6 +33,87 @@ fn stop_model_and_exit() {
 const DEFAULT_CONFIG: &str = "models_config.yaml";
 const RESULTS_FILE: &str = "benchmark_results/results.json";
 
+/// Throttle for the mid-run full rewrite of results.json (P-1): rewrite at
+/// most every K completed tasks or every T seconds, whichever comes first.
+/// Unconditional writes at model end and run end are not throttled.
+const PERSIST_THROTTLE_TASKS: u64 = 25;
+const PERSIST_THROTTLE_SECS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Pure throttling decision for the mid-run full rewrite of results.json.
+///
+/// Returns true when the work accumulated since the last full write has
+/// crossed EITHER threshold: at least `tasks_threshold` completed tasks, or
+/// at least `time_threshold` elapsed. Either threshold alone triggers the
+/// (expensive) full rewrite.
+fn should_persist_results(
+    tasks_since_last_write: u64,
+    time_since_last_write: std::time::Duration,
+    tasks_threshold: u64,
+    time_threshold: std::time::Duration,
+) -> bool {
+    tasks_since_last_write >= tasks_threshold || time_since_last_write >= time_threshold
+}
+
+/// Mid-run persistence throttle state (P-1): tracks how much work has
+/// accumulated since the last full rewrite of results.json.
+struct PersistThrottle {
+    tasks_since_last_write: u64,
+    last_write: Option<std::time::Instant>,
+}
+
+impl PersistThrottle {
+    fn new() -> Self {
+        Self {
+            tasks_since_last_write: 0,
+            last_write: None,
+        }
+    }
+
+    /// Should the full rewrite happen now? `None` (nothing written yet in
+    /// this run) always writes: the first completed benchmark stays durable
+    /// as early as before the throttle existed.
+    fn should_write(&self) -> bool {
+        match self.last_write {
+            None => true,
+            Some(t) => should_persist_results(
+                self.tasks_since_last_write,
+                t.elapsed(),
+                PERSIST_THROTTLE_TASKS,
+                PERSIST_THROTTLE_SECS,
+            ),
+        }
+    }
+
+    /// Accumulate work from a benchmark whose write was deferred.
+    fn add_tasks(&mut self, tasks: u64) {
+        self.tasks_since_last_write += tasks;
+    }
+
+    /// Record that a full rewrite just happened.
+    fn mark_written(&mut self) {
+        self.tasks_since_last_write = 0;
+        self.last_write = Some(std::time::Instant::now());
+    }
+}
+
+/// Default `run` output directory (results.json + reports). `RESULTS_FILE`
+/// above is the results path under this directory; the `run --output` flag
+/// overrides the directory for a single run.
+const DEFAULT_OUTPUT_DIR: &str = "benchmark_results";
+
+/// Derive the run output directory from the optional `--output` flag, falling
+/// back to the default CWD-relative directory.
+fn run_output_dir(output_flag: Option<&str>) -> String {
+    output_flag
+        .map(str::to_string)
+        .unwrap_or_else(|| DEFAULT_OUTPUT_DIR.to_string())
+}
+
+/// Derive the results JSON path for a run output directory.
+fn run_results_file(output_dir: &str) -> String {
+    format!("{output_dir}/results.json")
+}
+
 /// Per-model benchmark state recovered from a previously-saved results file,
 /// used to resume an interrupted run.
 struct ResumeState {
@@ -202,6 +283,10 @@ enum Commands {
         /// as a fixed-width block while running, for live inspection.
         #[arg(long)]
         live: bool,
+        /// Directory to write run output (results.json + reports) to.
+        /// Defaults to `benchmark_results/` in the current directory.
+        #[arg(short, long)]
+        output: Option<String>,
     },
     TestModels {
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
@@ -225,6 +310,11 @@ enum Commands {
         output: String,
     },
     /// Generate a mock report with synthetic minebench data for testing the voxel viewer.
+    ///
+    /// Development/preview utility only: bakes ~240 lines of synthetic data into the
+    /// production build so report templates (HTML/Markdown, voxel viewer) can be
+    /// rendered and eyeballed without a real benchmark run. Not part of the
+    /// benchmarking workflow.
     MockReport,
     /// Browse individual questions, the model's answer, and the expected answer
     /// from a saved results file — useful for auditing why a pass rate is what it is.
@@ -259,7 +349,12 @@ fn main() -> Result<()> {
     ctrlc::set_handler(stop_model_and_exit).expect("Failed to set Ctrl-C handler");
 
     match cli.command {
-        Commands::Run { config, no_resume, live } => run_benchmarks(&config, no_resume, live),
+        Commands::Run {
+            config,
+            no_resume,
+            live,
+            output,
+        } => run_benchmarks(&config, no_resume, live, output.as_deref()),
         Commands::TestModels { config } => test_models(&config),
         Commands::Report {
             results,
@@ -284,7 +379,18 @@ fn main() -> Result<()> {
     }
 }
 
-fn run_benchmarks(config_path: &str, no_resume: bool, live: bool) -> Result<()> {
+fn run_benchmarks(
+    config_path: &str,
+    no_resume: bool,
+    live: bool,
+    output: Option<&str>,
+) -> Result<()> {
+    // Per-run output locations: `--output` relocates the results dir
+    // (results.json + reports); without it, the default CWD-relative
+    // `benchmark_results/` directory is used.
+    let output_dir = run_output_dir(output);
+    let results_file = run_results_file(&output_dir);
+
     println!("Loading config: {}", config_path);
     let config = config::load_config(config_path)?;
     if config.docker.mount_docker_socket {
@@ -304,7 +410,7 @@ fn run_benchmarks(config_path: &str, no_resume: bool, live: bool) -> Result<()> 
     };
 
     let existing_results = if !no_resume {
-        load_existing_results(RESULTS_FILE)?
+        load_existing_results(&results_file)?
     } else {
         runner::clear_all_checkpoints();
         None
@@ -385,24 +491,51 @@ fn run_benchmarks(config_path: &str, no_resume: bool, live: bool) -> Result<()> 
             .cloned()
             .collect();
 
-        // Persist results after each benchmark so an interrupted run (Ctrl-C)
-        // records the benchmarks completed so far: the next resume skips them
-        // instead of re-running. Previously this only happened after the whole
-        // model finished, so every interrupted restart re-ran earlier benchmarks
-        // (e.g. carwash) even though their results were already final.
+        // Persist results as the model's benchmarks complete, so an interrupted
+        // run (Ctrl-C) still records what finished: the next resume skips it
+        // instead of re-running (e.g. carwash otherwise pays its full cost on
+        // every interrupted restart).
+        //
+        // Throttled full-rewrite (P-1): every persist_model_progress call
+        // serializes the ENTIRE results.json, which grows with every completed
+        // benchmark — an unconditional rewrite after each benchmark is O(N²) in
+        // total serialized bytes at scale (many models × 10k-task benchmarks).
+        // Mid-model writes are therefore throttled: at most every
+        // PERSIST_THROTTLE_TASKS completed tasks or every PERSIST_THROTTLE_SECS,
+        // whichever comes first (see should_persist_results). The first
+        // completed benchmark of the run is always written (keeps early
+        // progress durable, as before).
+        //
+        // Unconditional writes still happen:
+        //   - at each model's end, via the model-loop save_results below,
+        //   - at run end, via save_final_results.
+        // The Ctrl-C handler does not persist (it stops the model process and
+        // exits), so an interrupted run keeps whatever the last write saved.
+        // Tradeoff: tasks completed after the last throttled write may be
+        // re-run on resume. For benchmarks with per-task JSONL checkpoints
+        // (runner::append_checkpoint), only the tasks since the last checkpoint
+        // append are actually lost, so the practical re-run cost is small.
+        let mut persist_throttle = PersistThrottle::new();
         let mut persist_progress = |partial: &HashMap<String, BenchmarkResult>,
                                    successful: &[String],
-                                   failed: &[String]| -> Result<()> {
-            persist_model_progress(
-                &mut all_models_results,
-                &mut completed_benchmarks_per_model,
-                &mut failed_benchmarks_per_model,
-                &model.display_name,
-                partial,
-                successful,
-                failed,
-                RESULTS_FILE,
-            )
+                                   failed: &[String],
+                                   tasks_completed: u64| -> Result<()> {
+            if persist_throttle.should_write() {
+                persist_model_progress(
+                    &mut all_models_results,
+                    &mut completed_benchmarks_per_model,
+                    &mut failed_benchmarks_per_model,
+                    &model.display_name,
+                    partial,
+                    successful,
+                    failed,
+                    &results_file,
+                )?;
+                persist_throttle.mark_written();
+            } else {
+                persist_throttle.add_tasks(tasks_completed);
+            }
+            Ok(())
         };
 
         let (model_result, new_successful, new_failed, per_bench_timings) = runner::run_model(
@@ -462,11 +595,15 @@ fn run_benchmarks(config_path: &str, no_resume: bool, live: bool) -> Result<()> 
         completed_benchmarks_per_model.insert(model.display_name.clone(), merged_completed);
         failed_benchmarks_per_model.insert(model.display_name.clone(), new_failed);
 
+        // Unconditional full write at model end (P-1): every model's run ends
+        // with a fresh full rewrite, so throttling only defers MID-model writes.
+        // Errors mid-model abort before this point; the last throttled write
+        // (plus per-task JSONL checkpoints) is what an interrupted resume sees.
         save_results(
             &all_models_results,
             &completed_benchmarks_per_model,
             &failed_benchmarks_per_model,
-            RESULTS_FILE,
+            &results_file,
         )?;
     }
 
@@ -481,25 +618,25 @@ fn run_benchmarks(config_path: &str, no_resume: bool, live: bool) -> Result<()> 
     // Strip per-task logprobs from KLD results now that KL has been computed,
     // to avoid bloating the persisted JSON with large logprob arrays.
     for model_results in all_models_results.values_mut() {
-        if let Some(kld_result) = model_results.get_mut("kld") {
+        if let Some(kld_result) = model_results.get_mut(benchmarks::BENCHMARK_KLD) {
             crate::benchmarks::kld::strip_logprobs(kld_result);
         }
     }
 
     // Save final results JSON (with both models and kld_pairwise).
-    let output_dir = Path::new("benchmark_results");
+    let output_path = Path::new(&output_dir);
     save_final_results(
         &all_models_results,
         &completed_benchmarks_per_model,
         &failed_benchmarks_per_model,
         &kld_pairwise,
-        RESULTS_FILE,
+        &results_file,
     )?;
 
     // Generate reports from in-memory results, passing per-benchmark, per-model BenchmarkResult objects
     report::generate_reports(
         &all_models_results,
-        output_dir,
+        output_path,
         &config.comparisons,
         &post_execute_results,
     )?;
@@ -541,7 +678,7 @@ fn run_post_execute(
         match benchmarks::post_execute_benchmark(bench_name, &model_results) {
             Ok(post_result) => {
                 post_execute_results.insert(bench_name.clone(), post_result.clone());
-                if bench_name == "kld" {
+                if bench_name == benchmarks::BENCHMARK_KLD {
                     // Extract raw JSON from the KLD post-execute result
                     if let Ok(value) = serde_json::to_value(&post_result)
                         && let Some(map) = value.as_object()
@@ -560,6 +697,25 @@ fn run_post_execute(
     (kld_pairwise, post_execute_results)
 }
 
+/// Create the results output directory. On Unix, a directory we create is
+/// restricted to the owning user (0700) so results (results.json carries
+/// model outputs and diagnostics) are not world-readable; files inside keep
+/// their default 0644 and are already unlistable via the directory mode.
+/// Pre-existing directories (e.g. shared temp roots) are left as-is.
+fn ensure_results_dir(path: &Path) -> Result<()> {
+    let newly_created = !path.exists();
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    if newly_created
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(path, perms)?;
+    }
+    Ok(())
+}
+
 /// Write the final results JSON (models + kld_pairwise) atomically to RESULTS_FILE.
 ///
 /// Reuses `build_model_json` so the persisted `benchmarks_completed`/
@@ -574,7 +730,7 @@ fn save_final_results(
     path: &str,
 ) -> Result<()> {
     if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent)?;
+        ensure_results_dir(parent)?;
     }
 
     let models_json: serde_json::Map<String, serde_json::Value> = all_models_results
@@ -1100,6 +1256,51 @@ fn generate_comparison_reports(
 mod tests {
     use super::*;
 
+    // A-3: run-level `--output` derivation. The flag must relocate the
+    // results dir (results.json + reports) while the unflagged default stays
+    // the CWD-relative `benchmark_results/` layout.
+    #[test]
+    fn run_output_dir_derivation_honors_flag() {
+        // No flag → default dir, and the classic default results path.
+        assert_eq!(run_output_dir(None), DEFAULT_OUTPUT_DIR);
+        assert_eq!(run_results_file(&run_output_dir(None)), RESULTS_FILE);
+
+        // Flag → results file lands inside the given dir.
+        let tmp = tempfile::tempdir().unwrap();
+        let flagged = run_output_dir(Some(tmp.path().to_str().unwrap()));
+        assert_eq!(flagged, tmp.path().to_str().unwrap());
+        let results = run_results_file(&flagged);
+        assert_eq!(Path::new(&results), &tmp.path().join("results.json"));
+    }
+
+    // A-3: clap-level check that `run` exposes --output/-o (no benchmark is
+    // executed) and that the value flows into the struct.
+    #[test]
+    fn run_subcommand_exposes_output_flag() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let run = cli
+            .get_subcommands()
+            .find(|c| c.get_name() == "run")
+            .expect("run subcommand must exist");
+        assert!(
+            run.get_arguments()
+                .any(|a| a.get_long() == Some("output") && a.get_short() == Some('o')),
+            "run subcommand must expose --output/-o"
+        );
+        let mut run = run.clone();
+        let help = run.render_help().to_string();
+        println!("\n--- `run --help` ---\n{help}");
+        assert!(help.contains("--output <OUTPUT>"), "help: {help}");
+
+        let parsed =
+            Cli::try_parse_from(["llm-benchmark-runner", "run", "--output", "my_out"]).unwrap();
+        match parsed.command {
+            Commands::Run { output, .. } => assert_eq!(output.as_deref(), Some("my_out")),
+            _ => panic!("expected Run subcommand"),
+        }
+    }
+
     #[test]
     fn load_resume_state_parses_saved_results() {
         let json = serde_json::json!({
@@ -1136,6 +1337,25 @@ mod tests {
         assert!(st.completed_benchmarks_per_model.is_empty());
         assert!(st.failed_benchmarks_per_model.is_empty());
         assert!(st.all_models_results.is_empty());
+    }
+
+    // M-SEC4: the results directory must be created owner-only on Unix so
+    // world users cannot read results.json.
+    #[cfg(unix)]
+    #[test]
+    fn results_dir_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("benchmark_results");
+        ensure_results_dir(&dir).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "results dir must not grant group/other bits, mode={:o}",
+            mode
+        );
+        assert_eq!(mode & 0o700, 0o700, "results dir must remain usable by owner");
     }
 
     // Regression: the end-of-run save overwrites the mid-run results file. If it
@@ -1190,6 +1410,191 @@ mod tests {
             Some(&vec!["carwash".to_string()])
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    // Regression (C1): after a completed run, save_final_results writes the
+    // full results.json (models + resume lists + kld_pairwise), then
+    // generate_reports rewrites results.json. The report step must MERGE, not
+    // clobber, or the KLD matrix and resume metadata silently vanish and the
+    // next `run` re-executes everything. This drives the real pipeline into a
+    // temp dir and asserts the on-disk schema survives report generation.
+    #[test]
+    fn generate_reports_preserves_full_results_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path();
+        let results_path = output_dir.join("results.json");
+        let results_path_str = results_path.to_str().unwrap();
+
+        // One model with one benchmark result.
+        let mut bench_results: HashMap<String, BenchmarkResult> = HashMap::new();
+        bench_results.insert(
+            "mmlu_pro".to_string(),
+            BenchmarkResult {
+                scores: std::collections::BTreeMap::new(),
+                breakdowns: std::collections::BTreeMap::new(),
+                error_classification: std::collections::BTreeMap::new(),
+                artifacts: vec![],
+                diagnostics: vec![],
+                raw: serde_json::json!({ "accuracy": 0.7 }),
+            },
+        );
+        let mut all: HashMap<String, HashMap<String, BenchmarkResult>> = HashMap::new();
+        all.insert("M".to_string(), bench_results);
+
+        let completed = HashMap::from([("M".to_string(), vec!["mmlu_pro".to_string()])]);
+        let failed = HashMap::from([("M".to_string(), vec!["gpqa".to_string()])]);
+
+        // A non-trivial KLD pairwise entry whose value must survive verbatim.
+        let kld: serde_json::Map<String, serde_json::Value> = serde_json::json!({
+            "A-vs-B": { "avg_kld": 0.123, "num_prompts_evaluated": 42 }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        // 1) save_final_results writes the full schema.
+        save_final_results(&all, &completed, &failed, &kld, results_path_str).unwrap();
+
+        // 2) generate_reports rewrites results.json (the bug path).
+        let post_execute: HashMap<String, BenchmarkResult> = HashMap::new();
+        report::generate_reports(&all, output_dir, &[], &post_execute).unwrap();
+
+        // 3) Read back from disk and assert the schema was NOT clobbered.
+        let on_disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&results_path).unwrap(),
+        )
+        .unwrap();
+
+        assert!(on_disk.get("models").map(|m| m.is_object()).unwrap_or(false),
+            "results.json must still contain a 'models' object");
+
+        let model = &on_disk["models"]["M"];
+        assert!(
+            model.get("benchmarks").map(|b| b.is_object()).unwrap_or(false),
+            "the model must still have its 'benchmarks'")
+        ;
+        assert!(model["benchmarks"].get("mmlu_pro").is_some(),
+            "the benchmark result must be preserved");
+
+        let completed_after: Vec<String> = model["benchmarks_completed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        let failed_after: Vec<String> = model["benchmarks_failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(completed_after, vec!["mmlu_pro".to_string()],
+            "benchmarks_completed must survive report generation");
+        assert_eq!(failed_after, vec!["gpqa".to_string()],
+            "benchmarks_failed must survive report generation");
+
+        assert_eq!(
+            &on_disk["kld_pairwise"],
+            &serde_json::Value::Object(kld),
+            "kld_pairwise must be preserved verbatim after report generation"
+        );
+    }
+
+    // ---- P-1 throttled full-rewrite tests ----
+
+    // (a) Unit test on the pure throttle decision function: given
+    // tasks_since_last_write and time_since_last_write → bool.
+    #[test]
+    fn should_persist_results_thresholds() {
+        let tasks = PERSIST_THROTTLE_TASKS;
+        let secs = PERSIST_THROTTLE_SECS;
+
+        // Under both thresholds → no write.
+        assert!(!should_persist_results(
+            0,
+            std::time::Duration::ZERO,
+            tasks,
+            secs
+        ));
+        assert!(!should_persist_results(
+            tasks - 1,
+            secs - std::time::Duration::from_secs(1),
+            tasks,
+            secs
+        ));
+
+        // Task threshold crossed (≥ K tasks) → write, regardless of time.
+        assert!(should_persist_results(
+            tasks,
+            std::time::Duration::ZERO,
+            tasks,
+            secs
+        ));
+        assert!(should_persist_results(
+            10_000,
+            std::time::Duration::ZERO,
+            tasks,
+            secs
+        ));
+
+        // Time threshold crossed (≥ T seconds) → write, regardless of tasks.
+        assert!(!should_persist_results(
+            0,
+            secs - std::time::Duration::from_secs(1),
+            tasks,
+            secs
+        ));
+        assert!(should_persist_results(0, secs, tasks, secs));
+        assert!(should_persist_results(
+            1,
+            secs + std::time::Duration::from_secs(5),
+            tasks,
+            secs
+        ));
+
+        // Either threshold alone suffices.
+        assert!(should_persist_results(
+            100,
+            std::time::Duration::ZERO,
+            tasks,
+            secs
+        ));
+        assert!(should_persist_results(
+            0,
+            std::time::Duration::from_secs(120),
+            tasks,
+            secs
+        ));
+    }
+
+    // The throttle state machine: first write is unconditional (nothing
+    // written yet), then the task threshold gates subsequent writes.
+    #[test]
+    fn persist_throttle_writes_first_then_throttles() {
+        let mut t = PersistThrottle::new();
+        // Nothing written yet → write.
+        assert!(
+            t.should_write(),
+            "first completed benchmark must always be written"
+        );
+        t.mark_written();
+
+        // Fresh state → deferred, and small tasks accumulate below the threshold.
+        assert!(!t.should_write());
+        t.add_tasks(PERSIST_THROTTLE_TASKS - 1);
+        assert!(
+            !t.should_write(),
+            "one task short of the threshold must stay deferred"
+        );
+
+        // Crossing the task threshold → write.
+        t.add_tasks(1);
+        assert!(
+            t.should_write(),
+            "reaching the task threshold must trigger a write"
+        );
+        t.mark_written();
+        assert!(!t.should_write(), "counter must reset after a write");
     }
 
     // Regression: an interrupted run (Ctrl-C mid-model) must still record the

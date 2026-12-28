@@ -1,5 +1,5 @@
 use crate::benchmarks;
-use crate::client::Client;
+use crate::client::{Client, PacingState};
 use crate::config::{self, DockerConfig, Model};
 use crate::shared::{BenchmarkResult, Diagnostic, TaskResult};
 use crate::token_tracker::TokenTracker;
@@ -50,6 +50,52 @@ pub fn rearm_benchmarks(
                 e
             ));
         }
+        // H3 guard: after re-arming, a benchmark that reports 0 total tasks
+        // (via `progress`) would silently score 0% for this model, so fail
+        // loudly here instead. Benchmarks that do not report `progress`
+        // (total unknown) cannot be checked up front; they are covered by
+        // the `guard_zero_task_result` check at the end of `run_benchmark`,
+        // which rejects any benchmark that finishes without running a task.
+        let progress = benchmarks::get_benchmark(bench_name)
+            .ok()
+            .and_then(|b| b.progress());
+        guard_rearmed_task_count(bench_name, &model.display_name, progress)?;
+    }
+    Ok(())
+}
+
+/// H3 guard: pure check that a just re-armed benchmark is not reporting
+/// zero total tasks. `None` means the benchmark does not expose a total
+/// (open-ended) and is accepted; the zero-task result guard in
+/// `run_benchmark` is the catch-all for those.
+pub(crate) fn guard_rearmed_task_count(
+    bench_name: &str,
+    model_display: &str,
+    progress: Option<(usize, usize)>,
+) -> Result<()> {
+    if let Some((_, total)) = progress && total == 0 {
+        return Err(anyhow::anyhow!(
+            "benchmark '{bench_name}' was re-armed for model '{model_display}' but reports \
+             0 tasks — refusing to run; the model would otherwise silently score 0%. \
+             Check the benchmark's dataset/config."
+        ));
+    }
+    Ok(())
+}
+
+/// H3 guard: pure check that a benchmark actually ran at least one task
+/// before its results are recorded as a success. A configured benchmark
+/// finishing with 0 tasks (nothing completed, nothing failed) means the
+/// run was skipped — e.g. a missing re-arm left an exhausted cursor, or
+/// the dataset came up empty — which would otherwise be reported as a
+/// confident-looking 0.0% score. The caller records this as a failure,
+/// not a success.
+pub(crate) fn guard_zero_task_result(bench_name: &str, task_count: usize) -> Result<()> {
+    if task_count == 0 {
+        return Err(anyhow::anyhow!(
+            "benchmark '{bench_name}' finished with 0 tasks (nothing ran) — refusing to \
+             record a 0% success; check re-arming (pre_execute) and the dataset"
+        ));
     }
     Ok(())
 }
@@ -58,10 +104,11 @@ pub fn rearm_benchmarks(
 /// model_results is a HashMap from benchmark name to the in-memory BenchmarkResult.
 ///
 /// `on_benchmark_done` is called after each benchmark finishes (success or
-/// failure) with a snapshot of the results, the full completed list, and the
-/// failed list. Callers use it to persist progress so a run interrupted
-/// mid-model still records the completed benchmarks and the next resume skips
-/// them instead of re-running. A persistence error aborts the run.
+/// failure) with a snapshot of the results, the full completed list, the
+/// failed list, and the number of tasks that benchmark covered. Callers use
+/// it to persist progress (throttled, see main) so a run interrupted mid-model
+/// still records the completed benchmarks and the next resume skips them
+/// instead of re-running. A persistence error aborts the run.
 #[allow(clippy::type_complexity)]
 pub fn run_model(
     model: &Model,
@@ -76,6 +123,7 @@ pub fn run_model(
         &HashMap<String, BenchmarkResult>,
         &[String],
         &[String],
+        u64,
     ) -> Result<()>,
 ) -> Result<(
     HashMap<String, BenchmarkResult>,
@@ -100,9 +148,13 @@ pub fn run_model(
     let mut new_failed = Vec::new();
     let mut per_bench_timings: HashMap<String, Vec<Duration>> = HashMap::new();
 
-    // Re-arm per-model iteration state (see `rearm_benchmarks`): resets each
-    // benchmark's cursor for this model and fails the run hard on any
-    // pre-execute error (e.g. a dataset download failure).
+    // Invariant (H3): every model's run MUST start with `rearm_benchmarks`,
+    // which resets each stateful benchmark singleton's cursor AND verifies
+    // the re-arm did not yield a 0-task benchmark. Without it, any model
+    // after the first sees an exhausted cursor and silently scores 0%.
+    // The guard in `run_benchmark` (`guard_zero_task_result`) is the
+    // catch-all: even if a caller forgets this re-arm, a benchmark that
+    // finishes with 0 tasks is recorded as a failure, never as a 0% success.
     rearm_benchmarks(model, benchmarks, benchmark_config, docker_config)?;
 
     let total_benchmarks = benchmarks.len();
@@ -120,6 +172,7 @@ pub fn run_model(
             docker_config,
         );
 
+        let tasks_completed: u64;
         if wait_for_health(&client) {
             println!("  Proxy healthy before {}.", bench_name);
             // Try execute_one first; fall back to execute if not supported
@@ -133,6 +186,7 @@ pub fn run_model(
                 live,
             ) {
                 Ok(result) => {
+                    tasks_completed = result.task_count() as u64;
                     model_results.insert(bench_name.to_string(), result);
                     new_successful.push(bench_name.to_string());
                 }
@@ -151,6 +205,7 @@ pub fn run_model(
                     };
                     model_results.insert(bench_name.to_string(), error_result);
                     new_failed.push(bench_name.to_string());
+                    tasks_completed = 0;
                 }
             }
         } else {
@@ -169,6 +224,7 @@ pub fn run_model(
             };
             model_results.insert(bench_name.to_string(), error_result);
             new_failed.push(bench_name.to_string());
+            tasks_completed = 0;
         }
         let bench_duration = bench_start.elapsed();
 
@@ -180,12 +236,16 @@ pub fn run_model(
         total_timings += bench_duration;
         completed_count += 1;
 
-        // Persist progress after each benchmark so an interrupted run (Ctrl-C)
-        // still records completed ones — the next resume skips them instead of
-        // re-running (e.g. carwash otherwise pays its full cost on every
-        // interrupted restart). A persistence error aborts the run: silent loss
-        // of resume state would be worse.
-        if let Err(e) = on_benchmark_done(&model_results, &new_successful, &new_failed) {
+        // Persist progress after each benchmark, throttled (see main): an
+        // unconditional full rewrite on every completed benchmark would be
+        // O(N²) in serialized bytes at scale. A persistence error aborts the
+        // run: silent loss of resume state would be worse.
+        if let Err(e) = on_benchmark_done(
+            &model_results,
+            &new_successful,
+            &new_failed,
+            tasks_completed,
+        ) {
             return Err(anyhow::anyhow!(
                 "failed to persist results after benchmark '{}': {}",
                 bench_name,
@@ -333,6 +393,29 @@ pub fn clear_all_checkpoints() {
     let _ = std::fs::remove_dir_all(CHECKPOINT_DIR);
 }
 
+/// Count of checkpoint-append failures during this process, surfaced in the
+/// warning line so repeated failures are visible at a glance.
+static CHECKPOINT_WRITE_FAILURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Report a failed checkpoint append without aborting the run.
+///
+/// A failed checkpoint write must NOT kill an in-flight run (the benchmark
+/// results are still being produced), but the progress loss is real: if the
+/// run is interrupted before the next successful write, the tasks completed
+/// since the last good write are lost on resume. So every failure logs a
+/// prominent warning with the path, the error, and a running failure count
+/// instead of being silently dropped.
+fn checkpoint_write_failed(path: &Path, err: &anyhow::Error) {
+    let n = CHECKPOINT_WRITE_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    eprintln!(
+        "⚠️  WARNING: checkpoint write failed (failure #{n}): path={} error={} — \
+         in-flight progress will not be resumable until the next successful write",
+        path.display(),
+        err
+    );
+}
+
 /// Runs a single benchmark via `execute_one`.
 ///
 /// Accepts the model-level `&Client` (P6.5) and creates a fresh session
@@ -387,6 +470,13 @@ fn run_benchmark(
     }
 
     // --- Determine parallelism ---
+    // Global pacing (P-2): a shared pacer so the AGGREGATE send rate of all
+    // parallel workers stays at ≤ 1 send per rate_limit_ms, instead of each
+    // worker independently pacing (which would yield N× the provider rate).
+    let pacing: Option<Arc<PacingState>> = model
+        .rate_limit_ms
+        .map(|ms| Arc::new(PacingState::new(Duration::from_millis(ms))));
+
     let parallel_n: usize = if let Some(b) = bench_ref
         && let Some((done, total)) = b.progress()
         && total > done
@@ -398,12 +488,24 @@ fn run_benchmark(
 
     if parallel_n > 1 {
         run_benchmark_parallel(
-            bench_name, model, bench_cfg, parallel_n, &mut task_results, &mut passed_count,
-            cp_enabled, &cp_path, live,
+            bench_name,
+            model,
+            bench_cfg,
+            parallel_n,
+            &mut task_results,
+            &mut passed_count,
+            cp_enabled,
+            &cp_path,
+            live,
+            &pacing,
         )?;
     } else {
         // --- Sequential path ---
-        let mut tracker = TokenTracker::new(client.fresh_session());
+        let session = client.fresh_session();
+        if let Some(p) = &pacing {
+            session.set_shared_pacing(Some(p.clone()));
+        }
+        let mut tracker = TokenTracker::new(session);
 
         loop {
             // Snapshot before the task
@@ -425,7 +527,11 @@ fn run_benchmark(
 
                     if task_result.passed { passed_count += 1; }
                     if live { print_task_live(&task_result); }
-                    if cp_enabled { let _ = append_checkpoint(&cp_path, &task_result); }
+                    if cp_enabled {
+                        if let Err(e) = append_checkpoint(&cp_path, &task_result) {
+                            checkpoint_write_failed(&cp_path, &e);
+                        }
+                    }
                     task_results.push(task_result);
 
                     // Throttled progress line with pass count.
@@ -457,6 +563,14 @@ fn run_benchmark(
             }
         }
     }
+
+    // H3 guard: 0 task results means nothing ran (e.g. a missing re-arm
+    // left the cursor exhausted, or the dataset is empty). Failing here
+    // makes `run_model` record the benchmark in the *failed* list with a
+    // diagnostic instead of storing an empty result that reports a silent
+    // 0%. The checkpoint (if any) is deliberately kept on this error path
+    // since nothing has been verified this run.
+    guard_zero_task_result(bench_name, task_results.len())?;
 
     // Benchmark completed successfully — remove the checkpoint.
     if cp_enabled { let _ = std::fs::remove_file(&cp_path); }
@@ -569,6 +683,7 @@ fn run_benchmark_parallel(
     cp_enabled: bool,
     cp_path: &Path,
     live: bool,
+    pacing: &Option<Arc<PacingState>>,
 ) -> Result<()> {
     let new_results: Arc<Mutex<Vec<TaskResult>>> = Arc::new(Mutex::new(Vec::new()));
     // Seed with the checkpoint-resumed count so the live progress line shows
@@ -589,18 +704,23 @@ fn run_benchmark_parallel(
                 let Ok(worker_client) =
                     Client::new_with_model_params(&model.proxy, model.set_params.as_ref())
                 else {
-                    *failed.lock().unwrap() = Some(format!(
+                    *failed.lock().expect(crate::shared::MUTEX_PANIC_MSG) = Some(format!(
                         "failed to create worker client for proxy {}", model.proxy
                     ));
                     return;
                 };
+                // P-2: share the model-level pacer across all workers so the
+                // aggregate provider rate is bounded, not N × the per-worker rate.
+                if let Some(p) = pacing {
+                    worker_client.set_shared_pacing(Some(p.clone()));
+                }
                 if let Some(ms) = model.rate_limit_ms {
                     worker_client.set_rate_limit(ms);
                 }
                 let mut tracker = TokenTracker::new(worker_client.fresh_session());
 
                 loop {
-                    if failed.lock().unwrap().is_some() { break; }
+                    if failed.lock().expect(crate::shared::MUTEX_PANIC_MSG).is_some() { break; }
 
                     let (prev_output, prev_thinking) = tracker.snapshot();
                     let (prev_tc_t, prev_tc_v, prev_tc_i) = tracker.tool_call_snapshot();
@@ -619,9 +739,13 @@ fn run_benchmark_parallel(
                                 passed.fetch_add(1, Ordering::Relaxed);
                             }
                             if live { print_task_live(&task_result); }
-                            if cp_enabled { let _ = append_checkpoint(&cp_path, &task_result); }
+                            if cp_enabled {
+                                if let Err(e) = append_checkpoint(&cp_path, &task_result) {
+                                    checkpoint_write_failed(&cp_path, &e);
+                                }
+                            }
 
-                            new_results.lock().unwrap().push(task_result);
+                            new_results.lock().expect(crate::shared::MUTEX_PANIC_MSG).push(task_result);
 
                             // Progress line (may interleave across workers).
                             if let Some((done, total)) =
@@ -637,7 +761,7 @@ fn run_benchmark_parallel(
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            *failed.lock().unwrap() = Some(e.to_string());
+                            *failed.lock().expect(crate::shared::MUTEX_PANIC_MSG) = Some(e.to_string());
                             break;
                         }
                     }
@@ -646,10 +770,12 @@ fn run_benchmark_parallel(
         }
     });
 
-    if let Some(err) = failed.lock().unwrap().take() {
+    if let Some(err) = failed.lock().expect(crate::shared::MUTEX_PANIC_MSG).take() {
         return Err(anyhow::anyhow!("parallel execution of {bench_name} failed: {err}"));
     }
-    task_results.extend(std::mem::take(&mut *new_results.lock().unwrap()));
+    task_results.extend(std::mem::take(
+        &mut *new_results.lock().expect(crate::shared::MUTEX_PANIC_MSG),
+    ));
     *passed_count = passed.load(Ordering::Relaxed);
     Ok(())
 }
@@ -782,6 +908,50 @@ mod tests {
             msg.contains("Model A"),
             "error should name the model: {msg}"
         );
+    }
+
+    // ---- H3 zero-task guard tests ----
+
+    #[test]
+    fn guard_zero_task_result_rejects_empty_success() {
+        // A benchmark that "succeeded" without running any task must be
+        // rejected with an error that names the benchmark.
+        let err = guard_zero_task_result("base64", 0)
+            .expect_err("a 0-task result must be rejected, not recorded as success");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("base64"),
+            "error should name the failing benchmark: {msg}"
+        );
+        assert!(
+            msg.contains("0 tasks"),
+            "error should explain nothing ran: {msg}"
+        );
+        // Any non-empty result is accepted.
+        assert!(guard_zero_task_result("base64", 1).is_ok());
+        assert!(guard_zero_task_result("base64", 100).is_ok());
+    }
+
+    #[test]
+    fn guard_rearmed_task_count_rejects_zero_total() {
+        // Re-arm produced 0 total tasks → hard failure naming bench + model.
+        let err = guard_rearmed_task_count("base64", "Model A", Some((0, 0)))
+            .expect_err("a re-arm yielding 0 total tasks must fail loudly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("base64"),
+            "error should name the benchmark: {msg}"
+        );
+        assert!(
+            msg.contains("Model A"),
+            "error should name the model: {msg}"
+        );
+        // Non-zero total is fine (done may be > 0 on resume).
+        assert!(guard_rearmed_task_count("base64", "Model A", Some((0, 2))).is_ok());
+        assert!(guard_rearmed_task_count("base64", "Model A", Some((1, 2))).is_ok());
+        // No reported total (open-ended benchmark) is accepted up front;
+        // the zero-task result guard in run_benchmark covers it at the end.
+        assert!(guard_rearmed_task_count("base64", "Model A", None).is_ok());
     }
 
     #[test]
@@ -965,6 +1135,35 @@ mod tests {
         assert_eq!(loaded[1].task_id, "task-1");
         assert!(!loaded[1].passed);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // A checkpoint write that cannot succeed (disk full, read-only path, …)
+    // must return Err and flow into the warning reporter — never panic or
+    // abort the run. A path through a regular file is guaranteed unwritable
+    // on every platform, so no permissions are required for this test.
+    #[test]
+    fn checkpoint_write_failure_warns_without_panicking() {
+        let dir = std::env::temp_dir()
+            .join(format!("lbr_cp_nonwritable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bad_path = blocker.join("cp.jsonl");
+
+        let task = TaskResult::new("task-x", true, 1.0, vec!["a".into()]);
+        let before = CHECKPOINT_WRITE_FAILURES.load(Ordering::Relaxed);
+        let err = append_checkpoint(&bad_path, &task)
+            .expect_err("writing through a regular file must fail, not panic");
+
+        // The failure path logs a warning and advances the count — it must
+        // not panic.
+        checkpoint_write_failed(&bad_path, &err);
+        assert!(
+            CHECKPOINT_WRITE_FAILURES.load(Ordering::Relaxed) > before,
+            "failure counter must advance on a failed write"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

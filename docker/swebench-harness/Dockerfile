@@ -5,8 +5,12 @@
 # The runner auto-builds this image when docker.build_images=true and the
 # configured docker.images.swebench_harness tag is missing. Manual equivalent:
 #   docker build -f docker/swebench-harness/Dockerfile \
-#     -t llm-benchmark-runner/swebench-harness:latest \
+#     -t llm-benchmark-runner/swebench-harness:v1.0.0 \
 #     docker/swebench-harness
+#
+# SECURITY: the tag must be a pinned release tag (never `:latest`) and must
+# stay in sync with SWE_BENCH_HARNESS_IMAGE in src/benchmarks/swe_bench.rs.
+# Bump the tag whenever this Dockerfile changes.
 #
 # The benchmark runner overrides CMD with:
 #   python -m swebench.harness.run_evaluation ...

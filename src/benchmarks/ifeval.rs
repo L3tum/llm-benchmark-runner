@@ -6,6 +6,7 @@ use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::fs;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub struct IFEvalBenchmark {
@@ -59,19 +60,50 @@ fn load_ifeval_dataset() -> Result<Vec<IFEvalRow>> {
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("ifeval");
+    load_ifeval_data(&cache_dir, IFEVAL_URL)
+}
+
+/// Load IFEval from the local cache or download it. A corrupt or truncated
+/// cache entry (e.g. from an interrupted download) is replaced by a fresh
+/// download instead of failing the run.
+///
+/// Deliberate design: the WHOLE dataset is parsed into memory as
+/// `Vec<IFEvalRow>` — no streaming or lazy loading. For large datasets ×
+/// many models this is a dominant memory cost of a run; see the README
+/// "Memory usage" section and consider splitting across runs.
+fn load_ifeval_data(cache_dir: &Path, url: &str) -> Result<Vec<IFEvalRow>> {
     let path = cache_dir.join("ifeval_input_data.jsonl");
 
     if path.exists() {
-        return parse_ifeval_jsonl(&fs::read_to_string(&path)?);
+        match fs::read_to_string(&path)
+            .with_context(|| format!("read cached IFEval {}", path.display()))
+            .and_then(|content| {
+                parse_ifeval_jsonl(&content)
+                    .with_context(|| format!("parse cached IFEval {}", path.display()))
+            })
+        {
+            Ok(rows) => return Ok(rows),
+            Err(e) => eprintln!(
+                "  Warning: IFEval cache corrupt, redownloading ({}: {})",
+                path.display(),
+                e
+            ),
+        }
     }
 
-    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("create IFEval cache dir {}", cache_dir.display()))?;
     println!("  Downloading IFEval dataset...");
-    let bytes = download_with_retry_bytes(IFEVAL_URL, 3, 60, "llm-benchmark-runner")?;
+    let bytes =
+        download_with_retry_bytes(url, 3, 60, "llm-benchmark-runner").with_context(
+            || format!("download IFEval from {}", url),
+        )?;
     let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
     fs::write(&tmp_path, &bytes)?;
     fs::rename(&tmp_path, &path).context("failed to rename IFEval download")?;
-    parse_ifeval_jsonl(&String::from_utf8_lossy(&bytes))
+    parse_ifeval_jsonl(&String::from_utf8_lossy(&bytes)).with_context(
+        || format!("parse IFEval download from {}", url),
+    )
 }
 
 /// Parse a JSONL document (one JSON object per line) into rows.
@@ -657,6 +689,52 @@ mod tests {
         assert_eq!(bench.name(), "ifeval");
         assert_eq!(bench.display_name(), "IFEval");
         assert_eq!(bench.category(), BenchmarkCategory::InstructionFollowing);
+    }
+
+    // --- corrupt-cache robustness (H6) ---
+
+    #[test]
+    fn corrupt_cache_triggers_redownload_ifeval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(
+            cache_dir.join("ifeval_input_data.jsonl"),
+            b"truncated \x01\x02 junk",
+        )
+        .unwrap();
+
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/ifeval_input_data.jsonl")
+            .with_status(200)
+            .with_body("{not jsonl at all")
+            .create();
+        let url = format!("{}/ifeval_input_data.jsonl", server.url());
+
+        // Must not panic: corrupt cache falls through to the download path;
+        // the fake body is not JSONL, so the error surfaces instead.
+        let err = load_ifeval_data(&cache_dir, &url).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("IFEval"),
+            "error should name the dataset: {msg}"
+        );
+        mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn valid_cache_is_loaded_without_download_ifeval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(
+            cache_dir.join("ifeval_input_data.jsonl"),
+            "{\"prompt\": \"write 20 words\", \"instruction_id_list\": [\"word_count_more_than_20\"]}\n",
+        )
+        .unwrap();
+
+        let loaded = load_ifeval_data(&cache_dir, "https://example.invalid/unused").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].instruction_ids, vec!["word_count_more_than_20"]);
     }
 
     // Helpers

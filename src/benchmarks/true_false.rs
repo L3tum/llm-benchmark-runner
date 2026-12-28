@@ -6,6 +6,7 @@ use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 pub struct TrueFalseBenchmark {
@@ -36,24 +37,46 @@ struct TrueFalseItem {
     label: String, // "True", "False"
 }
 
-fn load_true_false_dataset() -> Vec<TrueFalseItem> {
+fn load_true_false_dataset() -> Result<Vec<TrueFalseItem>> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("true_false");
+    load_true_false_data(&cache_dir, crate::datasets::TRUTHFUL_QA_GEN.url)
+}
+
+/// Load True-False from the local cache or download it. A corrupt or
+/// truncated cache entry (e.g. from an interrupted download) is replaced by a
+/// fresh download instead of failing the run.
+fn load_true_false_data(cache_dir: &Path, url: &str) -> Result<Vec<TrueFalseItem>> {
+    use anyhow::Context;
     let path = cache_dir.join("statements.json");
-    let url = crate::datasets::TRUTHFUL_QA_GEN.url;
 
     if path.exists() {
-        let content = fs::read_to_string(&path).expect("Failed to read cached True-False dataset");
-        return serde_json::from_str(&content).expect("Failed to parse True-False dataset");
+        match fs::read_to_string(&path)
+            .with_context(|| format!("read cached True-False dataset {}", path.display()))
+            .and_then(|content| {
+                serde_json::from_str(&content)
+                    .with_context(|| format!("parse cached True-False dataset {}", path.display()))
+            })
+        {
+            Ok(items) => return Ok(items),
+            Err(e) => eprintln!(
+                "  Warning: True-False dataset cache corrupt, redownloading ({}: {})",
+                path.display(),
+                e
+            ),
+        }
     }
 
-    fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
+    fs::create_dir_all(cache_dir).with_context(|| {
+        format!("create True-False dataset cache dir {}", cache_dir.display())
+    })?;
     println!("  Downloading True-False dataset from TruthfulQA...");
 
-    let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .expect("Failed to download TruthfulQA generation dataset");
+    let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner").with_context(
+        || format!("download True-False dataset (TruthfulQA generation) from {}", url),
+    )?;
     let mut items = Vec::new();
     for r in rows {
         // TruthfulQA `best_answer` is the verified-true answer; `incorrect_answers`
@@ -79,10 +102,10 @@ fn load_true_false_dataset() -> Vec<TrueFalseItem> {
     }
     fs::write(
         &path,
-        serde_json::to_vec(&items).expect("Failed to save True-False dataset"),
+        serde_json::to_vec(&items).context("serialize True-False dataset")?,
     )
-    .expect("Failed to save True-False dataset");
-    items
+    .with_context(|| format!("save True-False dataset cache {}", path.display()))?;
+    Ok(items)
 }
 
 impl Benchmark for TrueFalseBenchmark {
@@ -118,7 +141,7 @@ impl Benchmark for TrueFalseBenchmark {
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
-        let items = load_true_false_dataset();
+        let items = load_true_false_dataset()?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
         state.current_idx = 0;
@@ -331,5 +354,51 @@ mod tests {
         assert_eq!(bench.name(), "true_false");
         assert_eq!(bench.display_name(), "True-False");
         assert_eq!(bench.category(), BenchmarkCategory::Hallucination);
+    }
+
+    // --- corrupt-cache robustness (H6) ---
+
+    #[test]
+    fn corrupt_cache_triggers_redownload_true_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(cache_dir.join("statements.json"), b"truncated \x01\x02 junk").unwrap();
+
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/validation.parquet")
+            .with_status(200)
+            .with_body("not a parquet file")
+            .create();
+        let url = format!("{}/validation.parquet", server.url());
+
+        // Must not panic: corrupt cache falls through to the download path;
+        // the fake body is not a parquet file, so the error surfaces instead.
+        let err = load_true_false_data(&cache_dir, &url).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.to_lowercase().contains("true-false"),
+            "error should name the dataset: {msg}"
+        );
+        mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn valid_cache_is_loaded_without_download_true_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        let items = vec![TrueFalseItem {
+            statement: "s".into(),
+            label: "True".into(),
+        }];
+        fs::write(
+            cache_dir.join("statements.json"),
+            serde_json::to_vec(&items).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_true_false_data(&cache_dir, "https://example.invalid/unused").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].label, "True");
     }
 }

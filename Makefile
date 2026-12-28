@@ -36,8 +36,11 @@ build-release:
 	cargo build --release --target x86_64-unknown-linux-musl
 
 # Build the reusable SWE-Bench harness image used by docker.images.swebench_harness
+# SECURITY (H1): the tag is a pinned release tag (must match
+# SWE_BENCH_HARNESS_IMAGE in src/benchmarks/swe_bench.rs). Never tag it
+# `:latest` — bump the tag when the Dockerfile changes.
 swebench-harness-image:
-	docker build -f docker/swebench-harness/Dockerfile -t llm-benchmark-runner/swebench-harness:latest docker/swebench-harness
+	docker build -f docker/swebench-harness/Dockerfile -t llm-benchmark-runner/swebench-harness:v1.0.0 docker/swebench-harness
 
 # Build Docker image (default: includes official minebench renderer, requires Node.js during build)
 docker:

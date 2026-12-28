@@ -131,6 +131,17 @@ fn benchmark_category_assignments() {
     let _translation = BenchmarkCategory::Translation;
 }
 
+#[test]
+fn _tmp_dump_assignments() {
+    let mut m: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (name, bench) in llm_benchmark_runner::benchmarks::iter_benchmarks() {
+        m.insert(name.clone(), bench.category().display());
+    }
+    for (k, v) in m {
+        eprintln!("ASSIGN|{k}|{v}");
+    }
+}
+
 /// Test that empty data produces a valid (but empty) report.
 #[test]
 fn build_accuracy_report_empty_raw() {

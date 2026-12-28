@@ -33,7 +33,6 @@ pub mod cruxeval;
 pub mod ea_mt;
 pub mod efficient_language;
 pub mod encode_decode;
-// pub mod factbench; // DISABLED: RAG-style benchmark; not useful for this suite
 pub mod faithdial;
 pub mod fever;
 pub mod fictional_language;
@@ -41,7 +40,6 @@ pub mod gpqa;
 pub mod halubench;
 pub mod halueval;
 pub mod harmbench;
-// pub mod hdm_bench; // DISABLED: AI-generated benchmark; not useful
 pub mod ifeval;
 pub mod kld;
 pub mod linux_kernel_security;
@@ -58,10 +56,8 @@ pub mod popqa;
 pub mod race;
 pub mod ruler;
 pub mod sql_benchmark;
-// pub mod scifact; // DISABLED: primarily for RAG benchmarks
 pub mod snli;
 pub mod squad_v2;
-// pub mod stable_toolbench; // DISABLED: data source unavailable
 pub mod supergpqa;
 pub mod svg_benchmarks;
 pub mod swe_bench;
@@ -184,6 +180,12 @@ pub trait Benchmark: Send + Sync {
         Ok(None)
     }
 }
+
+/// Name of the KLD pairwise-similarity benchmark. Results JSON, report code,
+/// and the registry all special-case KLD under this name; every such
+/// comparison must go through this constant (not a raw literal) so the name
+/// cannot drift between modules.
+pub const BENCHMARK_KLD: &str = "kld";
 
 fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
     static REGISTRY: OnceLock<BTreeMap<String, Box<dyn Benchmark>>> = OnceLock::new();
@@ -364,6 +366,21 @@ mod tests {
         for (name, _bench) in iter_benchmarks() {
             assert!(!name.is_empty(), "Benchmark name should not be empty");
         }
+    }
+
+    // The report/JSON code keys KLD special-casing off BENCHMARK_KLD; it must
+    // match the name the registry actually registers, or the special cases
+    // (kld_pairwise JSON, KLD report entries) would silently stop matching.
+    #[test]
+    fn kld_constant_matches_registry_and_benchmark_name() {
+        assert_eq!(BENCHMARK_KLD, "kld");
+        assert!(
+            get_benchmark_names().iter().any(|n| n == BENCHMARK_KLD),
+            "registry must contain BENCHMARK_KLD"
+        );
+        let bench = get_benchmark(BENCHMARK_KLD)
+            .expect("kld must be registered under BENCHMARK_KLD");
+        assert_eq!(bench.name(), BENCHMARK_KLD);
     }
 
     // ---- batch_evaluate path tests ----

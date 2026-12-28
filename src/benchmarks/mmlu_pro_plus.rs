@@ -7,6 +7,7 @@ use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 pub struct MmluProPlusBenchmark {
@@ -40,23 +41,48 @@ struct MmluProPlusItem {
     subject: String,
 }
 
-fn load_mmlu_pro_plus() -> Vec<MmluProPlusItem> {
+fn load_mmlu_pro_plus() -> Result<Vec<MmluProPlusItem>> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("mmlu_pro_plus");
+    load_mmlu_pro_plus_data(&cache_dir, crate::datasets::MMLU_PRO_PLUS.url)
+}
+
+/// Load MMLU-Pro+ from the local cache or download it. A corrupt or truncated
+/// cache entry (e.g. from an interrupted download) is replaced by a fresh
+/// download instead of failing the run.
+///
+/// Deliberate design: the WHOLE dataset is parsed into memory as
+/// `Vec<MmluProPlusItem>` — no streaming or lazy loading. For large datasets ×
+/// many models this is the dominant memory cost of a run; see the README
+/// "Memory usage" section and consider splitting across runs.
+fn load_mmlu_pro_plus_data(cache_dir: &Path, url: &str) -> Result<Vec<MmluProPlusItem>> {
+    use anyhow::Context;
     let path = cache_dir.join("test.json");
-    let url = crate::datasets::MMLU_PRO_PLUS.url;
 
     if path.exists() {
-        let content = fs::read_to_string(&path).expect("Failed to read cached MMLU-Pro+");
-        return serde_json::from_str(&content).expect("Failed to parse MMLU-Pro+");
+        match fs::read_to_string(&path)
+            .with_context(|| format!("read cached MMLU-Pro+ {}", path.display()))
+            .and_then(|content| {
+                serde_json::from_str(&content)
+                    .with_context(|| format!("parse cached MMLU-Pro+ {}", path.display()))
+            })
+        {
+            Ok(items) => return Ok(items),
+            Err(e) => eprintln!(
+                "  Warning: MMLU-Pro+ cache corrupt, redownloading ({}: {})",
+                path.display(),
+                e
+            ),
+        }
     }
 
-    fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("create MMLU-Pro+ cache dir {}", cache_dir.display()))?;
     println!("  Downloading MMLU-Pro+ dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .expect("Failed to download MMLU-Pro+");
+        .with_context(|| format!("download MMLU-Pro+ from {}", url))?;
     let items: Vec<MmluProPlusItem> = rows
         .iter()
         .map(|r| {
@@ -90,10 +116,10 @@ fn load_mmlu_pro_plus() -> Vec<MmluProPlusItem> {
         .collect();
     fs::write(
         &path,
-        serde_json::to_vec(&items).expect("Failed to save MMLU-Pro+"),
+        serde_json::to_vec(&items).context("serialize MMLU-Pro+")?,
     )
-    .expect("Failed to save MMLU-Pro+");
-    items
+    .with_context(|| format!("save MMLU-Pro+ cache {}", path.display()))?;
+    Ok(items)
 }
 
 impl Benchmark for MmluProPlusBenchmark {
@@ -129,7 +155,7 @@ impl Benchmark for MmluProPlusBenchmark {
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
-        let items = load_mmlu_pro_plus();
+        let items = load_mmlu_pro_plus()?;
         println!("MMLU-Pro+: {} total questions", items.len());
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
@@ -380,5 +406,54 @@ mod tests {
             ScoreValue::Float(f) => assert_eq!(*f, 0.0),
             _ => panic!("expected float"),
         }
+    }
+
+    // --- corrupt-cache robustness (H6) ---
+
+    #[test]
+    fn corrupt_cache_triggers_redownload_mmlu_pro_plus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(cache_dir.join("test.json"), b"truncated \x01\x02 junk").unwrap();
+
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/test.parquet")
+            .with_status(200)
+            .with_body("not a parquet file")
+            .create();
+        let url = format!("{}/test.parquet", server.url());
+
+        // Must not panic: corrupt cache falls through to the download path;
+        // the fake body is not a parquet file, so the error surfaces instead.
+        let err = load_mmlu_pro_plus_data(&cache_dir, &url).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.to_lowercase().contains("mmlu-pro"),
+            "error should name the dataset: {msg}"
+        );
+        mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn valid_cache_is_loaded_without_download_mmlu_pro_plus() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        let items = vec![MmluProPlusItem {
+            question: "q".into(),
+            choices: vec!["a".into(), "b".into()],
+            choices_correct_mask: vec![true, false],
+            subject: "math".into(),
+        }];
+        fs::write(
+            cache_dir.join("test.json"),
+            serde_json::to_vec(&items).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_mmlu_pro_plus_data(&cache_dir, "https://example.invalid/unused")
+            .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].question, "q");
     }
 }

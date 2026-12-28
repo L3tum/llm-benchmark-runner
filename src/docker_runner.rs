@@ -31,7 +31,8 @@ impl DockerMount {
     }
 
     /// Direct mount (no host repo path mapping) with read-only access.
-    /// Used for the Docker socket to prevent container escape via DinD.
+    /// Used ONLY by the SWE-bench evaluation harness for the Docker socket;
+    /// containers that execute LLM-generated commands must never use this.
     pub fn direct_readonly(source: impl Into<PathBuf>, target: impl Into<String>) -> Self {
         Self {
             source: source.into(),
@@ -112,6 +113,21 @@ impl DockerRunConfig {
             storage_mb: None,
             name_prefix: "llm-benchmark-runner".to_string(),
         }
+    }
+
+    /// Whether this spec mounts the host Docker socket (source or target
+    /// matching `/var/run/docker.sock`). Such a mount grants full control of
+    /// the host Docker daemon, i.e. container escape == host root.
+    ///
+    /// SECURITY (H2): only the SWE-bench evaluation harness may ever receive
+    /// this mount. Container specs built for LLM-command-execution paths
+    /// (terminal_bench agents, SWE-bench bash-agent sandbox) must assert this
+    /// returns `false`.
+    pub fn has_docker_socket_mount(&self) -> bool {
+        const DOCKER_SOCK: &str = "/var/run/docker.sock";
+        self.mounts
+            .iter()
+            .any(|m| m.target == DOCKER_SOCK || m.source.to_string_lossy().as_ref() == DOCKER_SOCK)
     }
 }
 
@@ -221,13 +237,15 @@ impl DockerRunner {
     /// "docker" are rejected to prevent Docker-in-Docker / container-escape
     /// attempts. The caller must also enforce length limits (max 4 KB).
     ///
-    /// **The denylist is best-effort, not a security boundary.** It blocks
-    /// obvious token matches but is trivially bypassed (e.g. base64-decoded
-    /// payloads, absolute paths, `python -c`). The load-bearing protections
-    /// are the sandbox defaults in [`DockerRunConfig`] (network-none,
-    /// cap-drop=ALL, no-new-privileges, read-only root) and the Docker socket
-    /// being mounted **read-only**. Never rely on this denylist alone; keep
-    /// the socket out of agent containers entirely where possible.
+    /// **The denylist is defense-in-depth ONLY — it is NOT a security
+    /// boundary.** It blocks obvious token matches but is trivially bypassed
+    /// (e.g. base64-decoded payloads, absolute paths, `python -c`). The
+    /// load-bearing protections are the sandbox defaults in
+    /// [`DockerRunConfig`] (network-none, cap-drop=ALL, no-new-privileges,
+    /// read-only root) and — critically — the host Docker socket NOT being
+    /// mounted in containers that execute LLM-generated commands (only the
+    /// SWE-bench evaluation harness may receive it; see
+    /// [`DockerRunConfig::has_docker_socket_mount`]).
     pub fn exec(container: &str, command: &str) -> Result<String> {
         const MAX_CMD_LEN: usize = 4 * 1024;
         if command.len() > MAX_CMD_LEN {
@@ -238,18 +256,10 @@ impl DockerRunner {
             ));
         }
 
-        // SECURITY: Denylist check — block Docker-in-Docker / escape attempts.
-        // Normalize shell metacharacters to spaces so that tokens like
-        // "echo;docker" or "$(echo docker)" are properly split.
-        let normalized = command.replace(
-            &[';', '|', '$', '(', ')', '&', '`', '\n', '\t', '`'][..],
-            " ",
-        );
-        // Use word-boundary matching so "undocker" etc. are not blocked.
-        let has_docker = normalized
-            .split(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '`')
-            .any(|token| token.trim().to_lowercase() == "docker");
-        if has_docker {
+        // SECURITY: Denylist check (defense-in-depth only, NOT a security
+        // boundary — see the doc comment above) — block Docker-in-Docker /
+        // escape attempts.
+        if Self::command_rejected(command) {
             return Err(anyhow::anyhow!(
                 "Command rejected: 'docker' is not allowed in sandboxed commands"
             ));
@@ -267,6 +277,22 @@ impl DockerRunner {
             .with_context(|| format!("failed to exec in container {}", container))?;
 
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    /// Pure shell denylist predicate used by [`DockerRunner::exec`].
+    ///
+    /// Defense-in-depth only, NOT a security boundary (see the `exec` doc
+    /// comment). Normalizes shell metacharacters to spaces so that tokens
+    /// like "echo;docker" or "$(echo docker)" are properly split, then uses
+    /// word-boundary matching so "undocker" etc. are not blocked.
+    pub(crate) fn command_rejected(command: &str) -> bool {
+        let normalized = command.replace(
+            &[';', '|', '$', '(', ')', '&', '`', '\n', '\t', '`'][..],
+            " ",
+        );
+        normalized
+            .split(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '`')
+            .any(|token| token.trim().to_lowercase() == "docker")
     }
 
     /// Stop and remove a container.
@@ -494,6 +520,52 @@ mod tests {
         }
     }
 
+    // --- H5: pure denylist predicate tests (no live Docker required) ---
+
+    #[test]
+    fn command_rejected_blocks_docker_token() {
+        assert!(DockerRunner::command_rejected("docker ps"));
+        assert!(DockerRunner::command_rejected("docker info"));
+        assert!(DockerRunner::command_rejected("sudo docker ps"));
+    }
+
+    #[test]
+    fn command_rejected_blocks_docker_case_insensitive() {
+        assert!(DockerRunner::command_rejected("DOCKER info"));
+        assert!(DockerRunner::command_rejected("DoCkEr -v"));
+    }
+
+    #[test]
+    fn command_rejected_blocks_docker_after_metacharacters() {
+        assert!(DockerRunner::command_rejected("echo hi;docker images"));
+        assert!(DockerRunner::command_rejected("echo $(docker images)"));
+        assert!(DockerRunner::command_rejected("true && docker ps | head"));
+        assert!(DockerRunner::command_rejected("curl http://x/y`docker ps`"));
+    }
+
+    #[test]
+    fn command_rejected_blocks_docker_in_quoted_subcommand() {
+        assert!(DockerRunner::command_rejected("bash -c 'docker images'"));
+        assert!(DockerRunner::command_rejected("sh -c \"docker ps\""));
+    }
+
+    #[test]
+    fn command_rejected_allows_benign_commands() {
+        for cmd in [
+            "ls -la",
+            "cat file.txt",
+            "echo undocker",
+            "grep -rn 'unblock' src/",
+            "python3 -c 'print(1)'",
+            "find /tmp -name '*.txt' -print",
+        ] {
+            assert!(
+                !DockerRunner::command_rejected(cmd),
+                "'{cmd}' must not be rejected by the denylist"
+            );
+        }
+    }
+
     // --- P2-4: pure helper tests (no live Docker required) ---
 
     #[test]
@@ -527,5 +599,39 @@ mod tests {
         let abs = tmp.path().canonicalize().unwrap();
         let res = docker_mount_source(&abs, Some(Path::new("/host/repo")));
         assert!(res.is_err(), "expected error for out-of-repo mount source");
+    }
+
+    // --- H2: Docker-socket mount detection (pure, no Docker daemon) ---
+
+    #[test]
+    fn no_socket_mount_by_default() {
+        let spec = DockerRunConfig::new("img", vec!["sh".to_string()], 10);
+        assert!(!spec.has_docker_socket_mount());
+    }
+
+    #[test]
+    fn detects_socket_mount_by_target_and_by_source() {
+        let mut spec = DockerRunConfig::new("img", vec![], 10);
+        assert!(!spec.has_docker_socket_mount());
+        spec.mounts.push(DockerMount::direct_readonly(
+            "/var/run/docker.sock",
+            "/var/run/docker.sock",
+        ));
+        assert!(spec.has_docker_socket_mount());
+        spec.mounts.clear();
+        // An unusual target but the host socket as source must still be caught.
+        spec.mounts.push(DockerMount::direct_readonly(
+            "/var/run/docker.sock",
+            "/custom/sock",
+        ));
+        assert!(spec.has_docker_socket_mount());
+    }
+
+    #[test]
+    fn unrelated_mounts_not_flagged() {
+        let mut spec = DockerRunConfig::new("img", vec![], 10);
+        spec.mounts
+            .push(DockerMount::readonly("/tmp/data", "/data"));
+        assert!(!spec.has_docker_socket_mount());
     }
 }

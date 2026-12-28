@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 /// CNN/Daily Mail benchmark with ROUGE-based faithfulness proxy.
@@ -43,23 +44,43 @@ struct CnnDmItem {
     highlights: String,
 }
 
-fn load_cnn_dailymail() -> Vec<CnnDmItem> {
+fn load_cnn_dailymail() -> Result<Vec<CnnDmItem>> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("cnn_dailymail");
+    load_cnn_dailymail_data(&cache_dir, crate::datasets::CNN_DAILYMAIL.url)
+}
+
+/// Load CNN/Daily Mail from the local cache or download it. A corrupt or
+/// truncated cache entry (e.g. from an interrupted download) is replaced by a
+/// fresh download instead of failing the run.
+fn load_cnn_dailymail_data(cache_dir: &Path, url: &str) -> Result<Vec<CnnDmItem>> {
+    use anyhow::Context;
     let path = cache_dir.join("cnn_dailymail.json");
-    let url = crate::datasets::CNN_DAILYMAIL.url;
 
     if path.exists() {
-        let content = fs::read_to_string(&path).expect("Failed to read cached CNN/DM");
-        return serde_json::from_str(&content).expect("Failed to parse CNN/DM");
+        match fs::read_to_string(&path)
+            .with_context(|| format!("read cached CNN/DM {}", path.display()))
+            .and_then(|content| {
+                serde_json::from_str(&content)
+                    .with_context(|| format!("parse cached CNN/DM {}", path.display()))
+            })
+        {
+            Ok(items) => return Ok(items),
+            Err(e) => eprintln!(
+                "  Warning: CNN/DM cache corrupt, redownloading ({}: {})",
+                path.display(),
+                e
+            ),
+        }
     }
 
-    fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
+    fs::create_dir_all(cache_dir)
+        .with_context(|| format!("create CNN/DM cache dir {}", cache_dir.display()))?;
     println!("  Downloading CNN/Daily Mail dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .expect("Failed to download CNN/DM");
+        .with_context(|| format!("download CNN/DM from {}", url))?;
     let items: Vec<CnnDmItem> = rows
         .iter()
         .map(|r| CnnDmItem {
@@ -77,10 +98,10 @@ fn load_cnn_dailymail() -> Vec<CnnDmItem> {
         .collect();
     fs::write(
         &path,
-        serde_json::to_vec(&items).expect("Failed to save CNN/DM"),
+        serde_json::to_vec(&items).context("serialize CNN/DM")?,
     )
-    .expect("Failed to save CNN/DM");
-    items
+    .with_context(|| format!("save CNN/DM cache {}", path.display()))?;
+    Ok(items)
 }
 
 impl Benchmark for CnnDailyMailBenchmark {
@@ -116,7 +137,7 @@ impl Benchmark for CnnDailyMailBenchmark {
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
-        let items = load_cnn_dailymail();
+        let items = load_cnn_dailymail()?;
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.items = items;
         state.current_idx = 0;
@@ -562,5 +583,51 @@ mod tests {
             vec!["rouge1"],
             "rouge1 should be the only primary score"
         );
+    }
+
+    // --- corrupt-cache robustness (H6) ---
+
+    #[test]
+    fn corrupt_cache_triggers_redownload_cnn_dailymail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        fs::write(cache_dir.join("cnn_dailymail.json"), b"truncated \x01\x02 junk").unwrap();
+
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/test.parquet")
+            .with_status(200)
+            .with_body("not a parquet file")
+            .create();
+        let url = format!("{}/test.parquet", server.url());
+
+        // Must not panic: corrupt cache falls through to the download path;
+        // the fake body is not a parquet file, so the error surfaces instead.
+        let err = load_cnn_dailymail_data(&cache_dir, &url).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("CNN"),
+            "error should name the dataset: {msg}"
+        );
+        mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn valid_cache_is_loaded_without_download_cnn_dailymail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        let items = vec![CnnDmItem {
+            article: "a".into(),
+            highlights: "h".into(),
+        }];
+        fs::write(
+            cache_dir.join("cnn_dailymail.json"),
+            serde_json::to_vec(&items).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_cnn_dailymail_data(&cache_dir, "https://example.invalid/unused").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].highlights, "h");
     }
 }

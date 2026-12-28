@@ -174,7 +174,7 @@ impl ReportGenerator for HtmlReportGenerator {
 /// Determine the entry type for a benchmark name.
 fn entry_type_for(name: &str) -> BenchmarkEntryType {
     match name {
-        "kld" => BenchmarkEntryType::KldPairwise,
+        crate::benchmarks::BENCHMARK_KLD => BenchmarkEntryType::KldPairwise,
         "minebench" => BenchmarkEntryType::Minebench,
         "swe_bench" | "swebench_verified" | "swebench_pro" | "swebench_multilingual" => {
             BenchmarkEntryType::SweBench
@@ -406,7 +406,7 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
         let display_name = &td.display_name;
 
         // Special handling for KLD
-        if name == "kld" {
+        if name == crate::benchmarks::BENCHMARK_KLD {
             benchmarks.extend(build_kld_entries(Some(td)));
             continue;
         }

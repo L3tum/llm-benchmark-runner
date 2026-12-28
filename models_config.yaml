@@ -170,7 +170,7 @@ docker:
   default_timeout_secs: 8
   images:
     python: python:3.12
-    swebench_harness: llm-benchmark-runner/swebench-harness:latest
+    swebench_harness: llm-benchmark-runner/swebench-harness:v1.0.0
   build_images: true
   max_workers: 1
   # SECURITY: Default is false. Mounting the Docker socket gives containers

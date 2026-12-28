@@ -45,12 +45,6 @@ pub const SUPERGPQA: Dataset = Dataset::new(
     "main",
 );
 
-pub const FACTBENCH: Dataset = Dataset::new(
-    "factbench",
-    "https://huggingface.co/datasets/FactBench/FactBench/resolve/main/test.json",
-    "main",
-);
-
 pub const FAITHDIAL: Dataset = Dataset::new(
     "faithdial",
     "https://huggingface.co/datasets/McGill-NLP/FaithDial/resolve/main/data/test.json",
@@ -141,21 +135,9 @@ pub const TRIVIAQA: Dataset = Dataset::new(
     "main",
 );
 
-pub const SCIFACT: Dataset = Dataset::new(
-    "scifact",
-    "https://huggingface.co/datasets/allenai/scifact/resolve/main/scifact.json",
-    "main",
-);
-
 pub const CRUXEVAL: Dataset = Dataset::new(
     "cruxeval",
     "https://huggingface.co/datasets/cruxeval-org/cruxeval/resolve/main/test.jsonl",
-    "main",
-);
-
-pub const HDM_BENCH: Dataset = Dataset::new(
-    "hdm_bench",
-    "https://huggingface.co/datasets/dataframer/HDM-Bench/resolve/main/HDM-Bench.json",
     "main",
 );
 

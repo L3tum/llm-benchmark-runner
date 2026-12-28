@@ -9,16 +9,50 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Pinned ref (branch or commit) for the TerminalBench dataset.
+/// Default ref (branch or commit) for the TerminalBench dataset.
 ///
 /// Pin this to a specific commit hash in production to guarantee
 /// reproducible task sets.  Using `main` means the dataset can change
 /// under you between runs.
 const TERMINAL_BENCH_REF: &str = "main";
 
-/// Base URL for the TerminalBench GitHub raw content, with the pinned ref.
+/// Env var that overrides [`TERMINAL_BENCH_REF`] with a pinned commit, so
+/// task data can be made reproducible and auditable per run.
+const TERMINAL_BENCH_COMMIT_ENV: &str = "TERMINAL_BENCH_COMMIT";
+
+/// Base URL for the TerminalBench GitHub raw content (ref appended at runtime).
 const TERMINAL_BENCH_BASE: &str =
     "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1";
+
+/// Resolve the ref (branch or commit) used to fetch TerminalBench task data.
+///
+/// SECURITY (H2): the dataset is unpinned external task data — `allow_internet`
+/// and every other task field come from it. The default is the `main`
+/// branch, which can change under you. Set the `TERMINAL_BENCH_COMMIT` env
+/// var to a specific commit to pin the source; the resolved ref is logged
+/// wherever it is used. A pinned commit is not the same as a verified one —
+/// treat the dataset as untrusted input and verify the source before
+/// trusting it (see README, TerminalBench section).
+fn terminal_bench_ref() -> String {
+    match std::env::var(TERMINAL_BENCH_COMMIT_ENV) {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => TERMINAL_BENCH_REF.to_string(),
+    }
+}
+
+/// Log which dataset ref is in use for this run (called once at download
+/// time and again before validation).
+fn log_dataset_ref(ref_: &str) {
+    if ref_ == TERMINAL_BENCH_REF && std::env::var(TERMINAL_BENCH_COMMIT_ENV).is_err() {
+        eprintln!(
+            "  TerminalBench: dataset source is the UNPINNED '{ref_}' branch of {TERMINAL_BENCH_BASE}. Task definitions (including allow_internet) can change between runs. Set {TERMINAL_BENCH_COMMIT_ENV}=<commit> to pin and verify a specific dataset commit."
+        );
+    } else {
+        eprintln!(
+            "  TerminalBench: using pinned dataset ref '{ref_}' from {TERMINAL_BENCH_COMMIT_ENV} - verify this commit is a dataset version you trust before running tasks from it."
+        );
+    }
+}
 
 /// Write `data` to `path` atomically: write to a temp file in the same
 /// directory, then `rename` into place. A crash mid-download leaves the
@@ -260,13 +294,12 @@ fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
 
     // Download from GitHub
     println!("  Downloading TerminalBench 2.1 tasks...");
+    let ref_ = terminal_bench_ref();
+    log_dataset_ref(&ref_);
     std::fs::create_dir_all(&tasks_dir)?;
 
     // Fetch dataset.toml for task list
-    let dataset_url = format!(
-        "{}/{}/tasks/dataset.toml",
-        TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF
-    );
+    let dataset_url = format!("{}/{}/tasks/dataset.toml", TERMINAL_BENCH_BASE, ref_);
     let dataset_bytes =
         crate::download::download_with_retry_bytes(&dataset_url, 3, 30, "llm-benchmark-runner")?;
     let dataset_content = String::from_utf8_lossy(&dataset_bytes).to_string();
@@ -292,7 +325,7 @@ fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
         // Download task.toml
         let task_url = format!(
             "{}/{}/tasks/{}/task.toml",
-            TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF, task_name
+            TERMINAL_BENCH_BASE, ref_, task_name
         );
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&task_url, 2, 30, "llm-benchmark-runner")
@@ -304,7 +337,7 @@ fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
         // Download instruction.md
         let instr_url = format!(
             "{}/{}/tasks/{}/instruction.md",
-            TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF, task_name
+            TERMINAL_BENCH_BASE, ref_, task_name
         );
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&instr_url, 2, 30, "llm-benchmark-runner")
@@ -409,6 +442,86 @@ fn cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Build the container spec for a TerminalBench task — the container in
+/// which LLM-generated shell commands are executed.
+///
+/// SECURITY (H2): this container runs LLM-generated commands, so:
+///   * it must NEVER receive the host Docker socket mount (only the
+///     SWE-bench evaluation harness may receive it),
+///   * network access is disabled unless the task's (unpinned, external)
+///     `allow_internet` field explicitly enables it — see the warning in
+///     [`execute_single_task`],
+///   * the `DockerRunner::exec` denylist is defense-in-depth only, not a
+///     security boundary; the flags set here are the real protection.
+fn build_agent_container_spec(task: &TerminalBenchTask, timeout_secs: u64) -> DockerRunConfig {
+    let run_config = DockerRunConfig {
+        image: task
+            .environment
+            .as_ref()
+            .map(|e| e.docker_image.clone())
+            .unwrap_or_else(|| "ubuntu:22.04".to_string()),
+        command: Vec::new(),
+        // SECURITY: intentionally empty — agent containers never mount the
+        // host Docker socket or any host path.
+        mounts: Vec::new(),
+        workdir: None,
+        env: Vec::new(),
+        timeout_secs,
+        host_repo_path: None,
+        // Network is off by default and only enabled when the task (from an
+        // unpinned external dataset) requests it.
+        network_none: !task
+            .environment
+            .as_ref()
+            .map(|e| e.allow_internet)
+            .unwrap_or(false),
+        // Read-only root is kept; the agent gets writable /tmp, /workspace and
+        // /tests via tmpfs because tasks need to write files and install test
+        // dependencies.
+        read_only_root: true,
+        tmpfs: vec![
+            "/tmp:rw,noexec,nosuid,size=64m".to_string(),
+            "/workspace:rw,noexec,nosuid,size=256m".to_string(),
+            "/tests:rw,nosuid,size=64m".to_string(),
+        ],
+        cap_drop_all: true,
+        no_new_privileges: true,
+        pids_limit: Some(128),
+        memory: Some(format!(
+            "{}m",
+            task.environment
+                .as_ref()
+                .map(|e| e.memory_mb)
+                .unwrap_or(4096)
+        )),
+        cpus: task.environment.as_ref().and_then(|e| {
+            if e.cpus > 0 {
+                Some(e.cpus as f64)
+            } else {
+                None
+            }
+        }),
+        gpus: task.environment.as_ref().and_then(|e| {
+            if e.gpus > 0 {
+                Some(e.gpus.to_string())
+            } else {
+                None
+            }
+        }),
+        storage_mb: task.environment.as_ref().and_then(|e| {
+            if e.storage_mb > 0 {
+                Some(e.storage_mb)
+            } else {
+                None
+            }
+        }),
+        name_prefix: "terminal-bench".to_string(),
+    };
+    // Invariant: LLM-command-execution specs never mount the Docker socket.
+    debug_assert!(!run_config.has_docker_socket_mount());
+    run_config
+}
+
 /// Execute a single TerminalBench task
 fn execute_single_task(
     task: &TerminalBenchTask,
@@ -453,71 +566,27 @@ fn execute_single_task(
         ));
     }
 
-    // Get Docker image
-    let docker_image = task
-        .environment
-        .as_ref()
-        .map(|e| e.docker_image.clone())
-        .unwrap_or_else(|| "ubuntu:22.04".to_string());
-
+    // Start detached container.
+    // Security is intentionally relaxed on the filesystem (the agent needs to
+    // write files and manage processes inside the container), but the
+    // container never receives the host Docker socket and runs with
+    // cap-drop=ALL / no-new-privileges. Network access is controlled
+    // per-task via `allow_internet` from the (unpinned, external) dataset.
+    //
+    // SECURITY (H2) warning: `allow_internet` comes from external task data
+    // and re-enables network egress for a container running LLM-generated
+    // commands. We cannot enforce an egress proxy here, so this is logged
+    // prominently instead. Verify the dataset commit (TERMINAL_BENCH_COMMIT)
+    // before trusting per-task network grants.
+    let allow_internet = task.environment.as_ref().is_some_and(|e| e.allow_internet);
+    if allow_internet {
+        eprintln!(
+            "  WARNING: TerminalBench task '{task_name}' sets allow_internet=true - the agent container (running LLM-generated commands) WILL have network access. This grant comes from the external TerminalBench dataset (pin it via TERMINAL_BENCH_COMMIT and verify the source)."
+        );
+    }
+    let run_config = build_agent_container_spec(task, config.timeout_secs);
+    let docker_image = run_config.image.clone();
     println!("  TerminalBench: {} (image: {})", task_name, docker_image);
-
-    // Start detached container
-    // Security is intentionally relaxed: the agent needs to write files, execute
-    // arbitrary commands, and manage processes inside the container.
-    // Network access is controlled per-task via allow_internet.
-    let run_config = DockerRunConfig {
-        image: docker_image.clone(),
-        command: Vec::new(),
-        mounts: Vec::new(),
-        workdir: None,
-        env: Vec::new(),
-        timeout_secs: config.timeout_secs,
-        host_repo_path: None,
-        network_none: !task
-            .environment
-            .as_ref()
-            .map(|e| e.allow_internet)
-            .unwrap_or(false),
-        read_only_root: true,
-        tmpfs: vec![
-            "/tmp:rw,noexec,nosuid,size=64m".to_string(),
-            "/workspace:rw,noexec,nosuid,size=256m".to_string(),
-            "/tests:rw,nosuid,size=64m".to_string(),
-        ],
-        cap_drop_all: true,
-        no_new_privileges: true,
-        pids_limit: Some(128),
-        memory: Some(format!(
-            "{}m",
-            task.environment
-                .as_ref()
-                .map(|e| e.memory_mb)
-                .unwrap_or(4096)
-        )),
-        cpus: task.environment.as_ref().and_then(|e| {
-            if e.cpus > 0 {
-                Some(e.cpus as f64)
-            } else {
-                None
-            }
-        }),
-        gpus: task.environment.as_ref().and_then(|e| {
-            if e.gpus > 0 {
-                Some(e.gpus.to_string())
-            } else {
-                None
-            }
-        }),
-        storage_mb: task.environment.as_ref().and_then(|e| {
-            if e.storage_mb > 0 {
-                Some(e.storage_mb)
-            } else {
-                None
-            }
-        }),
-        name_prefix: "terminal-bench".to_string(),
-    };
 
     let container = match DockerRunner::run_detached(&run_config) {
         Ok(c) => c,
@@ -666,7 +735,8 @@ fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<b
 
     // If no test directory in cache, try to download it
     if !tests_dir.exists() {
-        let base_url = format!("{}/{}/tasks", TERMINAL_BENCH_BASE, TERMINAL_BENCH_REF);
+        let ref_ = terminal_bench_ref();
+        let base_url = format!("{}/{}/tasks", TERMINAL_BENCH_BASE, ref_);
 
         // Download test.sh
         let test_sh_url = format!("{}/{}/tests/test.sh", base_url, task_name);
@@ -815,6 +885,118 @@ mod tests {
     #[test]
     fn default_storage_is_10240() {
         assert_eq!(default_storage(), 10240);
+    }
+
+    fn make_task_with_env(name: &str, category: &str, env: EnvConfig) -> TerminalBenchTask {
+        TerminalBenchTask {
+            metadata: TaskMetadata {
+                task_info: Some(TaskInfo {
+                    name: name.to_string(),
+                }),
+                metadata: Some(TaskDetails {
+                    difficulty: "medium".to_string(),
+                    category: category.to_string(),
+                }),
+            },
+            environment: Some(env),
+        }
+    }
+
+    // ---- H2: agent container spec security (pure spec-building, no Docker daemon) ----
+
+    #[test]
+    fn terminal_bench_agent_spec_never_mounts_docker_socket() {
+        let no_env = make_task("plain-task", "other");
+        let no_net = make_task_with_env(
+            "offline-task",
+            "other",
+            EnvConfig {
+                docker_image: "ubuntu:24.04".to_string(),
+                cpus: 1,
+                memory_mb: 1024,
+                storage_mb: 1024,
+                gpus: 0,
+                allow_internet: false,
+            },
+        );
+        let with_net = make_task_with_env(
+            "online-task",
+            "other",
+            EnvConfig {
+                docker_image: "ubuntu:24.04".to_string(),
+                cpus: 1,
+                memory_mb: 1024,
+                storage_mb: 1024,
+                gpus: 0,
+                allow_internet: true,
+            },
+        );
+        // LLM-command-execution specs must never carry the host socket mount,
+        // regardless of task environment or network settings.
+        for spec in [
+            build_agent_container_spec(&no_env, 60),
+            build_agent_container_spec(&no_net, 60),
+            build_agent_container_spec(&with_net, 60),
+        ] {
+            assert!(
+                !spec.has_docker_socket_mount(),
+                "agent container must never mount the host Docker socket: {:?}",
+                spec.mounts
+            );
+            assert!(spec.mounts.is_empty());
+            assert!(spec.cap_drop_all);
+            assert!(spec.no_new_privileges);
+        }
+    }
+
+    #[test]
+    fn terminal_bench_agent_spec_network_disabled_by_default() {
+        let no_env = make_task("plain-task", "other");
+        let spec = build_agent_container_spec(&no_env, 60);
+        assert!(
+            spec.network_none,
+            "network must be disabled when the task does not set allow_internet"
+        );
+
+        let no_net = make_task_with_env(
+            "offline-task",
+            "other",
+            EnvConfig {
+                docker_image: "ubuntu:24.04".to_string(),
+                cpus: 0,
+                memory_mb: 0,
+                storage_mb: 0,
+                gpus: 0,
+                allow_internet: false,
+            },
+        );
+        let spec = build_agent_container_spec(&no_net, 60);
+        assert!(
+            spec.network_none,
+            "explicit allow_internet=false keeps network off"
+        );
+    }
+
+    #[test]
+    fn terminal_bench_agent_spec_network_enabled_only_when_requested() {
+        let with_net = make_task_with_env(
+            "online-task",
+            "other",
+            EnvConfig {
+                docker_image: "ubuntu:24.04".to_string(),
+                cpus: 2,
+                memory_mb: 2048,
+                storage_mb: 2048,
+                gpus: 0,
+                allow_internet: true,
+            },
+        );
+        let spec = build_agent_container_spec(&with_net, 60);
+        assert!(
+            !spec.network_none,
+            "allow_internet=true must enable network"
+        );
+        assert_eq!(spec.image, "ubuntu:24.04");
     }
 
     // ---- validate_task_name (path-traversal guard) ----

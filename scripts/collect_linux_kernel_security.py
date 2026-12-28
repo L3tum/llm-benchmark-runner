@@ -49,6 +49,34 @@ VULN_TYPE_KEYWORDS = {
 }
 
 
+def build_cve_request(
+    api_key: Optional[str],
+    cpe_query: str,
+    last_mod_start: str,
+    last_mod_end: str,
+    results_per_page: int = 2000,
+) -> urllib.request.Request:
+    """Build the NVD API v2.0 request for one CPE/time-window query.
+
+    SECURITY (M-SEC3): the API key is sent in the `X-Api-Key` header
+    (supported by NVD API 2.0) and never in the URL query string, so it
+    cannot leak via proxy/server access logs, shell history, or `ps` output.
+    """
+    params = {
+        "cpeName": cpe_query,
+        "lastModStartDate": last_mod_start,
+        "lastModEndDate": last_mod_end,
+        "resultsPerPage": results_per_page,
+    }
+    query_str = "&".join(f"{k}={urllib.request.quote(str(v))}" for k, v in params.items())
+    url = f"{CVE_API_BASE}?{query_str}"
+    req = urllib.request.Request(url)
+    req.add_header("User-Agent", "llm-benchmark-runner/1.0")
+    if api_key:
+        req.add_header("X-Api-Key", api_key)
+    return req
+
+
 def fetch_cves_from_nvd(api_key: str, start_year: int = 2022, end_year: int = 2025) -> list:
     """Fetch Linux kernel CVEs from NVD API v2.0."""
     all_cves = []
@@ -60,23 +88,11 @@ def fetch_cves_from_nvd(api_key: str, start_year: int = 2022, end_year: int = 20
         last_mod_start = f"{year}-01-01T00:00:00.000"
         last_mod_end = f"{year}-12-31T23:59:59.999"
 
-        params = {
-            "key": api_key,
-            "cpeName": cpe_query,
-            "lastModStartDate": last_mod_start,
-            "lastModEndDate": last_mod_end,
-            "resultsPerPage": 2000,
-        }
-
-        # Build query string
-        query_str = "&".join(f"{k}={urllib.request.quote(str(v))}" for k, v in params.items())
-        url = f"{CVE_API_BASE}?{query_str}"
+        req = build_cve_request(api_key, cpe_query, last_mod_start, last_mod_end)
 
         print(f"  Fetching CVEs for {year}...")
 
         try:
-            req = urllib.request.Request(url)
-            req.add_header("User-Agent", "llm-benchmark-runner/1.0")
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode())
 
