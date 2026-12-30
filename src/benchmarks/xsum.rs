@@ -1,3 +1,6 @@
+use super::cnn_dailymail::compute_rouge_scores;
+#[cfg(test)]
+use super::cnn_dailymail::ngrams;
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
 use crate::download::download_parquet_records;
@@ -11,11 +14,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
 
-/// XSum benchmark with ROUGE-based faithfulness proxy.
+/// `XSum` benchmark with ROUGE-based faithfulness proxy.
 ///
-/// NOTE: The XSum Faithfulness dataset (EdinburghNLP/xsum_faithfulness) provides human-annotated
+/// NOTE: The `XSum` Faithfulness dataset (`EdinburghNLP/xsum_faithfulness`) provides human-annotated
 /// hallucination spans with 3 human judgements per summary. Since accessing it requires a
-/// HuggingFace token and is currently gated, we use ROUGE overlap with the human-written
+/// `HuggingFace` token and is currently gated, we use ROUGE overlap with the human-written
 /// reference summary as a proxy for faithfulness. A summary that closely matches the faithful
 /// reference is likely faithful. The diagnostic message clarifies this approach.
 pub struct XSumBenchmark {
@@ -84,7 +87,7 @@ fn load_xsum_dataset() -> Result<Vec<XSumItem>> {
 }
 
 impl Benchmark for XSumBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "xsum"
     }
 
@@ -101,12 +104,18 @@ impl Benchmark for XSumBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -117,7 +126,10 @@ impl Benchmark for XSumBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_xsum_dataset()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -131,13 +143,16 @@ impl Benchmark for XSumBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -159,7 +174,7 @@ impl Benchmark for XSumBenchmark {
         let (r1, r2, r_l) = compute_rouge_scores(reference, prediction);
 
         Ok(Some(
-            TaskResult::new(format!("task-{}", idx), false, r1, vec![]).with_metadata(Some(
+            TaskResult::new(format!("task-{idx}"), false, r1, vec![]).with_metadata(Some(
                 serde_json::json!({
                     "rouge1": r1,
                     "rouge2": r2,
@@ -182,7 +197,10 @@ impl Benchmark for XSumBenchmark {
         }
 
         // ROUGE scores are custom — compute from per-task metadata
-        let total = raw.get("total_tasks").and_then(|v| v.as_i64()).unwrap_or(0);
+        let total = raw
+            .get("total_tasks")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
         let (rouge1_total, rouge2_total, rouge_l_total) = {
             let mut r1 = 0.0;
             let mut r2 = 0.0;
@@ -192,15 +210,15 @@ impl Benchmark for XSumBenchmark {
                     if let Some(metadata) = t.get("metadata").and_then(|v| v.as_object()) {
                         r1 += metadata
                             .get("rouge1")
-                            .and_then(|v| v.as_f64())
+                            .and_then(serde_json::Value::as_f64)
                             .unwrap_or(0.0);
                         r2 += metadata
                             .get("rouge2")
-                            .and_then(|v| v.as_f64())
+                            .and_then(serde_json::Value::as_f64)
                             .unwrap_or(0.0);
                         rl += metadata
                             .get("rouge_l")
-                            .and_then(|v| v.as_f64())
+                            .and_then(serde_json::Value::as_f64)
                             .unwrap_or(0.0);
                     }
                 }
@@ -257,89 +275,6 @@ impl Benchmark for XSumBenchmark {
             raw: raw.clone(),
         })
     }
-}
-
-fn compute_rouge_scores(reference: &str, prediction: &str) -> (f64, f64, f64) {
-    let ref_lower = reference.to_lowercase();
-    let pred_lower = prediction.to_lowercase();
-    let ref_tokens: Vec<&str> = ref_lower.split_whitespace().collect();
-    let pred_tokens: Vec<&str> = pred_lower.split_whitespace().collect();
-
-    // ROUGE-1 (unigram)
-    let r1 = compute_rouge_n(&ref_tokens, &pred_tokens, 1);
-    // ROUGE-2 (bigram)
-    let r2 = compute_rouge_n(&ref_tokens, &pred_tokens, 2);
-    // ROUGE-L (longest common subsequence)
-    let r_l = compute_rouge_l(&ref_tokens, &pred_tokens);
-
-    (r1, r2, r_l)
-}
-
-fn compute_rouge_n(reference: &[&str], prediction: &[&str], n: usize) -> f64 {
-    if reference.is_empty() || prediction.is_empty() {
-        return 0.0;
-    }
-
-    let ref_ngrams = ngrams(reference, n);
-    let pred_ngrams = ngrams(prediction, n);
-
-    let common: usize = ref_ngrams
-        .iter()
-        .map(|ngram| {
-            let mut count = 0;
-            for pred_ngram in &pred_ngrams {
-                if ngram == pred_ngram {
-                    count += 1;
-                }
-            }
-            count
-        })
-        .sum();
-
-    let precision = common as f64 / pred_ngrams.len() as f64;
-    let recall = common as f64 / ref_ngrams.len() as f64;
-
-    if precision + recall == 0.0 {
-        0.0
-    } else {
-        2.0 * precision * recall / (precision + recall)
-    }
-}
-
-fn ngrams<'a>(tokens: &'a [&'a str], n: usize) -> Vec<Vec<&'a str>> {
-    if tokens.len() < n {
-        return vec![tokens.to_vec()];
-    }
-    tokens.windows(n).map(|w| w.to_vec()).collect()
-}
-
-fn compute_rouge_l(reference: &[&str], prediction: &[&str]) -> f64 {
-    let lcs_len = longest_common_subsequence_len(reference, prediction);
-    let precision = lcs_len as f64 / prediction.len() as f64;
-    let recall = lcs_len as f64 / reference.len() as f64;
-
-    if precision + recall == 0.0 {
-        0.0
-    } else {
-        2.0 * precision * recall / (precision + recall)
-    }
-}
-
-fn longest_common_subsequence_len(a: &[&str], b: &[&str]) -> usize {
-    let m = a.len();
-    let n = b.len();
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-
-    for i in 1..=m {
-        for j in 1..=n {
-            if a[i - 1] == b[j - 1] {
-                dp[i][j] = dp[i - 1][j - 1] + 1;
-            } else {
-                dp[i][j] = dp[i - 1][j].max(dp[i][j - 1]);
-            }
-        }
-    }
-    dp[m][n]
 }
 
 #[cfg(test)]

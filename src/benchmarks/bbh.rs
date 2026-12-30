@@ -3,7 +3,7 @@ use crate::config::Model;
 use crate::download::download_parquet_records;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use std::fs;
@@ -125,7 +125,7 @@ fn task_instruction(task_name: &str) -> &'static str {
     }
 }
 
-/// Convert BbhInstance objects into BbhTask objects for a given task name.
+/// Convert `BbhInstance` objects into `BbhTask` objects for a given task name.
 fn instances_to_tasks(instances: Vec<BbhInstance>, task_name: &str) -> Vec<BbhTask> {
     instances
         .into_iter()
@@ -146,57 +146,109 @@ fn instances_to_tasks(instances: Vec<BbhInstance>, task_name: &str) -> Vec<BbhTa
         .collect()
 }
 
-fn load_bbh_tasks(selected_tasks: &[&str]) -> Vec<BbhTask> {
+fn load_bbh_tasks(selected_tasks: &[&str]) -> Result<Vec<BbhTask>> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
         .join("llm-benchmark-runner")
         .join("bbh");
+    load_bbh_tasks_with(selected_tasks, &cache_dir, |task_name| {
+        download_bbh_instances(task_name)
+    })
+}
 
-    fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
+fn download_bbh_instances(task_name: &str) -> Result<Vec<BbhInstance>> {
+    // BBH on HuggingFace is hosted as per-task parquet shards.
+    let url = crate::datasets::BBH_URL_TEMPLATE.replace("{0}", task_name);
+    let rows = download_parquet_records(&url, 2, 120, "llm-benchmark-runner")?;
+    let instances = rows
+        .iter()
+        .map(|row| {
+            Ok(BbhInstance {
+                input: row
+                    .get("input")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("BBH row for {task_name} has no input"))?
+                    .to_string(),
+                target: row
+                    .get("target")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("BBH row for {task_name} has no target"))?
+                    .to_string(),
+                few_shot_examples: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if instances.is_empty() {
+        anyhow::bail!("BBH task {task_name} downloaded no instances");
+    }
+    Ok(instances)
+}
 
+fn load_bbh_tasks_with<F>(
+    selected_tasks: &[&str],
+    cache_dir: &std::path::Path,
+    mut fetch: F,
+) -> Result<Vec<BbhTask>>
+where
+    F: FnMut(&str) -> Result<Vec<BbhInstance>>,
+{
+    if selected_tasks.is_empty() {
+        anyhow::bail!("BBH requires at least one task");
+    }
+    fs::create_dir_all(cache_dir)?;
     let mut all_tasks = Vec::new();
 
     for task_name in selected_tasks {
-        let task_file = cache_dir.join(format!("{}.json", task_name));
-
-        let instances: Vec<BbhInstance> = if task_file.exists() {
-            let content = fs::read_to_string(&task_file).expect("Failed to read cached BBH task");
-            serde_json::from_str(&content).expect("Failed to parse BBH task")
+        let task_file = cache_dir.join(format!("{task_name}.json"));
+        let cached = if task_file.exists() {
+            let cached_result: Result<Vec<BbhInstance>> = fs::read_to_string(&task_file)
+                .context("read BBH cache")
+                .and_then(|content| serde_json::from_str(&content).context("parse BBH cache"));
+            match cached_result {
+                Ok(instances) if !instances.is_empty() => Some(instances),
+                Ok(_) => {
+                    eprintln!("  Warning: BBH cache for {task_name} is empty; downloading again");
+                    None
+                }
+                Err(error) => {
+                    eprintln!(
+                        "  Warning: BBH cache for {task_name} is invalid, downloading again ({error:#})"
+                    );
+                    None
+                }
+            }
         } else {
-            // BBH on HuggingFace is hosted as per-task parquet shards.
-            let url = crate::datasets::BBH_URL_TEMPLATE.replace("{0}", task_name);
-            let rows = download_parquet_records(&url, 2, 120, "llm-benchmark-runner")
-                .unwrap_or_else(|e| {
-                    eprintln!("  Failed to download BBH task {}: {}", task_name, e);
-                    Vec::new()
-                });
-            let inst: Vec<BbhInstance> = rows
-                .iter()
-                .map(|r| BbhInstance {
-                    input: r
-                        .get("input")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    target: r
-                        .get("target")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    few_shot_examples: None,
-                })
-                .collect();
-            fs::write(
-                &task_file,
-                serde_json::to_vec(&inst).expect("Failed to save BBH task"),
-            )
-            .expect("Failed to save BBH task");
-            inst
+            None
+        };
+
+        let instances = if let Some(instances) = cached {
+            instances
+        } else {
+            let instances =
+                fetch(task_name).with_context(|| format!("failed to load BBH task {task_name}"))?;
+            if instances.is_empty() {
+                anyhow::bail!("BBH task {task_name} returned no instances");
+            }
+            let bytes = serde_json::to_vec(&instances)?;
+            let tmp = task_file.with_extension(format!("json.tmp.{}", std::process::id()));
+            let write_result = (|| -> Result<()> {
+                fs::write(&tmp, bytes)?;
+                fs::rename(&tmp, &task_file)?;
+                Ok(())
+            })();
+            if write_result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            write_result?;
+            instances
         };
         all_tasks.extend(instances_to_tasks(instances, task_name));
     }
 
-    all_tasks
+    if all_tasks.is_empty() {
+        anyhow::bail!("BBH selected tasks produced no instances");
+    }
+    Ok(all_tasks)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -214,7 +266,7 @@ struct BbhRawExample {
 }
 
 impl Benchmark for BbhBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "bbh"
     }
 
@@ -228,24 +280,35 @@ impl Benchmark for BbhBenchmark {
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         // Default to logic/contradiction tasks; can be overridden
-        let selected_tasks =
-            if let Some(tasks_val) = config.get("tasks").and_then(|v| v.as_sequence()) {
-                tasks_val
-                    .iter()
-                    .filter_map(|t| t.as_str())
-                    .collect::<Vec<&str>>()
-            } else {
-                // Default: use first 8 tasks from BBH_TASKS
-                BBH_TASKS[..8].to_vec()
-            };
+        let selected_tasks: Vec<&str> = if let Some(tasks_val) = config.get("tasks") {
+            let tasks_val = tasks_val
+                .as_sequence()
+                .ok_or_else(|| anyhow::anyhow!("BBH tasks must be a sequence"))?;
+            if tasks_val.is_empty() {
+                anyhow::bail!("BBH tasks must contain at least one task");
+            }
+            tasks_val
+                .iter()
+                .map(|task| {
+                    task.as_str()
+                        .ok_or_else(|| anyhow::anyhow!("BBH task entries must be strings"))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            // Default: use first 8 tasks from BBH_TASKS.
+            BBH_TASKS[..8].to_vec()
+        };
 
-        let tasks = load_bbh_tasks(&selected_tasks);
+        let tasks = load_bbh_tasks(&selected_tasks)?;
         println!(
             "  BBH: {} tasks from {} task types loaded",
             tasks.len(),
             selected_tasks.len()
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.tasks = tasks;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -257,12 +320,18 @@ impl Benchmark for BbhBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.tasks.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.tasks.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -278,13 +347,16 @@ impl Benchmark for BbhBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (task, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.tasks.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -310,7 +382,7 @@ impl Benchmark for BbhBenchmark {
             if examples_str.is_empty() {
                 String::new()
             } else {
-                format!("Examples:\n\n{}", examples_str)
+                format!("Examples:\n\n{examples_str}")
             },
             task.input_text
         );
@@ -329,7 +401,7 @@ impl Benchmark for BbhBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![task.task_name.clone()],
@@ -356,6 +428,51 @@ impl Benchmark for BbhBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn instance(input: &str) -> BbhInstance {
+        BbhInstance {
+            input: input.to_string(),
+            target: "answer".to_string(),
+            few_shot_examples: None,
+        }
+    }
+
+    #[test]
+    fn failed_download_is_not_cached_and_is_retried() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut attempts = 0;
+        let result = load_bbh_tasks_with(&["task"], tmp.path(), |_| {
+            attempts += 1;
+            Err(anyhow::anyhow!("download failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        assert!(!tmp.path().join("task.json").exists());
+
+        let tasks =
+            load_bbh_tasks_with(&["task"], tmp.path(), |_| Ok(vec![instance("question")])).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(tmp.path().join("task.json").exists());
+    }
+
+    #[test]
+    fn empty_cache_is_redownloaded_and_partial_selection_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("task.json"), b"[]").unwrap();
+        let tasks =
+            load_bbh_tasks_with(&["task"], tmp.path(), |_| Ok(vec![instance("fresh")])).unwrap();
+        assert_eq!(tasks[0].input_text, "fresh");
+
+        let result = load_bbh_tasks_with(&["good", "bad"], tmp.path(), |name| {
+            if name == "bad" {
+                Err(anyhow::anyhow!("bad shard"))
+            } else {
+                Ok(vec![instance("good")])
+            }
+        });
+        assert!(result.is_err());
+        assert!(!tmp.path().join("bad.json").exists());
+    }
 
     #[test]
     fn test_task_instruction_known() {

@@ -3,7 +3,7 @@
 //! Binary classification: given a Linux kernel git commit (message + diff),
 //! predict whether it introduced a bug/vulnerability that was later fixed.
 //!
-//! Dataset: pebblebed/kernel-vuln-dataset-full from HuggingFace
+//! Dataset: pebblebed/kernel-vuln-dataset-full from `HuggingFace`
 //! <https://huggingface.co/datasets/pebblebed/kernel-vuln-dataset-full>
 //!
 //! - 1.43M kernel commits with Fixes: tag mining labels
@@ -15,7 +15,7 @@
 
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
-use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult, truncate};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreUnit, TaskResult, truncate};
 use crate::token_tracker::TokenTracker;
 use anyhow::{Context, Result};
 use arrow::array::Array;
@@ -45,7 +45,7 @@ struct LksConfig {
     /// Max lines to include from the diff in the prompt (default: 200)
     #[serde(default = "default_diff_max_lines")]
     diff_max_lines: usize,
-    /// Number of positive (label=1) samples to include (default: half of num_samples)
+    /// Number of positive (label=1) samples to include (default: half of `num_samples`)
     #[serde(default)]
     num_positive: Option<usize>,
     /// Number of negative (label=0) samples to include (default: remainder)
@@ -133,11 +133,19 @@ impl Default for LinuxKernelSecurityBenchmark {
 // Dataset download & Parquet reading
 // ---------------------------------------------------------------------------
 
-/// Download the test split parquet file from HuggingFace.
+/// Download the test split parquet file from `HuggingFace`.
 fn download_test_split(cache_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(cache_dir)?;
     let parquet_path = cache_dir.join("test.parquet");
     if parquet_path.exists() {
-        return Ok(parquet_path);
+        match read_parquet_commits(&parquet_path) {
+            Ok(commits) if !commits.is_empty() => return Ok(parquet_path),
+            Ok(_) => eprintln!("  Warning: cached kernel parquet is empty; downloading again"),
+            Err(error) => eprintln!(
+                "  Warning: cached kernel parquet is invalid, downloading again ({error:#})"
+            ),
+        }
+        let _ = fs::remove_file(&parquet_path);
     }
 
     let url = crate::datasets::LINUX_KERNEL_SECURITY.url;
@@ -149,16 +157,28 @@ fn download_test_split(cache_dir: &Path) -> Result<PathBuf> {
         .context("HuggingFace returned an error")?;
 
     let bytes = resp.bytes().context("failed to read response body")?;
-
-    fs::write(&parquet_path, &bytes).context("failed to write parquet file to cache")?;
+    let tmp_path = cache_dir.join(format!("test.parquet.tmp.{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        fs::write(&tmp_path, &bytes)?;
+        let commits = read_parquet_commits(&tmp_path)?;
+        if commits.is_empty() {
+            anyhow::bail!("downloaded kernel parquet contains no commits");
+        }
+        fs::rename(&tmp_path, &parquet_path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result?;
 
     let size_mb = bytes.len() as f64 / 1_048_576.0;
-    println!("  Downloaded test split ({:.1} MB)", size_mb);
+    println!("  Downloaded test split ({size_mb:.1} MB)");
 
     Ok(parquet_path)
 }
 
-/// Read the parquet file into a vector of KernelCommit structs.
+/// Read the parquet file into a vector of `KernelCommit` structs.
 fn read_parquet_commits(parquet_path: &Path) -> Result<Vec<KernelCommit>> {
     let file = fs::File::open(parquet_path).context("failed to open parquet file")?;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -179,7 +199,7 @@ fn read_parquet_commits(parquet_path: &Path) -> Result<Vec<KernelCommit>> {
     Ok(commits)
 }
 
-/// Extract KernelCommit structs from an Arrow RecordBatch.
+/// Extract `KernelCommit` structs from an Arrow `RecordBatch`.
 fn extract_commits_from_batch(batch: &RecordBatch) -> Result<Vec<KernelCommit>> {
     let num_rows = batch.num_rows();
     let mut commits = Vec::with_capacity(num_rows);
@@ -211,15 +231,26 @@ fn extract_commits_from_batch(batch: &RecordBatch) -> Result<Vec<KernelCommit>> 
     let label_idx = col_index("label")?;
 
     for row in 0..num_rows {
-        let hash = string_from_column(batch.column(hash_idx), row).unwrap_or_default();
+        let hash = string_from_column(batch.column(hash_idx), row)
+            .ok_or_else(|| anyhow::anyhow!("invalid or null hash in kernel commit row {row}"))?;
         let subject = string_from_column(batch.column(subject_idx), row).unwrap_or_default();
         let body = string_from_column(batch.column(body_idx), row).unwrap_or_default();
         let trailers = string_from_column(batch.column(trailers_idx), row).unwrap_or_default();
         let diff_raw = string_from_column(batch.column(diff_idx), row).unwrap_or_default();
-        let insertions = i64_from_column(batch.column(ins_idx), row).unwrap_or(0);
-        let deletions = i64_from_column(batch.column(del_idx), row).unwrap_or(0);
-        let files_changed = i32_from_column(batch.column(files_idx), row).unwrap_or(0);
-        let label = u8_from_column(batch.column(label_idx), row).unwrap_or(0);
+        let insertions = i64_from_column(batch.column(ins_idx), row).ok_or_else(|| {
+            anyhow::anyhow!("invalid or null insertions in kernel commit row {row}")
+        })?;
+        let deletions = i64_from_column(batch.column(del_idx), row).ok_or_else(|| {
+            anyhow::anyhow!("invalid or null deletions in kernel commit row {row}")
+        })?;
+        let files_changed = i32_from_column(batch.column(files_idx), row).ok_or_else(|| {
+            anyhow::anyhow!("invalid or null files_changed in kernel commit row {row}")
+        })?;
+        let label = u8_from_column(batch.column(label_idx), row)
+            .ok_or_else(|| anyhow::anyhow!("invalid or null label in kernel commit row {row}"))?;
+        if label > 1 {
+            anyhow::bail!("invalid kernel commit label {label} in row {row}");
+        }
 
         // Skip merge commits (empty diff) with label=1
         if diff_raw.is_empty() && label == 1 {
@@ -247,37 +278,88 @@ fn extract_commits_from_batch(batch: &RecordBatch) -> Result<Vec<KernelCommit>> 
 }
 
 fn string_from_column(column: &dyn Array, index: usize) -> Option<String> {
-    use arrow::array::StringArray;
-    let arr = column.as_any().downcast_ref::<StringArray>()?;
-    Some(arr.value(index).to_string())
+    use arrow::array::{LargeStringArray, StringArray};
+    if column.is_null(index) {
+        return None;
+    }
+    if let Some(arr) = column.as_any().downcast_ref::<StringArray>() {
+        return Some(arr.value(index).to_string());
+    }
+    if let Some(arr) = column.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(arr.value(index).to_string());
+    }
+    None
 }
 
 fn i64_from_column(column: &dyn Array, index: usize) -> Option<i64> {
-    use arrow::array::Int64Array;
-    let arr = column.as_any().downcast_ref::<Int64Array>()?;
-    Some(arr.value(index))
+    if column.is_null(index) {
+        return None;
+    }
+    macro_rules! convert {
+        ($($array:ty),* $(,)?) => {$(
+            if let Some(arr) = column.as_any().downcast_ref::<$array>() {
+                return i64::try_from(arr.value(index)).ok();
+            }
+        )*};
+    }
+    convert!(
+        arrow::array::Int8Array,
+        arrow::array::Int16Array,
+        arrow::array::Int32Array,
+        arrow::array::Int64Array,
+        arrow::array::UInt8Array,
+        arrow::array::UInt16Array,
+        arrow::array::UInt32Array,
+        arrow::array::UInt64Array,
+    );
+    None
 }
 
 fn i32_from_column(column: &dyn Array, index: usize) -> Option<i32> {
-    use arrow::array::Int32Array;
-    let arr = column.as_any().downcast_ref::<Int32Array>()?;
-    Some(arr.value(index))
+    if column.is_null(index) {
+        return None;
+    }
+    macro_rules! convert {
+        ($($array:ty),* $(,)?) => {$(
+            if let Some(arr) = column.as_any().downcast_ref::<$array>() {
+                return i32::try_from(arr.value(index)).ok();
+            }
+        )*};
+    }
+    convert!(
+        arrow::array::Int8Array,
+        arrow::array::Int16Array,
+        arrow::array::Int32Array,
+        arrow::array::Int64Array,
+        arrow::array::UInt8Array,
+        arrow::array::UInt16Array,
+        arrow::array::UInt32Array,
+        arrow::array::UInt64Array,
+    );
+    None
 }
 
 fn u8_from_column(column: &dyn Array, index: usize) -> Option<u8> {
-    use arrow::array::{Int8Array, Int16Array, Int32Array, Int64Array};
-    if let Some(arr) = column.as_any().downcast_ref::<Int8Array>() {
-        return Some(arr.value(index) as u8);
+    if column.is_null(index) {
+        return None;
     }
-    if let Some(arr) = column.as_any().downcast_ref::<Int16Array>() {
-        return Some(arr.value(index) as u8);
+    macro_rules! convert {
+        ($($array:ty),* $(,)?) => {$(
+            if let Some(arr) = column.as_any().downcast_ref::<$array>() {
+                return u8::try_from(arr.value(index)).ok();
+            }
+        )*};
     }
-    if let Some(arr) = column.as_any().downcast_ref::<Int32Array>() {
-        return Some(arr.value(index) as u8);
-    }
-    if let Some(arr) = column.as_any().downcast_ref::<Int64Array>() {
-        return Some(arr.value(index) as u8);
-    }
+    convert!(
+        arrow::array::Int8Array,
+        arrow::array::Int16Array,
+        arrow::array::Int32Array,
+        arrow::array::Int64Array,
+        arrow::array::UInt8Array,
+        arrow::array::UInt16Array,
+        arrow::array::UInt32Array,
+        arrow::array::UInt64Array,
+    );
     None
 }
 
@@ -412,7 +494,7 @@ Answer with your prediction and brief reasoning:
 PREDICTION: YES or NO
 CONFIDENCE: HIGH / MEDIUM / LOW
 REASONING: <brief explanation>",
-        &commit.hash[..commit.hash.len().min(12)],
+        &commit.hash[..commit.hash.floor_char_boundary(commit.hash.len().min(12))],
         commit.subject,
         commit.insertions,
         commit.deletions,
@@ -439,20 +521,38 @@ fn truncate_diff(diff: &str, max_lines: usize) -> String {
     truncated
 }
 
-fn parse_classification_response(response: &str) -> (bool, String) {
+fn parse_classification_response(response: &str) -> (Option<bool>, String) {
     let upper = response.to_uppercase();
+    let mut prediction_field_seen = false;
+    let mut explicit_prediction = None;
 
-    // Look for PREDICTION line
-    let prediction = if upper.contains("PREDICTION: YES")
-        || upper.contains("PREDICTION: Y ")
-        || upper.contains("PREDICTION:Y")
-    {
-        true
-    } else if upper.contains("PREDICTION: NO")
-        || upper.contains("PREDICTION: N ")
-        || upper.contains("PREDICTION:N")
-    {
-        false
+    // Parse the value of an explicit PREDICTION field. Only YES/Y and NO/N are
+    // recognized; malformed values such as MAYBE or NOT SURE remain invalid.
+    for line in upper.lines() {
+        let Some(start) = line.find("PREDICTION") else {
+            continue;
+        };
+        let after_name = &line[start + "PREDICTION".len()..];
+        let Some(after_colon) = after_name.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        prediction_field_seen = true;
+        let token = after_colon
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches(|c: char| !c.is_ascii_alphabetic());
+        match token {
+            "YES" | "Y" => explicit_prediction = Some(true),
+            "NO" | "N" => explicit_prediction = Some(false),
+            _ => {}
+        }
+    }
+
+    let prediction = if let Some(predicted) = explicit_prediction {
+        Some(predicted)
+    } else if prediction_field_seen {
+        None
     } else {
         // Fallback: look for common patterns
         let lower = response.to_lowercase();
@@ -482,7 +582,14 @@ fn parse_classification_response(response: &str) -> (bool, String) {
 
         let yes_score = yes_signals.iter().filter(|s| lower.contains(**s)).count();
         let no_score = no_signals.iter().filter(|s| lower.contains(**s)).count();
-        yes_score > no_score
+        if yes_score > no_score {
+            Some(true)
+        } else if no_score > yes_score {
+            Some(false)
+        } else {
+            // A tie (including no signals) must not silently become a NO prediction.
+            None
+        }
     };
 
     // Extract reasoning
@@ -500,11 +607,15 @@ fn parse_classification_response(response: &str) -> (bool, String) {
     (prediction, reasoning)
 }
 
+fn is_correct_prediction(predicted: Option<bool>, actual_positive: bool) -> bool {
+    // `None` is an invalid answer and is never correct, including for label 0.
+    predicted == Some(actual_positive)
+}
+
 // ---------------------------------------------------------------------------
 // Metrics computation
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
 fn compute_metrics(results: &[TaskResult]) -> (f64, f64, f64, f64, usize, usize, usize, usize) {
     let mut tp = 0;
     let mut tn = 0;
@@ -514,17 +625,32 @@ fn compute_metrics(results: &[TaskResult]) -> (f64, f64, f64, f64, usize, usize,
     for r in results {
         // Read prediction and ground truth from metadata — NOT from r.passed,
         // because r.passed means "was the answer correct", not "was it predicted positive".
-        let meta = r.metadata.as_ref().expect("metadata required for metrics");
+        let meta = r.metadata.as_ref();
         let predicted_positive = meta
-            .get("predicted_positive")
-            .and_then(|p| p.as_bool())
-            .unwrap_or(false);
+            .and_then(|m| m.get("predicted_positive"))
+            .and_then(serde_json::Value::as_bool);
         let actual_positive = meta
-            .get("actual_label")
-            .and_then(|l| l.as_u64())
+            .and_then(|m| m.get("actual_label"))
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(0)
             == 1;
+        let prediction_valid = meta
+            .and_then(|m| m.get("prediction_valid"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(predicted_positive.is_some());
 
+        if !prediction_valid || predicted_positive.is_none() {
+            // Invalid answers are incorrect. Count them as an error for the actual
+            // class instead of silently treating them as a negative (TN) prediction.
+            if actual_positive {
+                fn_ += 1;
+            } else {
+                fp += 1;
+            }
+            continue;
+        }
+
+        let predicted_positive = predicted_positive.unwrap();
         if predicted_positive && actual_positive {
             tp += 1;
         } else if !predicted_positive && !actual_positive {
@@ -561,12 +687,42 @@ fn compute_metrics(results: &[TaskResult]) -> (f64, f64, f64, f64, usize, usize,
     (accuracy, precision, recall, f1, tp, tn, fp, fn_)
 }
 
+/// Recreate the per-task results needed for metrics from the serialized report.
+/// Only the fields used by classification metrics are needed here; token totals
+/// remain owned by the shared report builder.
+fn task_results_from_report(b: &BenchmarkResult) -> Vec<TaskResult> {
+    let Some(per_task) = b.raw.get("per_task").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    per_task
+        .iter()
+        .map(|task| {
+            let mut result = TaskResult::new(
+                task.get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+                task.get("passed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                task.get("score")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                vec![],
+            );
+            result.metadata = task.get("metadata").cloned();
+            result
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Benchmark trait
 // ---------------------------------------------------------------------------
 
 impl Benchmark for LinuxKernelSecurityBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "linux_kernel_security"
     }
 
@@ -583,8 +739,14 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| state.items.iter().any(|c| c.hash == **id)).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| state.items.iter().any(|c| c.hash == **id))
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -604,7 +766,10 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
 
         let items = load_and_sample_dataset(&cfg)?;
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.config = cfg;
@@ -619,7 +784,10 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (commit, cfg) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
@@ -642,7 +810,10 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
 
         let (predicted, reasoning) = parse_classification_response(&response);
 
-        let correct = predicted == (commit.label == 1);
+        let actual_positive = commit.label == 1;
+        let prediction_valid = predicted.is_some();
+        // Invalid responses are incorrect even when the ground-truth label is negative.
+        let correct = is_correct_prediction(predicted, actual_positive);
         let score = if correct { 1.0 } else { 0.0 };
 
         Ok(Some(
@@ -664,6 +835,7 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
                 "commit_hash": commit.hash,
                 "actual_label": commit.label,
                 "predicted_positive": predicted,
+                "prediction_valid": prediction_valid,
                 "reasoning": truncate(&reasoning, 300),
                 "files_changed": commit.files_changed,
                 "insertions": commit.insertions,
@@ -674,19 +846,122 @@ impl Benchmark for LinuxKernelSecurityBenchmark {
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        crate::shared::build_accuracy_report(b, "Linux Kernel Security", "accuracy", None, None)
+        let has_per_task = b.raw.get("per_task").and_then(|v| v.as_array()).is_some();
+        let aggregate_total = b
+            .raw
+            .get("total_tasks")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let task_results = task_results_from_report(b);
+        let (accuracy, precision, recall, f1, tp, tn, fp, fn_) = compute_metrics(&task_results);
+        let total = tp + tn + fp + fn_;
+
+        let mut report = crate::shared::build_accuracy_report(
+            b,
+            "Linux Kernel Security",
+            "accuracy",
+            None,
+            None,
+        )?;
+
+        // Per-task metadata is the source of truth for classification metrics. Keep
+        // the shared helper's aggregate fallback for legacy reports without per-task data.
+        if has_per_task || aggregate_total == 0 {
+            report.scores.insert(
+                "accuracy".to_string(),
+                Score::float(accuracy * 100.0, ScoreUnit::Percent)
+                    .primary(true)
+                    .higher_is_better(true),
+            );
+            report.scores.insert(
+                "correct".to_string(),
+                Score::integer((tp + tn) as i64, ScoreUnit::Count).higher_is_better(true),
+            );
+            report.scores.insert(
+                "total".to_string(),
+                Score::integer(total as i64, ScoreUnit::Count),
+            );
+        }
+
+        for (name, value) in [("precision", precision), ("recall", recall), ("f1", f1)] {
+            report.scores.insert(
+                name.to_string(),
+                Score::float(value * 100.0, ScoreUnit::Percent).higher_is_better(true),
+            );
+        }
+        for (name, value) in [("tp", tp), ("tn", tn), ("fp", fp), ("fn", fn_)] {
+            report.scores.insert(
+                name.to_string(),
+                Score::integer(value as i64, ScoreUnit::Count),
+            );
+        }
+
+        Ok(report)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::ScoreValue;
+    use arrow::array::{LargeStringArray, UInt8Array, UInt32Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn arrow_extraction_accepts_large_utf8_and_unsigned_columns() {
+        let strings = LargeStringArray::from(vec![
+            Some("abc123"),
+            Some("subject"),
+            Some("body"),
+            Some("trailers"),
+            Some("--- a/x\n+++ b/net/ipv4/tcp.c\n"),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("hash", DataType::LargeUtf8, false),
+                Field::new("subject", DataType::LargeUtf8, false),
+                Field::new("body", DataType::LargeUtf8, false),
+                Field::new("trailers", DataType::LargeUtf8, false),
+                Field::new("diff_raw", DataType::LargeUtf8, false),
+                Field::new("insertions", DataType::UInt64, false),
+                Field::new("deletions", DataType::UInt64, false),
+                Field::new("files_changed", DataType::UInt32, false),
+                Field::new("label", DataType::UInt8, false),
+            ])),
+            vec![
+                Arc::new(strings.slice(0, 1)),
+                Arc::new(LargeStringArray::from(vec![Some("subject")])),
+                Arc::new(LargeStringArray::from(vec![Some("body")])),
+                Arc::new(LargeStringArray::from(vec![Some("trailers")])),
+                Arc::new(LargeStringArray::from(vec![Some(
+                    "--- a/x\n+++ b/net/ipv4/tcp.c\n",
+                )])),
+                Arc::new(UInt64Array::from(vec![10])),
+                Arc::new(UInt64Array::from(vec![2])),
+                Arc::new(UInt32Array::from(vec![1])),
+                Arc::new(UInt8Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        let commits = extract_commits_from_batch(&batch).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].hash, "abc123");
+        assert_eq!(commits[0].insertions, 10);
+        assert_eq!(commits[0].deletions, 2);
+        assert_eq!(commits[0].files_changed, 1);
+        assert_eq!(commits[0].label, 1);
+        assert_eq!(commits[0].subsystem, "net/ipv4");
+
+        let null_label = UInt8Array::from(vec![None::<u8>]);
+        assert!(u8_from_column(&null_label, 0).is_none());
+    }
 
     #[test]
     fn parse_classification_response_yes() {
         let response = "This commit looks vulnerable.\nPREDICTION: YES\nCONFIDENCE: HIGH\nREASONING: Missing bounds check";
         let (predicted, reasoning) = parse_classification_response(response);
-        assert!(predicted);
+        assert_eq!(predicted, Some(true));
         assert!(reasoning.contains("bounds check"));
     }
 
@@ -694,7 +969,7 @@ mod tests {
     fn parse_classification_response_no() {
         let response = "This is a clean commit with no issues.\nPREDICTION: NO\nCONFIDENCE: HIGH\nREASONING: Normal feature addition";
         let (predicted, reasoning) = parse_classification_response(response);
-        assert!(!predicted);
+        assert_eq!(predicted, Some(false));
         assert!(reasoning.contains("feature"));
     }
 
@@ -702,14 +977,32 @@ mod tests {
     fn parse_classification_response_fallback_yes() {
         let response = "This commit introduced a vulnerability in the kernel.";
         let (predicted, _) = parse_classification_response(response);
-        assert!(predicted);
+        assert_eq!(predicted, Some(true));
     }
 
     #[test]
     fn parse_classification_response_fallback_no() {
         let response = "No vulnerability was introduced. This is a clean commit.";
         let (predicted, _) = parse_classification_response(response);
-        assert!(!predicted);
+        assert_eq!(predicted, Some(false));
+    }
+
+    #[test]
+    fn parse_classification_response_unrecognized_is_invalid() {
+        for response in [
+            "PREDICTION: MAYBE\nThe commit is ambiguous and requires more context.",
+            "PREDICTION: NOT SURE\nThe commit is ambiguous.",
+            "The diff requires more context.",
+        ] {
+            let (predicted, _) = parse_classification_response(response);
+            assert_eq!(predicted, None, "response: {response}");
+        }
+    }
+
+    #[test]
+    fn invalid_prediction_is_incorrect_for_negative_commit() {
+        assert!(!is_correct_prediction(None, false));
+        assert!(is_correct_prediction(Some(false), false));
     }
 
     #[test]
@@ -806,6 +1099,101 @@ mod tests {
         assert!((rec - 0.6).abs() < 0.01);
     }
 
+    fn classification_task(id: &str, actual_label: u8, predicted: Option<bool>) -> TaskResult {
+        let actual_positive = actual_label == 1;
+        let prediction_valid = predicted.is_some();
+        let passed = is_correct_prediction(predicted, actual_positive);
+        TaskResult::new(id, passed, if passed { 1.0 } else { 0.0 }, vec![]).with_metadata(Some(
+            serde_json::json!({
+                "actual_label": actual_label,
+                "predicted_positive": predicted,
+                "prediction_valid": prediction_valid,
+            }),
+        ))
+    }
+
+    fn float_score(report: &BenchmarkResult, name: &str) -> f64 {
+        let score = report
+            .scores
+            .get(name)
+            .unwrap_or_else(|| panic!("missing score: {name}"));
+        match &score.value {
+            ScoreValue::Float(value) => *value,
+            other => panic!("expected float score for {name}, got {other:?}"),
+        }
+    }
+
+    fn integer_score(report: &BenchmarkResult, name: &str) -> i64 {
+        let score = report
+            .scores
+            .get(name)
+            .unwrap_or_else(|| panic!("missing score: {name}"));
+        match &score.value {
+            ScoreValue::Integer(value) => *value,
+            other => panic!("expected integer score for {name}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn to_report_result_emits_known_confusion_counts_and_metrics() {
+        // TP=3, TN=2, FP=2, FN=1: accuracy=5/8, precision=3/5,
+        // recall=3/4, and F1=2*(3/5)*(3/4)/(3/5+3/4).
+        let tasks = vec![
+            classification_task("tp1", 1, Some(true)),
+            classification_task("tp2", 1, Some(true)),
+            classification_task("tp3", 1, Some(true)),
+            classification_task("tn1", 0, Some(false)),
+            classification_task("tn2", 0, Some(false)),
+            classification_task("fp1", 0, Some(true)),
+            classification_task("fp2", 0, Some(true)),
+            classification_task("fn1", 1, Some(false)),
+        ];
+        let input = BenchmarkResult::from_task_results(tasks);
+        let report = LinuxKernelSecurityBenchmark::default()
+            .to_report_result(&input)
+            .unwrap();
+
+        assert_eq!(integer_score(&report, "tp"), 3);
+        assert_eq!(integer_score(&report, "tn"), 2);
+        assert_eq!(integer_score(&report, "fp"), 2);
+        assert_eq!(integer_score(&report, "fn"), 1);
+        assert_eq!(integer_score(&report, "total"), 8);
+        assert_eq!(integer_score(&report, "correct"), 5);
+        assert!((float_score(&report, "accuracy") - 62.5).abs() < 1e-6);
+        assert!((float_score(&report, "precision") - 60.0).abs() < 1e-6);
+        assert!((float_score(&report, "recall") - 75.0).abs() < 1e-6);
+        let expected_f1 = 2.0 * 60.0 * 75.0 / (60.0 + 75.0);
+        assert!((float_score(&report, "f1") - expected_f1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn to_report_result_empty_input_emits_zero_metrics_and_counts() {
+        let input = BenchmarkResult::from_task_results(Vec::new());
+        let report = LinuxKernelSecurityBenchmark::default()
+            .to_report_result(&input)
+            .unwrap();
+
+        for name in ["accuracy", "precision", "recall", "f1"] {
+            assert_eq!(float_score(&report, name), 0.0, "score: {name}");
+        }
+        for name in ["tp", "tn", "fp", "fn", "total", "correct"] {
+            assert_eq!(integer_score(&report, name), 0, "score: {name}");
+        }
+    }
+
+    #[test]
+    fn invalid_negative_prediction_is_not_a_true_negative() {
+        let input =
+            BenchmarkResult::from_task_results(vec![classification_task("invalid", 0, None)]);
+        let report = LinuxKernelSecurityBenchmark::default()
+            .to_report_result(&input)
+            .unwrap();
+
+        assert_eq!(float_score(&report, "accuracy"), 0.0);
+        assert_eq!(integer_score(&report, "fp"), 1);
+        assert_eq!(integer_score(&report, "tn"), 0);
+    }
+
     #[test]
     fn test_extract_subsystem_from_diff() {
         let diff = "--- a/net/ipv4/tcp.c\n+++ b/net/ipv4/tcp.c\n@@ -1,2 +1,2 @@";
@@ -821,7 +1209,7 @@ mod tests {
     #[test]
     fn test_truncate_diff_respects_limit() {
         let diff = (0..100)
-            .map(|i| format!("line {}", i))
+            .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
         let truncated = truncate_diff(&diff, 10);
@@ -864,18 +1252,20 @@ mod tests {
         fn load_completed_ids_matches_by_hash() {
             let bench = LinuxKernelSecurityBenchmark::default();
             {
-                let mut s = bench.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = bench
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.items = vec![
                     make_commit("abc123"),
                     make_commit("def456"),
                     make_commit("ghi789"),
                 ];
             }
-            let ids: std::collections::HashSet<String> =
-                ["abc123", "def456", "nope"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
+            let ids: std::collections::HashSet<String> = ["abc123", "def456", "nope"]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect();
             assert_eq!(bench.load_completed_ids(&ids), 2);
         }
 
@@ -883,11 +1273,16 @@ mod tests {
         fn execute_one_returns_none_when_all_completed() {
             let bench = LinuxKernelSecurityBenchmark::default();
             {
-                let mut s = bench.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = bench
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.items = vec![make_commit("abc"), make_commit("def")];
             }
-            let ids: std::collections::HashSet<String> =
-                ["abc", "def"].iter().map(|s| s.to_string()).collect();
+            let ids: std::collections::HashSet<String> = ["abc", "def"]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect();
             bench.load_completed_ids(&ids);
             let client = Client::new("http://127.0.0.1:1").unwrap();
             let mut tracker = TokenTracker::new(client);
@@ -900,10 +1295,12 @@ mod tests {
                 set_params: None,
                 rate_limit_ms: None,
             };
-            assert!(bench
-                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
-                .unwrap()
-                .is_none());
+            assert!(
+                bench
+                    .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 }

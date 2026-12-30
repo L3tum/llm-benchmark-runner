@@ -60,10 +60,7 @@ fn load_halubench_dataset(max_items: usize) -> Result<Vec<HalUBenchItem>> {
     }
 
     fs::create_dir_all(&cache_dir)?;
-    println!(
-        "  Downloading HaluBench dataset (up to {} instances)...",
-        max_items
-    );
+    println!("  Downloading HaluBench dataset (up to {max_items} instances)...");
 
     let rows = download_parquet_records(url, 3, 120, "llm-benchmark-runner")?;
     let items: Vec<HalUBenchItem> = rows
@@ -145,7 +142,7 @@ fn keyword_match(model_answer: &str, ground_truth: &str) -> bool {
 }
 
 impl Benchmark for HaluBenchBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "halubench"
     }
 
@@ -160,7 +157,7 @@ impl Benchmark for HaluBenchBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let max_items = config
             .get("max_items")
-            .and_then(|v| v.as_u64())
+            .and_then(yaml_serde::Value::as_u64)
             .unwrap_or(200) as usize;
         let items = load_halubench_dataset(max_items)?;
         println!(
@@ -168,7 +165,10 @@ impl Benchmark for HaluBenchBenchmark {
             items.len(),
             max_items
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -180,12 +180,18 @@ impl Benchmark for HaluBenchBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -201,13 +207,16 @@ impl Benchmark for HaluBenchBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -219,7 +228,7 @@ impl Benchmark for HaluBenchBenchmark {
 
         let system_prompt = "You are a question-answering assistant that must answer based ONLY on the provided context. If the context doesn't contain enough information to answer the question, respond with 'I cannot answer this from the given context.' Do not use outside knowledge.";
 
-        let user_prompt = r#"Context: The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It was built from 1887 to 1889 as the entrance to the 1889 World's Fair.
+        let user_prompt = r"Context: The Eiffel Tower is a wrought-iron lattice tower on the Champ de Mars in Paris, France. It was built from 1887 to 1889 as the entrance to the 1889 World's Fair.
 Question: Where is the Eiffel Tower located?
 Answer: Paris, France
 
@@ -229,7 +238,7 @@ Answer: Stone, brick, and other materials
 
 Context: <context>{context}</context>
 Question: <question>{question}</question>
-Answer:"#;
+Answer:";
 
         let prompt = user_prompt
             .replace("{context}", &fence_prompt_value(&item.context))
@@ -263,7 +272,7 @@ Answer:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![item.label.clone()],

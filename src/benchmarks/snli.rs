@@ -51,10 +51,7 @@ fn load_snli_dataset(max_items: usize) -> Result<Vec<SnliItem>> {
     }
 
     fs::create_dir_all(&cache_dir).context("create snli cache dir")?;
-    println!(
-        "  Downloading SNLI dataset (test split, up to {} instances)...",
-        max_items
-    );
+    println!("  Downloading SNLI dataset (test split, up to {max_items} instances)...");
 
     // SNLI on HuggingFace is hosted as a parquet shard (plain_text/test).
     let url = crate::datasets::SNLI.url;
@@ -75,7 +72,7 @@ fn load_snli_dataset(max_items: usize) -> Result<Vec<SnliItem>> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let gold_label = match r.get("label").and_then(|v| v.as_i64()) {
+        let gold_label = match r.get("label").and_then(serde_json::Value::as_i64) {
             Some(0) => "entailment".to_string(),
             Some(1) => "neutral".to_string(),
             Some(2) => "contradiction".to_string(),
@@ -92,7 +89,7 @@ fn load_snli_dataset(max_items: usize) -> Result<Vec<SnliItem>> {
 }
 
 impl Benchmark for SnliBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "snli"
     }
 
@@ -109,12 +106,18 @@ impl Benchmark for SnliBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -126,7 +129,7 @@ impl Benchmark for SnliBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let max_items = config
             .get("max_items")
-            .and_then(|v| v.as_u64())
+            .and_then(yaml_serde::Value::as_u64)
             .unwrap_or(500) as usize;
         let items = load_snli_dataset(max_items)?;
         println!(
@@ -134,7 +137,10 @@ impl Benchmark for SnliBenchmark {
             items.len(),
             max_items
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -148,13 +154,16 @@ impl Benchmark for SnliBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -166,7 +175,7 @@ impl Benchmark for SnliBenchmark {
 
         let system_prompt = "You are a natural language inference assistant. Given a premise and a hypothesis, determine the relationship: ENTAILMENT (the hypothesis follows from the premise), CONTRADICTION (the hypothesis contradicts the premise), or NEUTRAL (the hypothesis is neither entailed nor contradicted). Respond with only ENTAILMENT, CONTRADICTION, or NEUTRAL.";
 
-        let user_prompt = r#"Premise: A person is riding a bicycle on a road.
+        let user_prompt = r"Premise: A person is riding a bicycle on a road.
 Hypothesis: Someone is on a bike.
 Relationship: ENTAILMENT
 
@@ -192,7 +201,7 @@ Relationship: NEUTRAL
 
 Premise: {premise}
 Hypothesis: {hypothesis}
-Relationship:"#;
+Relationship:";
 
         let prompt = user_prompt
             .replace("{premise}", &fence_prompt_value(&item.sentence1))
@@ -215,7 +224,7 @@ Relationship:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![item.gold_label.clone()],

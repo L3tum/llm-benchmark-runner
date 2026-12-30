@@ -1,8 +1,12 @@
 use super::categories::get_category_order;
 use super::generator::{ReportContext, ReportGenerator};
-use super::model::*;
+#[cfg(test)]
+use super::model::{BenchmarkCategory, BenchmarkResult, ReportInput};
+use super::model::{
+    MetricSchema, ReportTable, Score, TestReportData, project_aggregate_score_table,
+    project_aggregate_tables, project_model_breakdown_tables,
+};
 use anyhow::Result;
-use std::collections::BTreeMap;
 
 pub struct MarkdownReportGenerator;
 
@@ -37,7 +41,7 @@ impl ReportGenerator for MarkdownReportGenerator {
             }
             md.push_str(&format!("## {}\n", cat.display()));
             for test_data in tests_in_cat {
-                render_test_md(&mut md, test_data);
+                render_test_md(&mut md, test_data)?;
             }
         }
 
@@ -45,7 +49,7 @@ impl ReportGenerator for MarkdownReportGenerator {
         if !input.summary.is_empty() {
             md.push_str("\n## Summary\n\n");
             for line in &input.summary {
-                md.push_str(&format!("- {}\n", line));
+                md.push_str(&format!("- {line}\n"));
             }
         }
 
@@ -53,108 +57,131 @@ impl ReportGenerator for MarkdownReportGenerator {
     }
 }
 
-fn render_test_md(md: &mut String, test_data: &TestReportData) {
-    md.push_str(&format!("\n### {}\n\n", test_data.display_name));
+fn md_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace('\n', " ")
+}
 
-    // Generic scores table
-    let _models: Vec<String> = test_data.model_results.keys().cloned().collect();
-    let primary_scores: Vec<String> = test_data
-        .model_results
-        .values()
-        .filter_map(|br| {
-            br.scores
-                .values()
-                .find(|s| s.primary)
-                .map(|s| s.display_value())
-        })
-        .collect();
-
-    if primary_scores.is_empty() {
+fn render_model_scores_md(md: &mut String, schema: &MetricSchema, test_data: &TestReportData) {
+    let metric_columns: Vec<&str> = schema.metric_names().collect();
+    if metric_columns.is_empty() {
         md.push_str("**Score:** N/A\n\n");
-    } else {
-        // Header row
-        md.push_str("| Model | Score |\n");
-        md.push_str("| --- | --- |\n");
-        md.push('\n');
-
-        // Per-model row
-        for (model, br) in &test_data.model_results {
-            let score = br
-                .scores
-                .values()
-                .find(|s| s.primary)
-                .map(|s| s.display_value())
-                .unwrap_or_else(|| "–".into());
-            md.push_str(&format!("| {} | {} |\n", model, score));
-        }
+        return;
+    }
+    if schema.primary_metric().is_none() {
+        md.push_str("**Score:** N/A\n\n");
     }
 
-    // Token usage if available
-    let token_metrics = br_token_metrics(&test_data.model_results);
-    if !token_metrics.is_empty() {
+    md.push_str("| Model | ");
+    md.push_str(
+        &metric_columns
+            .iter()
+            .map(|name| md_cell(name))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    md.push_str(" |\n");
+    md.push_str(&format!(
+        "| {} |\n",
+        vec!["---"; metric_columns.len() + 1].join(" | ")
+    ));
+
+    for (model, result) in &test_data.model_results {
+        md.push_str(&format!("| {} |", md_cell(model)));
+        for metric in &metric_columns {
+            let value = result
+                .scores
+                .get(*metric)
+                .map_or_else(|| "–".to_string(), Score::display_value);
+            md.push_str(&format!(" {} |", md_cell(&value)));
+        }
+        md.push('\n');
+    }
+    md.push('\n');
+}
+
+fn render_report_table_md(md: &mut String, table: &ReportTable) {
+    md.push_str(&format!(
+        "\n**{}{}**\n\n",
+        table.title,
+        if table.show_model { "" } else { " (aggregate)" }
+    ));
+    if table.show_model {
+        md.push_str("| Model | Row | ");
+    } else {
+        md.push_str("| Row | ");
+    }
+    md.push_str(
+        &table
+            .metric_columns
+            .iter()
+            .map(|name| md_cell(name))
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    md.push_str(" |\n");
+    let column_count = table.metric_columns.len() + usize::from(table.show_model) + 1;
+    md.push_str(&format!("| {} |\n", vec!["---"; column_count].join(" | ")));
+
+    for row in &table.rows {
+        if table.show_model {
+            md.push_str(&format!("| {} |", md_cell(&row.model)));
+        } else {
+            md.push('|');
+        }
+        md.push_str(&format!(" {} |", md_cell(&row.row_key)));
+        for value in &row.values {
+            md.push_str(&format!(" {} |", md_cell(value)));
+        }
+        md.push('\n');
+    }
+    md.push('\n');
+}
+
+fn render_test_md(md: &mut String, test_data: &TestReportData) -> Result<()> {
+    md.push_str(&format!("\n### {}\n\n", test_data.display_name));
+
+    let schema = MetricSchema::for_model_results(&test_data.model_results)?;
+    render_model_scores_md(md, &schema, test_data);
+
+    let has_token_metrics = test_data.model_results.values().any(|result| {
+        result.scores.contains_key("output_tokens") || result.scores.contains_key("thinking_tokens")
+    });
+    if has_token_metrics {
         md.push_str("\n**Token usage:**\n\n");
         md.push_str("| Model | Output tokens | Thinking tokens |\n");
         md.push_str("| --- | --- | --- |\n");
-        for (model, output, thinking) in &token_metrics {
-            md.push_str(&format!("| {} | {} | {} |\n", model, output, thinking));
+        for (model, result) in &test_data.model_results {
+            let output = result
+                .scores
+                .get("output_tokens")
+                .map_or_else(|| "–".into(), Score::display_value);
+            let thinking = result
+                .scores
+                .get("thinking_tokens")
+                .map_or_else(|| "–".into(), Score::display_value);
+            md.push_str(&format!(
+                "| {} | {} | {} |\n",
+                md_cell(model),
+                md_cell(&output),
+                md_cell(&thinking)
+            ));
         }
         md.push('\n');
     }
 
-    // Breakdown tables
-    if let Some(first_br) = test_data.model_results.values().next() {
-        for table in first_br.breakdowns.values() {
-            md.push_str(&format!("\n**{}**\n\n", table.title));
-            if let Some(first_row_metrics) = table.rows.values().next() {
-                let metric_cols: Vec<String> = first_row_metrics.keys().cloned().collect();
-                // Header
-                md.push_str("| | ");
-                md.push_str(&metric_cols.join(" | "));
-                md.push_str(" |\n");
-                md.push_str("| --- | ");
-                md.push_str(
-                    &metric_cols
-                        .iter()
-                        .map(|_| "---")
-                        .collect::<Vec<_>>()
-                        .join(" | "),
-                );
-                md.push_str(" |\n");
-                // Rows per model
-                for model in test_data.model_results.keys() {
-                    md.push_str(&format!("| {} |", model));
-                    for metrics in table.rows.values() {
-                        for (_metric, score) in metric_cols.iter().zip(metrics.values()) {
-                            md.push_str(&format!(" {} |", score.display_value()));
-                        }
-                    }
-                    md.push('\n');
-                }
-            }
-            md.push('\n');
+    for table in project_model_breakdown_tables(&test_data.model_results) {
+        render_report_table_md(md, &table);
+    }
+
+    if let Some(aggregate) = &test_data.aggregate {
+        if let Some(table) = project_aggregate_score_table(aggregate)? {
+            render_report_table_md(md, &table);
+        }
+        for table in project_aggregate_tables(aggregate) {
+            render_report_table_md(md, &table);
         }
     }
-}
-
-fn br_token_metrics(
-    model_results: &BTreeMap<String, BenchmarkResult>,
-) -> Vec<(String, String, String)> {
-    model_results
-        .iter()
-        .map(|(model, br)| {
-            let output = br
-                .scores
-                .get("output_tokens")
-                .map(|s| s.display_value())
-                .unwrap_or_else(|| "–".into());
-            let thinking = br
-                .scores
-                .get("thinking_tokens")
-                .map(|s| s.display_value())
-                .unwrap_or_else(|| "–".into());
-            (model.clone(), output, thinking)
-        })
-        .collect()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -231,7 +258,7 @@ mod tests {
         assert!(output.contains("**Models:** model-a"));
         assert!(output.contains("## Math"));
         assert!(output.contains("### MATH-500"));
-        assert!(output.contains("| Model | Score |"));
+        assert!(output.contains("| Model | accuracy | output_tokens |"));
         assert!(output.contains("| model-a | 85.0 |"));
         assert!(output.contains("**Token usage:**"));
         assert!(output.contains("## Summary"));

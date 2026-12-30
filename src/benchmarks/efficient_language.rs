@@ -44,7 +44,7 @@ impl<'de> serde::Deserialize<'de> for EfficientInstance {
             "Easy" => Difficulty::Easy,
             "Medium" => Difficulty::Medium,
             "Hard" => Difficulty::Hard,
-            other => panic!("unknown difficulty: {}", other),
+            other => panic!("unknown difficulty: {other}"),
         };
         Ok(EfficientInstance {
             difficulty,
@@ -75,7 +75,7 @@ fn generate_instances() -> &'static Vec<EfficientInstance> {
 }
 
 impl Benchmark for EfficientLanguageBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "efficient_language"
     }
 
@@ -96,31 +96,43 @@ impl Benchmark for EfficientLanguageBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            let Some(rest) = id.strip_prefix("task-") else {
-                return false;
-            };
-            let Some((i_s, t_s)) = rest.rsplit_once('-') else {
-                return false;
-            };
-            let Ok(i) = i_s.parse::<usize>() else {
-                return false;
-            };
-            let Ok(t) = t_s.parse::<usize>() else {
-                return false;
-            };
-            state.instances.get(i).is_some_and(|inst| t < inst.tests.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                let Some(rest) = id.strip_prefix("task-") else {
+                    return false;
+                };
+                let Some((i_s, t_s)) = rest.rsplit_once('-') else {
+                    return false;
+                };
+                let Ok(i) = i_s.parse::<usize>() else {
+                    return false;
+                };
+                let Ok(t) = t_s.parse::<usize>() else {
+                    return false;
+                };
+                state
+                    .instances
+                    .get(i)
+                    .is_some_and(|inst| t < inst.tests.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples = crate::config::extract_usize(config, "num_samples");
-        let seed = config.get("seed").and_then(|s| s.as_u64());
+        let seed = config.get("seed").and_then(yaml_serde::Value::as_u64);
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut instances = generate_instances().clone();
 
         // Shuffle with optional seed for reproducibility
@@ -153,7 +165,10 @@ impl Benchmark for EfficientLanguageBenchmark {
     ) -> Result<Option<TaskResult>> {
         // Get the next (instance, test) pair, advancing past multi-test instances
         let Some((instance, test, task_id)) = ({
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             'outer: loop {
                 if state.current_idx >= state.instances.len() {
                     break 'outer None;
@@ -162,10 +177,7 @@ impl Benchmark for EfficientLanguageBenchmark {
                 let tests_len = state.instances[idx].tests.len();
                 if state.test_idx < tests_len {
                     let tid = state.test_idx;
-                    if state
-                        .completed_ids
-                        .contains(&format!("task-{}-{}", idx, tid))
-                    {
+                    if state.completed_ids.contains(&format!("task-{idx}-{tid}")) {
                         state.test_idx += 1;
                         if state.test_idx >= tests_len {
                             state.current_idx += 1;
@@ -181,11 +193,10 @@ impl Benchmark for EfficientLanguageBenchmark {
                         state.current_idx += 1;
                         state.test_idx = 0;
                     }
-                    break 'outer Some((instance, test, format!("task-{}-{}", idx, tid)));
-                } else {
-                    state.current_idx += 1;
-                    state.test_idx = 0;
+                    break 'outer Some((instance, test, format!("task-{idx}-{tid}")));
                 }
+                state.current_idx += 1;
+                state.test_idx = 0;
             }
         }) else {
             return Ok(None);
@@ -200,7 +211,7 @@ impl Benchmark for EfficientLanguageBenchmark {
         // Add the shown dictionary (may be partial)
         prompt.push_str("### Symbol Dictionary\n");
         for (symbol, meaning) in &instance.shown_dictionary {
-            prompt.push_str(&format!("  '{}' → '{}'\n", symbol, meaning));
+            prompt.push_str(&format!("  '{symbol}' → '{meaning}'\n"));
         }
 
         // If dictionary is partial, note that

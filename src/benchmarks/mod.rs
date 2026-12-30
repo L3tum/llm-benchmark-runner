@@ -55,8 +55,8 @@ pub mod nq_open;
 pub mod popqa;
 pub mod race;
 pub mod ruler;
-pub mod sql_benchmark;
 pub mod snli;
+pub mod sql_benchmark;
 pub mod squad_v2;
 pub mod supergpqa;
 pub mod svg_benchmarks;
@@ -306,6 +306,7 @@ fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
     })
 }
 
+#[must_use]
 pub fn get_benchmark_names() -> Vec<String> {
     registry().keys().cloned().collect()
 }
@@ -314,12 +315,12 @@ pub fn get_benchmark_names() -> Vec<String> {
 pub fn get_benchmark(name: &str) -> Result<&'static dyn Benchmark> {
     registry()
         .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Benchmark '{}' not found", name))
+        .ok_or_else(|| anyhow::anyhow!("Benchmark '{name}' not found"))
         .map(|b| b.as_ref() as &dyn Benchmark)
 }
 
 /// Iterate over all registered benchmarks, yielding (name, &Box<dyn Benchmark>).
-/// Order is alphabetical (backed by BTreeMap).
+/// Order is alphabetical (backed by `BTreeMap`).
 pub fn iter_benchmarks() -> impl Iterator<Item = (&'static String, &'static Box<dyn Benchmark>)> {
     registry().iter()
 }
@@ -368,6 +369,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn swebench_is_registered_under_its_basic_variant_name() {
+        let bench = get_benchmark("swebench").expect("swebench must be registered");
+        assert_eq!(bench.name(), "swebench");
+        assert_eq!(bench.display_name(), "SWE-Bench");
+    }
+
     // The report/JSON code keys KLD special-casing off BENCHMARK_KLD; it must
     // match the name the registry actually registers, or the special cases
     // (kld_pairwise JSON, KLD report entries) would silently stop matching.
@@ -378,14 +386,14 @@ mod tests {
             get_benchmark_names().iter().any(|n| n == BENCHMARK_KLD),
             "registry must contain BENCHMARK_KLD"
         );
-        let bench = get_benchmark(BENCHMARK_KLD)
-            .expect("kld must be registered under BENCHMARK_KLD");
+        let bench =
+            get_benchmark(BENCHMARK_KLD).expect("kld must be registered under BENCHMARK_KLD");
         assert_eq!(bench.name(), BENCHMARK_KLD);
     }
 
     // ---- batch_evaluate path tests ----
 
-    /// Mock benchmark for testing batch_evaluate trait method behavior.
+    /// Mock benchmark for testing `batch_evaluate` trait method behavior.
     struct MockBatchBenchmark {
         mode: MockBatchMode,
     }
@@ -397,7 +405,7 @@ mod tests {
     }
 
     impl Benchmark for MockBatchBenchmark {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             "mock_batch"
         }
         fn display_name(&self) -> &'static str {

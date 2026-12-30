@@ -1,6 +1,6 @@
 //! APPS Benchmark — Coding problems with automated test evaluation.
 //!
-//! Based on the APPS dataset (codeparrot/apps on HuggingFace).
+//! Based on the APPS dataset (codeparrot/apps on `HuggingFace`).
 //! Two problem types:
 //! - Call-based: Write a function called `solve()`
 //! - Standard Input: Read from stdin, write to stdout
@@ -131,18 +131,12 @@ fn load_apps_dataset(config: &AppsConfig) -> Result<Vec<AppsInstance>> {
     let path = cache_dir.join("apps_train.jsonl");
 
     if path.exists() {
-        let content = fs::read_to_string(&path)?;
-        let items: Vec<AppsInstance> = content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|line| {
-                serde_json::from_str(line).context(format!(
-                    "failed to parse APPS instance: {}",
-                    &line[..line.len().min(50)]
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        return apply_filters(items, config);
+        match read_apps_cache(&path) {
+            Ok(items) => return apply_filters(items, config),
+            Err(error) => {
+                eprintln!("  Warning: APPS cache is invalid, downloading it again ({error:#})");
+            }
+        }
     }
 
     // Download from HuggingFace rows API
@@ -150,59 +144,128 @@ fn load_apps_dataset(config: &AppsConfig) -> Result<Vec<AppsInstance>> {
     println!("  Downloading APPS dataset from HuggingFace...");
 
     let client = reqwest::blocking::Client::builder().build()?;
+    let all_rows = download_apps_rows_from(&client, crate::datasets::HF_DATASETS_API)?;
+
+    // Cache to JSONL only after every page has been parsed successfully.
+    let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        for item in &all_rows {
+            writeln!(file, "{}", serde_json::to_string(item)?)?;
+        }
+        file.sync_all()?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result?;
+
+    apply_filters(all_rows, config)
+}
+
+fn download_apps_rows_from(
+    client: &reqwest::blocking::Client,
+    api_url: &str,
+) -> Result<Vec<AppsInstance>> {
+    const PAGE_SIZE: usize = 100;
     let mut all_rows = Vec::new();
     let mut offset = 0usize;
-    let page_size = 500usize;
+    let mut expected_total: Option<usize> = None;
 
     loop {
         let url = reqwest::Url::parse_with_params(
-            crate::datasets::HF_DATASETS_API,
+            api_url,
             &[
                 ("dataset", APPS_HF_DATASET),
                 ("config", "default"),
                 ("split", "train"),
                 ("offset", &offset.to_string()),
-                ("length", &page_size.to_string()),
+                ("length", &PAGE_SIZE.to_string()),
             ],
         )?;
-
         let response: JsonValue = client.get(url).send()?.error_for_status()?.json()?;
         let page = response
             .get("rows")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        if page.is_empty() {
-            break;
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| {
+                anyhow::anyhow!("APPS HuggingFace response has no rows array at offset {offset}")
+            })?;
+        if let Some(total) = response
+            .get("num_rows_total")
+            .and_then(serde_json::Value::as_u64)
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("APPS row total is too large"))?
+        {
+            if expected_total.is_some_and(|expected| expected != total) {
+                anyhow::bail!("APPS row total changed during pagination");
+            }
+            expected_total = Some(total);
         }
 
-        for item in &page {
+        let page_len = page.len();
+        if page_len == 0 {
+            if all_rows.is_empty() {
+                anyhow::bail!("APPS dataset download returned no instances");
+            }
+            break;
+        }
+        for item in page {
             let row = item
                 .get("row")
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("missing row in HuggingFace response"))?;
-            let instance: AppsInstance = serde_json::from_value(row)?;
-            all_rows.push(instance);
+            all_rows.push(serde_json::from_value(row)?);
         }
 
-        if page.len() < page_size {
+        if let Some(total) = expected_total {
+            if all_rows.len() > total {
+                anyhow::bail!("APPS download exceeded its declared row count");
+            }
+            if all_rows.len() == total {
+                break;
+            }
+            if page_len < PAGE_SIZE {
+                anyhow::bail!(
+                    "APPS download ended at {} of {} rows",
+                    all_rows.len(),
+                    total
+                );
+            }
+        } else if page_len < PAGE_SIZE {
             break;
         }
-        offset += page_size;
+        offset += page_len;
     }
 
-    // Cache to JSONL
-    let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
-    {
-        let mut file = fs::File::create(&tmp_path)?;
-        for item in &all_rows {
-            writeln!(file, "{}", serde_json::to_string(item)?)?;
-        }
+    if expected_total.is_some_and(|total| all_rows.len() != total) {
+        anyhow::bail!("APPS download is incomplete");
     }
-    fs::rename(&tmp_path, &path)?;
+    if all_rows.is_empty() {
+        anyhow::bail!("APPS dataset download returned no instances");
+    }
+    Ok(all_rows)
+}
 
-    apply_filters(all_rows, config)
+fn read_apps_cache(path: &PathBuf) -> Result<Vec<AppsInstance>> {
+    let content = fs::read_to_string(path)?;
+    let items: Vec<AppsInstance> = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let preview_end = line.floor_char_boundary(line.len().min(50));
+            serde_json::from_str(line).context(format!(
+                "failed to parse APPS instance: {}",
+                &line[..preview_end]
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if items.is_empty() {
+        anyhow::bail!("APPS cache contains no instances");
+    }
+    Ok(items)
 }
 
 fn apply_filters(items: Vec<AppsInstance>, config: &AppsConfig) -> Result<Vec<AppsInstance>> {
@@ -277,7 +340,13 @@ fn ensure_apps_docker_image(cfg: &AppsConfig) -> Result<()> {
             timeout_secs: 300,
             host_repo_path: None,
         };
-        DockerRunner::build_image(&build_cfg)?;
+        let build = DockerRunner::build_image(&build_cfg)?;
+        if !build.success() {
+            return Err(anyhow::anyhow!(
+                "failed to build APPS evaluation Docker image: {}",
+                build.error_message()
+            ));
+        }
     } else {
         // Fall back to python:3.12-slim
         eprintln!("  WARNING: docker/apps-eval/Dockerfile not found, using python:3.12-slim");
@@ -338,8 +407,52 @@ if __name__ == "__main__":
     Ok(script)
 }
 
+fn merge_apps_results(
+    task_results: &[TaskResult],
+    problems: &[serde_json::Map<String, JsonValue>],
+    passed_map: &HashMap<String, bool>,
+) -> Result<Vec<TaskResult>> {
+    let evaluated_ids: std::collections::HashSet<String> = problems
+        .iter()
+        .filter_map(|problem| {
+            problem
+                .get("task_id")
+                .and_then(|value| value.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    if evaluated_ids.len() != problems.len() {
+        return Err(anyhow::anyhow!(
+            "APPS evaluation problems have missing or duplicate task IDs"
+        ));
+    }
+    for task_id in &evaluated_ids {
+        if !passed_map.contains_key(task_id) {
+            return Err(anyhow::anyhow!(
+                "APPS Docker evaluation omitted task {task_id}"
+            ));
+        }
+    }
+
+    // Only merge tasks that were present in the Docker batch.  Resumed or
+    // otherwise unrelated placeholder rows must remain untouched.
+    Ok(task_results
+        .iter()
+        .map(|tr| {
+            let mut new_tr = tr.clone();
+            if evaluated_ids.contains(&tr.task_id)
+                && let Some(&passed) = passed_map.get(&tr.task_id)
+            {
+                new_tr.passed = passed;
+                new_tr.score = if passed { 1.0 } else { 0.0 };
+            }
+            new_tr
+        })
+        .collect())
+}
+
 impl Benchmark for AppsBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "apps"
     }
 
@@ -352,27 +465,20 @@ impl Benchmark for AppsBenchmark {
     }
 
     fn supports_task_resume(&self) -> bool {
-        true
-    }
-
-    fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
-        state.completed_ids = ids.clone();
-        matched
+        // execute_one returns provisional zero-score results.  The runner
+        // appends those placeholders before batch_evaluate performs Docker
+        // evaluation, and the generated solutions are not persisted.  Resume
+        // is therefore disabled rather than crediting unevaluated work.
+        false
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let cfg = if let Some(raw) = config.get("apps") {
-            serde_json::from_value(serde_json::to_value(raw).unwrap_or_default())
-                .unwrap_or(AppsConfig::default())
+        let raw = config.get("apps").unwrap_or(config);
+        let raw = serde_json::to_value(raw)?;
+        let cfg = if raw.is_null() {
+            AppsConfig::default()
         } else {
-            serde_json::from_value(serde_json::to_value(config).unwrap_or_default())
-                .unwrap_or(AppsConfig::default())
+            serde_json::from_value(raw).context("invalid APPS configuration")?
         };
 
         ensure_apps_docker_image(&cfg)?;
@@ -384,10 +490,16 @@ impl Benchmark for AppsBenchmark {
             items.iter().filter(|i| !i.is_call_based()).count()
         );
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
+        // Re-arm generated artifacts for every model; otherwise a later
+        // model can evaluate stale solutions left by the previous model.
+        state.generated_solutions.clear();
         state.config = cfg;
         Ok(())
     }
@@ -399,13 +511,16 @@ impl Benchmark for AppsBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (instance, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -423,9 +538,12 @@ impl Benchmark for AppsBenchmark {
 
         // Store solution for batch evaluation
         {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.generated_solutions.insert(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 AppsSolution {
                     code,
                     is_call_based,
@@ -436,7 +554,7 @@ impl Benchmark for AppsBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 false, // Will be updated in batch_evaluate
                 0.0,
                 vec![instance.difficulty.clone()],
@@ -455,7 +573,10 @@ impl Benchmark for AppsBenchmark {
         _config: &yaml_serde::Value,
     ) -> Result<Option<Vec<TaskResult>>> {
         let (solutions, instances, cfg) = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.generated_solutions.is_empty() {
                 return Ok(None);
             }
@@ -546,29 +667,30 @@ impl Benchmark for AppsBenchmark {
         docker.pids_limit = Some(50);
 
         let output = DockerRunner::run(&docker)?;
+        if !output.success() {
+            return Err(anyhow::anyhow!(
+                "Docker evaluation failed: {}",
+                output.error_message()
+            ));
+        }
         println!("  Evaluation complete. Exit code: {:?}", output.exit_code);
 
-        // Parse results
+        // A missing results file or an incomplete result map means Docker did
+        // not actually evaluate every submitted problem.  Do not turn those
+        // placeholders into authoritative zero-score results.
         let results_path = run_dir.join("results.json");
-        let mut passed_map: HashMap<String, bool> = HashMap::new();
-
-        if results_path.exists() {
-            let results: HashMap<String, bool> =
-                serde_json::from_str(&fs::read_to_string(&results_path)?)?;
-            passed_map = results;
+        if !results_path.exists() {
+            return Err(anyhow::anyhow!(
+                "APPS Docker evaluation did not produce results.json"
+            ));
         }
-
-        // Build new task results
-        let mut new_results = Vec::new();
-        for tr in task_results {
-            let mut new_tr = tr.clone();
-            let passed = passed_map.get(&tr.task_id).copied().unwrap_or(false);
-            new_tr.passed = passed;
-            new_tr.score = if passed { 1.0 } else { 0.0 };
-            new_results.push(new_tr);
-        }
-
-        Ok(Some(new_results))
+        let passed_map: HashMap<String, bool> =
+            serde_json::from_str(&fs::read_to_string(&results_path)?)?;
+        Ok(Some(merge_apps_results(
+            task_results,
+            &problems,
+            &passed_map,
+        )?))
     }
 
     fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
@@ -590,7 +712,7 @@ impl Benchmark for AppsBenchmark {
             let meta = task.get("metadata").unwrap_or(&JsonValue::Null);
             let passed = task
                 .get("passed")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             let score = if passed { 1.0 } else { 0.0 };
             total_score += score;
@@ -615,7 +737,7 @@ impl Benchmark for AppsBenchmark {
             Score::float(pass_rate, ScoreUnit::Percent)
                 .primary(true)
                 .higher_is_better(true)
-                .display(format!("{:.1}%", pass_rate)),
+                .display(format!("{pass_rate:.1}%")),
         );
         scores.insert(
             "total_problems".to_string(),
@@ -660,10 +782,7 @@ impl Benchmark for AppsBenchmark {
             artifacts: vec![],
             diagnostics: vec![crate::shared::Diagnostic {
                 level: "info".to_string(),
-                message: format!(
-                    "APPS: {:.1}% pass rate across {} problems",
-                    pass_rate, total
-                ),
+                message: format!("APPS: {pass_rate:.1}% pass rate across {total} problems"),
             }],
             raw: raw.clone(),
         })
@@ -792,5 +911,70 @@ mod tests {
         let filtered = apply_filters(items, &config).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].difficulty, "introductory");
+    }
+
+    #[test]
+    fn download_rejects_a_later_malformed_page() {
+        let mut server = mockito::Server::new();
+        let row = |index: usize| {
+            serde_json::json!({"row": {
+                "problem_id": index.to_string(),
+                "problem": "problem"
+            }})
+        };
+        let rows: Vec<JsonValue> = (0..100).map(row).collect();
+        let first = server
+            .mock("GET", "/rows")
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "0".into()))
+            .with_status(200)
+            .with_body(serde_json::json!({"num_rows_total": 101, "rows": rows}).to_string())
+            .create();
+        let second = server
+            .mock("GET", "/rows")
+            .match_query(mockito::Matcher::UrlEncoded("offset".into(), "100".into()))
+            .with_status(200)
+            .with_body(serde_json::json!({"num_rows_total": 101}).to_string())
+            .create();
+        let client = reqwest::blocking::Client::new();
+        assert!(download_apps_rows_from(&client, &format!("{}/rows", server.url())).is_err());
+        first.assert();
+        second.assert();
+    }
+
+    #[test]
+    fn cache_error_preview_is_utf8_boundary_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("apps.jsonl");
+        let prefix = r#"{"problem_id":"1","problem":""#;
+        let problem = format!("{}é trailing", "a".repeat(49 - prefix.len()));
+        let line = format!("{prefix}{problem}\"}}");
+        fs::write(&path, format!("{line}\n")).unwrap();
+        let items = read_apps_cache(&path).unwrap();
+        assert_eq!(items.len(), 1);
+
+        fs::write(&path, "").unwrap();
+        assert!(read_apps_cache(&path).is_err());
+    }
+
+    #[test]
+    fn placeholder_checkpoint_resume_is_disabled() {
+        assert!(!AppsBenchmark::default().supports_task_resume());
+    }
+
+    #[test]
+    fn merge_requires_results_for_every_evaluated_problem() {
+        let problems = vec![serde_json::Map::from_iter([(
+            "task_id".to_string(),
+            JsonValue::String("task-0".to_string()),
+        )])];
+        let results = vec![
+            TaskResult::new("task-0", false, 0.0, vec![]),
+            TaskResult::new("task-1", false, 0.0, vec![]),
+        ];
+        let passed = HashMap::from([("task-0".to_string(), true)]);
+        let merged = merge_apps_results(&results, &problems, &passed).unwrap();
+        assert!(merged[0].passed);
+        assert!(!merged[1].passed, "unevaluated rows are not rewritten");
+        assert!(merge_apps_results(&results, &problems, &HashMap::new()).is_err());
     }
 }

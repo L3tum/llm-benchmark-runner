@@ -1,9 +1,10 @@
 //! MedQA-USMLE Benchmark
 //!
-//! Medical knowledge multiple-choice QA dataset from HuggingFace
+//! Medical knowledge multiple-choice QA dataset from `HuggingFace`
 //! (`GBaker/MedQA-USMLE-4-options`). Uses the same pattern as GPQA
-//! (single-turn chat_completion, answer extraction via regexes).
+//! (single-turn `chat_completion`, answer extraction via regexes).
 
+use super::gpqa::extract_answer;
 use crate::benchmarks::Benchmark;
 use crate::benchmarks::answer_classifier::{WrongAnswerClass, classify_wrong_answer};
 use crate::config::Model;
@@ -11,10 +12,8 @@ use crate::download::download_with_retry_bytes;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
-use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::sync::LazyLock;
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -50,8 +49,8 @@ impl Default for MedqaBenchmark {
     }
 }
 
-/// Download MedQA data from HuggingFace datasets-server API.
-/// Returns JSON rows which we parse into MedqaItem structs.
+/// Download `MedQA` data from `HuggingFace` datasets-server API.
+/// Returns JSON rows which we parse into `MedqaItem` structs.
 fn download_dataset(config: &yaml_serde::Value) -> Result<Vec<MedqaItem>> {
     let split = config
         .get("split")
@@ -75,35 +74,36 @@ fn download_dataset(config: &yaml_serde::Value) -> Result<Vec<MedqaItem>> {
         .join("llm-benchmark-runner")
         .join("medqa");
     fs::create_dir_all(&cache_dir)?;
-    let path = cache_dir.join(format!("{}.json", split));
+    let path = cache_dir.join(format!("{split}.json"));
 
-    if !path.exists() {
+    if path.exists() {
+        let json_str = fs::read_to_string(&path)?;
+        let mut items: Vec<MedqaItem> = serde_json::from_str(&json_str)?;
+        if let Some(ref steps_list) = steps {
+            items.retain(|item| steps_list.contains(&item.topic));
+        }
+        Ok(items)
+    } else {
         // Use HuggingFace datasets-server API (JSON, no Xet/parquet needed)
         let dataset_name = "GBaker/MedQA-USMLE-4-options";
-        let api_url = format!(
-            "{}?dataset={}&config=default&split={}",
-            crate::datasets::HF_DATASETS_API,
-            dataset_name,
-            split
-        );
-        println!(
-            "  Downloading MedQA {} data from HuggingFace datasets-server API...",
-            split
-        );
+        let api_url = crate::datasets::MEDQA_API_TEMPLATE
+            .replace("{0}", dataset_name)
+            .replace("{1}", split);
+        println!("  Downloading MedQA {split} data from HuggingFace datasets-server API...");
 
         // Fetch all pages (100 rows per page)
         let mut all_records: Vec<serde_json::Value> = Vec::new();
         let mut offset = 0;
         let page_size = 100;
         loop {
-            let url = format!("{}&offset={}&length={}", api_url, offset, page_size);
+            let url = format!("{api_url}&offset={offset}&length={page_size}");
             let bytes =
                 download_with_retry_bytes(&url, 3, 120, "llm-benchmark-runner").map_err(|e| {
-                    anyhow::anyhow!("Failed to download MedQA page at offset {}: {}", offset, e)
+                    anyhow::anyhow!("Failed to download MedQA page at offset {offset}: {e}")
                 })?;
 
             let response: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| anyhow::anyhow!("Failed to parse datasets-server JSON: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("Failed to parse datasets-server JSON: {e}"))?;
 
             let rows = response
                 .get("rows")
@@ -116,7 +116,7 @@ fn download_dataset(config: &yaml_serde::Value) -> Result<Vec<MedqaItem>> {
 
             let total = response
                 .get("num_rows_total")
-                .and_then(|n| n.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
 
             println!(
@@ -144,13 +144,6 @@ fn download_dataset(config: &yaml_serde::Value) -> Result<Vec<MedqaItem>> {
         }
         let json_str = serde_json::to_string_pretty(&items)?;
         fs::write(&path, &json_str)?;
-        Ok(items)
-    } else {
-        let json_str = fs::read_to_string(&path)?;
-        let mut items: Vec<MedqaItem> = serde_json::from_str(&json_str)?;
-        if let Some(ref steps_list) = steps {
-            items.retain(|item| steps_list.contains(&item.topic));
-        }
         Ok(items)
     }
 }
@@ -225,7 +218,7 @@ fn group_by_topic(items: &[MedqaItem]) -> HashMap<String, Vec<&MedqaItem>> {
 }
 
 impl Benchmark for MedqaBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "medqa"
     }
     fn display_name(&self) -> &'static str {
@@ -240,12 +233,18 @@ impl Benchmark for MedqaBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -257,13 +256,12 @@ impl Benchmark for MedqaBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples: Option<usize> = config
             .get("num_samples")
-            .and_then(|v| v.as_f64())
+            .and_then(yaml_serde::Value::as_f64)
             .map(|v| v as usize);
         let seed = config
             .get("seed")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as u64)
-            .unwrap_or(42);
+            .and_then(yaml_serde::Value::as_f64)
+            .map_or(42, |v| v as u64);
         let mut all_items = download_dataset(config)?;
         // Shuffle for reproducibility (avoids always testing the same prefix)
         use rand::prelude::SeedableRng;
@@ -282,7 +280,10 @@ impl Benchmark for MedqaBenchmark {
             topics.len(),
             seed
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items_to_eval;
         state.current_idx = 0;
         state.wrong_classes = BTreeMap::new();
@@ -297,13 +298,16 @@ impl Benchmark for MedqaBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -319,7 +323,7 @@ impl Benchmark for MedqaBenchmark {
         );
         for (i, opt) in q.options.iter().enumerate() {
             let letter = char::from(b'A' + i as u8);
-            prompt.push_str(&format!("{}: {}\n", letter, opt));
+            prompt.push_str(&format!("{letter}: {opt}\n"));
         }
         prompt.push_str("Answer: ");
         let response = tracker.chat_completion(&model.model_name, "", &prompt)?;
@@ -329,10 +333,13 @@ impl Benchmark for MedqaBenchmark {
         if !is_correct {
             let wrong_class =
                 classify_wrong_answer(&response, &q.question, expected.unwrap_or('?'), pred);
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *state.wrong_classes.entry(wrong_class).or_insert(0) += 1;
         }
-        Ok(Some(TaskResult::new(format!("task-{}", idx), is_correct, if is_correct { 1.0 } else { 0.0 }, vec![topic.clone()])
+        Ok(Some(TaskResult::new(format!("task-{idx}"), is_correct, if is_correct { 1.0 } else { 0.0 }, vec![topic.clone()])
             .with_metadata(Some(serde_json::json!({"question": q.question, "expected": expected.map(|c| c.to_string()), "predicted": pred.map(|c| c.to_string()), "correct": is_correct})))))
     }
 
@@ -345,42 +352,6 @@ impl Benchmark for MedqaBenchmark {
             None,
         )
     }
-}
-
-static RE_ANSWER_IS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\banswer is\s*\(?([A-D])\)?").unwrap());
-static RE_ANSWER_COLON: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[aA]nswer:\s*([A-D])").unwrap());
-static RE_LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-D])\b").unwrap());
-static RE_SEQUENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-D]\b\s*[,;]\s*\b[A-D]\b").unwrap());
-
-fn extract_answer(text: &str) -> Option<char> {
-    if let Some(caps) = RE_ANSWER_IS.captures_iter(text).last()
-        && let Some(m) = caps.get(1)
-    {
-        return m.as_str().chars().next();
-    }
-    if let Some(caps) = RE_ANSWER_COLON.captures_iter(text).last()
-        && let Some(m) = caps.get(1)
-    {
-        return m.as_str().chars().next();
-    }
-    let re_sequence = RE_SEQUENCE
-        .find_iter(text)
-        .map(|m| (m.start(), m.end()))
-        .collect::<Vec<_>>();
-    let mut last_letter = None;
-    for caps in RE_LETTER.captures_iter(text) {
-        if let Some(letter_match) = caps.get(1) {
-            let start = letter_match.start();
-            let in_sequence = re_sequence.iter().any(|(s, e)| start >= *s && start < *e);
-            if !in_sequence {
-                last_letter = letter_match.as_str().chars().next();
-            }
-        }
-    }
-    last_letter
 }
 
 #[cfg(test)]

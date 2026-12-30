@@ -52,7 +52,7 @@ fn group_by_subject(items: Vec<Math500Item>) -> HashMap<String, Vec<Math500Item>
 }
 
 impl Benchmark for Math500Benchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "math500"
     }
 
@@ -69,12 +69,18 @@ impl Benchmark for Math500Benchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -84,7 +90,9 @@ impl Benchmark for Math500Benchmark {
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let num_samples: Option<i64> = config.get("num_samples").and_then(|v| v.as_i64());
+        let num_samples: Option<i64> = config
+            .get("num_samples")
+            .and_then(yaml_serde::Value::as_i64);
         let subjects_filter = config.get("subjects");
         let subjects: Option<Vec<String>> = match subjects_filter {
             Some(s) if s.is_string() => Some(
@@ -142,7 +150,10 @@ impl Benchmark for Math500Benchmark {
             items.len()
         );
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -156,13 +167,16 @@ impl Benchmark for Math500Benchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -181,12 +195,11 @@ impl Benchmark for Math500Benchmark {
         let extracted_answer = extract_int_answer(&response);
         let is_correct = extracted_answer
             .as_deref()
-            .map(|e| normalize_answer(e) == normalize_answer(&q.answer))
-            .unwrap_or(false);
+            .is_some_and(|e| normalize_answer(e) == normalize_answer(&q.answer));
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![q.subject.clone()],
@@ -217,7 +230,7 @@ impl Benchmark for Math500Benchmark {
                             entry.1 += 1;
                             if task
                                 .get("passed")
-                                .and_then(|v| v.as_bool())
+                                .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(false)
                             {
                                 entry.0 += 1;
@@ -255,9 +268,18 @@ impl Benchmark for Math500Benchmark {
         {
             for (subject, data) in subjects {
                 if let Some(obj) = data.as_object() {
-                    let acc = obj.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let correct = obj.get("corr").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let wrong = obj.get("wrong").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let acc = obj
+                        .get("acc")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0);
+                    let correct = obj
+                        .get("corr")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
+                    let wrong = obj
+                        .get("wrong")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0);
                     let mut row_scores = BTreeMap::new();
                     row_scores.insert(
                         "accuracy".to_string(),

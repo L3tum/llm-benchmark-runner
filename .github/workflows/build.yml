@@ -33,7 +33,7 @@ jobs:
       - name: Clippy (pedantic)
         run: |
           source "$HOME/.cargo/env"
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic
 
   build-and-test:
     name: Build and Test
@@ -59,10 +59,60 @@ jobs:
           source "$HOME/.cargo/env"
           cargo build --release
 
-      - name: Run Tests
+      - name: Run Tests (all features)
         run: |
           source "$HOME/.cargo/env"
-          cargo test
+          cargo test --all-features --all-targets
+
+  test-network:
+    name: Rust tests (ignored live downloads)
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          source "$HOME/.cargo/env"
+          rustup default stable
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+
+      - name: Run ignored live-download tests
+        run: |
+          source "$HOME/.cargo/env"
+          cargo test --all-features -- --ignored
+
+  test-python:
+    name: Python collector tests and Ruff
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ruff
+        run: python -m pip install ruff
+
+      - name: Run collector unit tests
+        run: python -m unittest discover -s scripts -p 'test_*.py' -v
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
+      - name: Check Python lint and formatting
+        run: |
+          ruff check scripts/*.py
+          ruff format --check scripts/*.py
 
   miri:
     name: MIRI (Undefined Behavior Detection)

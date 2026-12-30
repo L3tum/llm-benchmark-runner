@@ -1,31 +1,34 @@
 use std::time::Duration;
 
 /// Format a Duration as "H:MM:SS" or "MM:SS"
+#[must_use]
 pub fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
     if secs >= 3600 {
         let h = secs / 3600;
         let m = (secs % 3600) / 60;
         let s = secs % 60;
-        format!("{}:{:02}:{:02}", h, m, s)
+        format!("{h}:{m:02}:{s:02}")
     } else {
         let m = secs / 60;
         let s = secs % 60;
-        format!("{:01}:{:02}", m, s)
+        format!("{m:01}:{s:02}")
     }
 }
 
 /// Build a comparison report filename from a title and fallback index.
+#[must_use]
 pub fn comparison_filename(title: &str, idx: usize) -> String {
     let slug = slugify(title);
     if slug.is_empty() {
-        format!("comparison-{}.html", idx)
+        format!("comparison-{idx}.html")
     } else {
-        format!("comparison-{}.html", slug)
+        format!("comparison-{slug}.html")
     }
 }
 
 /// Convert a human-readable title into a URL-safe slug (e.g., "Q4 vs Q5" → "q4-vs-q5")
+#[must_use]
 pub fn slugify(title: &str) -> String {
     title
         .to_lowercase()
@@ -95,14 +98,14 @@ mod format_duration_tests {
     fn format_duration_under_hour() {
         assert_eq!(format_duration(Duration::from_secs(0)), "0:00");
         assert_eq!(format_duration(Duration::from_secs(59)), "0:59");
-        assert_eq!(format_duration(Duration::from_secs(60)), "1:00");
+        assert_eq!(format_duration(Duration::from_mins(1)), "1:00");
         assert_eq!(format_duration(Duration::from_secs(123)), "2:03");
         assert_eq!(format_duration(Duration::from_secs(3599)), "59:59");
     }
 
     #[test]
     fn format_duration_hours() {
-        assert_eq!(format_duration(Duration::from_secs(3600)), "1:00:00");
+        assert_eq!(format_duration(Duration::from_hours(1)), "1:00:00");
         assert_eq!(format_duration(Duration::from_secs(3661)), "1:01:01");
         assert_eq!(format_duration(Duration::from_secs(7290)), "2:01:30");
     }

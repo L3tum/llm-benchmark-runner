@@ -21,22 +21,21 @@ pub use serde_json::Value as JsonValue;
 pub const MUTEX_PANIC_MSG: &str =
     "mutex poisoned on benchmark state — thread panicked during execution";
 
-/// Unique name for a benchmark (e.g., "mmlu_pro", "gpqa")
+/// Unique name for a benchmark (e.g., "`mmlu_pro`", "gpqa")
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct TestName(pub String);
 
 impl TestName {
     /// Validate and construct a `TestName`.
-    /// Returns `Err` if the name contains characters other than
+    /// Returns `Err` if the name is empty or contains characters other than
     /// ASCII alphanumeric or underscore.
     pub fn new(name: impl Into<String>) -> Result<Self, String> {
         let s = name.into();
-        if s.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             Ok(Self(s))
         } else {
             Err(format!(
-                "TestName must be alphanumeric or underscore, got: {}",
-                s
+                "TestName must be non-empty ASCII alphanumeric or underscore, got: {s}"
             ))
         }
     }
@@ -72,6 +71,7 @@ pub enum BenchmarkCategory {
 }
 
 impl BenchmarkCategory {
+    #[must_use]
     pub fn display(&self) -> String {
         match self {
             Self::Knowledge => "Knowledge".to_string(),
@@ -119,6 +119,7 @@ pub enum ScoreUnit {
 
 impl ScoreUnit {
     /// Returns a human-readable unit string for display (e.g., "bits" for KLD).
+    #[must_use]
     pub fn display(&self) -> &'static str {
         match self {
             Self::Percent => "%",
@@ -144,6 +145,7 @@ pub struct Score {
 }
 
 impl Score {
+    #[must_use]
     pub fn float(value: f64, unit: ScoreUnit) -> Self {
         Self {
             value: ScoreValue::Float(value),
@@ -154,6 +156,7 @@ impl Score {
         }
     }
 
+    #[must_use]
     pub fn integer(value: i64, unit: ScoreUnit) -> Self {
         Self {
             value: ScoreValue::Integer(value),
@@ -164,6 +167,7 @@ impl Score {
         }
     }
 
+    #[must_use]
     pub fn text(value: String) -> Self {
         Self {
             value: ScoreValue::Text(value),
@@ -174,6 +178,7 @@ impl Score {
         }
     }
 
+    #[must_use]
     pub fn missing() -> Self {
         Self {
             value: ScoreValue::Missing,
@@ -185,6 +190,7 @@ impl Score {
     }
 
     /// Create a boolean score (e.g., pass/fail).
+    #[must_use]
     pub fn bool(value: bool) -> Self {
         Self {
             value: ScoreValue::Bool(value),
@@ -217,6 +223,7 @@ impl Score {
     }
 
     /// Display value as percent if primary, otherwise as raw, appending units when appropriate.
+    #[must_use]
     pub fn display_value(&self) -> String {
         if let Some(ref d) = self.display {
             d.clone()
@@ -224,8 +231,8 @@ impl Score {
             let val_str = self.value.display();
             // Append unit indicator if it's not percent (which already has %) and not a text/count type
             match &self.unit {
-                ScoreUnit::Kld => format!("{} bits", val_str),
-                ScoreUnit::Tokens => format!("{} tokens", val_str),
+                ScoreUnit::Kld => format!("{val_str} bits"),
+                ScoreUnit::Tokens => format!("{val_str} tokens"),
                 _ => val_str,
             }
         }
@@ -233,9 +240,10 @@ impl Score {
 }
 
 impl ScoreValue {
+    #[must_use]
     pub fn display(&self) -> String {
         match self {
-            ScoreValue::Float(v) => format!("{:.1}", v),
+            ScoreValue::Float(v) => format!("{v:.1}"),
             ScoreValue::Integer(v) => v.to_string(),
             ScoreValue::Bool(v) => {
                 if *v {
@@ -315,6 +323,7 @@ pub struct BenchmarkResult {
 }
 
 impl BenchmarkResult {
+    #[must_use]
     pub fn empty() -> Self {
         Self {
             scores: BTreeMap::new(),
@@ -326,8 +335,22 @@ impl BenchmarkResult {
         }
     }
 
+    /// Whether this is the exact empty value returned by the default
+    /// `Benchmark::post_execute` hook. Empty post-execution entries are not
+    /// useful to reports, so callers can avoid retaining them.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.scores.is_empty()
+            && self.breakdowns.is_empty()
+            && self.error_classification.is_empty()
+            && self.artifacts.is_empty()
+            && self.diagnostics.is_empty()
+            && self.raw.is_null()
+    }
+
     /// Generate standard tool call scores from aggregated counts.
-    /// Returns: tool_calls_total, tool_calls_valid, tool_calls_invalid, tool_call_success_rate.
+    /// Returns: `tool_calls_total`, `tool_calls_valid`, `tool_calls_invalid`, `tool_call_success_rate`.
+    #[must_use]
     pub fn tool_call_scores(total: u64, valid: u64, invalid: u64) -> BTreeMap<String, Score> {
         let mut scores = BTreeMap::new();
         let success_rate = if total > 0 {
@@ -360,24 +383,26 @@ impl BenchmarkResult {
     ///
     /// Used by the throttled full-rewrite persistence in `main` to decide how
     /// much new work has accumulated since the last results.json write.
+    #[must_use]
     pub fn task_count(&self) -> usize {
         self.raw
             .get("total_tasks")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .map(|n| n as usize)
             .or_else(|| {
                 self.raw
                     .get("per_task")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.len())
+                    .map(std::vec::Vec::len)
             })
             .unwrap_or(0)
     }
 
     /// Build a `BenchmarkResult` from a list of per-task results.
-    /// Used by both the runner (execute_one path) and individual benchmarks (execute path).
-    /// Pre-populates common scores: pass_rate, output_tokens, thinking_tokens,
-    /// and tool_call_* metrics (when tool calls are present).
+    /// Used by both the runner (`execute_one` path) and individual benchmarks (execute path).
+    /// Pre-populates common scores: `pass_rate`, `output_tokens`, `thinking_tokens`,
+    /// and `tool_call`_* metrics (when tool calls are present).
+    #[must_use]
     pub fn from_task_results(task_results: Vec<TaskResult>) -> Self {
         // Single-pass aggregation
         let total = task_results.len() as i64;
@@ -469,8 +494,8 @@ impl BenchmarkResult {
 }
 
 /// Per-task result returned by `Benchmark::execute_one()`.
-/// Token counts are populated by runner.rs from the TokenTracker, not by the benchmark itself.
-/// Tool call metrics are populated by runner.rs from the TokenTracker for _tools benchmarks.
+/// Token counts are populated by runner.rs from the `TokenTracker`, not by the benchmark itself.
+/// Tool call metrics are populated by runner.rs from the `TokenTracker` for _tools benchmarks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskResult {
     pub task_id: String,
@@ -478,15 +503,15 @@ pub struct TaskResult {
     pub score: f64,
     /// Categories for breakdown tables (e.g., `["data-processing", "easy"]`)
     pub categories: Vec<String>,
-    /// Populated by runner.rs from TokenTracker delta
+    /// Populated by runner.rs from `TokenTracker` delta
     pub output_tokens: u64,
-    /// Populated by runner.rs from TokenTracker delta
+    /// Populated by runner.rs from `TokenTracker` delta
     pub thinking_tokens: u64,
-    /// Populated by runner.rs from TokenTracker delta (0 for non-tool benchmarks)
+    /// Populated by runner.rs from `TokenTracker` delta (0 for non-tool benchmarks)
     pub tool_calls_total: u64,
-    /// Populated by runner.rs from TokenTracker delta (0 for non-tool benchmarks)
+    /// Populated by runner.rs from `TokenTracker` delta (0 for non-tool benchmarks)
     pub tool_calls_valid: u64,
-    /// Populated by runner.rs from TokenTracker delta (0 for non-tool benchmarks)
+    /// Populated by runner.rs from `TokenTracker` delta (0 for non-tool benchmarks)
     pub tool_calls_invalid: u64,
     /// Optional per-task extras
     pub metadata: Option<Value>,
@@ -513,6 +538,7 @@ impl TaskResult {
         }
     }
 
+    #[must_use]
     pub fn with_metadata(mut self, metadata: Option<Value>) -> Self {
         self.metadata = metadata;
         self
@@ -538,6 +564,7 @@ pub enum Difficulty {
 }
 
 impl Difficulty {
+    #[must_use]
     pub fn label(&self) -> &'static str {
         match self {
             Self::Easy => "easy",
@@ -562,6 +589,7 @@ pub struct TranslationState<T> {
 }
 
 impl<T> TranslationState<T> {
+    #[must_use]
     pub fn new(instances: Vec<T>) -> Self {
         Self {
             instances,
@@ -586,6 +614,7 @@ impl<T> Default for TranslationState<T> {
 /// Wrap a prompt value in XML fence tags to mitigate prompt injection attacks.
 /// The value is XML-escaped so that `& < > " '` cannot break out of the fence.
 /// Example: `fence_prompt_value("hello")` → `"<value>hello</value>"`
+#[must_use]
 pub fn fence_prompt_value(value: &str) -> String {
     let escaped = value
         .replace('&', "&amp;")
@@ -593,11 +622,12 @@ pub fn fence_prompt_value(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;");
-    format!("<value>{}</value>", escaped)
+    format!("<value>{escaped}</value>")
 }
 
 /// Truncate a string to `max_chars` characters, appending '…' if truncated.
 /// Uses character-aware truncation (not byte-aware) for correct Unicode handling.
+#[must_use]
 pub fn truncate(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();
@@ -610,7 +640,8 @@ pub fn truncate(value: &str, max_chars: usize) -> String {
 /// Keep only the LAST `max_chars` characters of a string (Unicode-safe).
 /// Used to store a bounded `response_tail` in task metadata so per-task
 /// answers are auditable without bloating results.json/checkpoints with
-/// full CoT transcripts.
+/// full `CoT` transcripts.
+#[must_use]
 pub fn tail_of(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value.to_string();
@@ -618,8 +649,7 @@ pub fn tail_of(value: &str, max_chars: usize) -> String {
     let start = value
         .char_indices()
         .nth(value.chars().count() - max_chars)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
+        .map_or(0, |(i, _)| i);
     value[start..].to_string()
 }
 
@@ -852,7 +882,7 @@ mod testname_tests {
         assert!(
             result
                 .unwrap_err()
-                .contains("TestName must be alphanumeric")
+                .contains("TestName must be non-empty ASCII alphanumeric")
         );
     }
 
@@ -864,10 +894,19 @@ mod testname_tests {
 
     #[test]
     fn testname_rejects_empty() {
-        // Empty string: is_alphanumeric() on empty iterator returns true,
-        // so empty is technically valid. Test the actual behavior.
         let result = TestName::new("");
-        assert!(result.is_ok()); // empty passes validation
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("non-empty ASCII alphanumeric"));
+    }
+
+    #[test]
+    fn testname_rejects_non_ascii() {
+        for name in ["café", "benchmark_日本", "𝟙"] {
+            assert!(
+                TestName::new(name).is_err(),
+                "non-ASCII name should be rejected: {name}"
+            );
+        }
     }
 
     #[test]
@@ -881,6 +920,7 @@ mod testname_tests {
 /// Create a `BenchmarkResult` from a list of per-task JSON values.
 /// Used in benchmark tests to construct result objects from mock task data.
 #[cfg(test)]
+#[must_use]
 pub fn make_benchmark_result_from_tasks(tasks: Vec<serde_json::Value>) -> BenchmarkResult {
     BenchmarkResult {
         scores: BTreeMap::new(),

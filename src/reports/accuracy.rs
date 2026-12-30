@@ -2,7 +2,7 @@
 //! into the report-facing format.
 //!
 //! Moved from `shared.rs` (P6.1) to keep `shared.rs` focused on core types
-//! (BenchmarkResult, TaskResult, Score, etc.) and process management.
+//! (`BenchmarkResult`, `TaskResult`, Score, etc.) and process management.
 
 use crate::shared::{BenchmarkResult, BreakdownTable, Diagnostic, Score, ScoreUnit, ScoreValue};
 use anyhow::Result;
@@ -26,12 +26,13 @@ pub mod report_result_keys {
 ///
 /// # Arguments
 /// * `b` - The `BenchmarkResult` from the runner (with typed scores)
-/// * `primary_score_key` - The key in `b.scores` to use as primary (e.g., "pass_rate")
+/// * `primary_score_key` - The key in `b.scores` to use as primary (e.g., "`pass_rate`")
 /// * `primary_score_name` - The name to give the primary score in the output (e.g., "accuracy")
 /// * `include_total_correct` - If true, also emit "total" and "correct" integer scores
 ///   derived from raw data (for benchmarks that expect these)
 ///
 /// Returns a new `BenchmarkResult` with the renamed primary score and token scores.
+#[must_use]
 pub fn to_report_scores_from_result(
     b: &BenchmarkResult,
     primary_score_key: &str,
@@ -74,12 +75,12 @@ pub fn to_report_scores_from_result(
         let total = b
             .raw
             .get("total_tasks")
-            .and_then(|v| v.as_i64())
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or(0);
         let correct = b
             .raw
             .get("passed_tasks")
-            .and_then(|v| v.as_i64())
+            .and_then(serde_json::Value::as_i64)
             .unwrap_or(0);
         scores.insert(
             report_result_keys::TOTAL.to_string(),
@@ -98,8 +99,8 @@ pub fn to_report_scores_from_result(
 
 /// Build a benchmark result with overall accuracy/pass@1 and optional per-category breakdown.
 ///
-/// Reads aggregated scores from the typed `b.scores` path (pass_rate, output_tokens,
-/// thinking_tokens) which was already computed by `from_task_results()`. Only uses
+/// Reads aggregated scores from the typed `b.scores` path (`pass_rate`, `output_tokens`,
+/// `thinking_tokens`) which was already computed by `from_task_results()`. Only uses
 /// `b.raw.per_task` for per-category breakdown data when requested.
 ///
 /// This function replaces the former `utils::build_accuracy_result()` (no breakdowns)
@@ -122,12 +123,12 @@ pub fn build_accuracy_report(
             let total = b
                 .raw
                 .get("total_tasks")
-                .and_then(|v| v.as_i64())
+                .and_then(serde_json::Value::as_i64)
                 .unwrap_or(0);
             let correct = b
                 .raw
                 .get("passed_tasks")
-                .and_then(|v| v.as_i64())
+                .and_then(serde_json::Value::as_i64)
                 .unwrap_or(0);
             // Token counts from typed scores
             let output_tokens = b
@@ -153,7 +154,11 @@ pub fn build_accuracy_report(
                 let total = per_task.len() as i64;
                 let correct = per_task
                     .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .filter(|t| {
+                        t.get("passed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                    })
                     .count() as i64;
                 let pass_rate = if total > 0 {
                     correct as f64 / total as f64 * 100.0
@@ -162,33 +167,33 @@ pub fn build_accuracy_report(
                 };
                 let output_tokens: i64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
+                    .filter_map(|t| t.get("output_tokens").and_then(serde_json::Value::as_i64))
                     .sum();
                 let thinking_tokens: i64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
+                    .filter_map(|t| t.get("thinking_tokens").and_then(serde_json::Value::as_i64))
                     .sum();
                 (pass_rate, total, correct, output_tokens, thinking_tokens)
             } else {
                 let total = b
                     .raw
                     .get("total_tasks")
-                    .and_then(|v| v.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
                 let correct = b
                     .raw
                     .get("passed_tasks")
-                    .and_then(|v| v.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
                 let output_tokens = b
                     .raw
                     .get("output_tokens")
-                    .and_then(|v| v.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
                 let thinking_tokens = b
                     .raw
                     .get("thinking_tokens")
-                    .and_then(|v| v.as_i64())
+                    .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
                 let pass_rate = if total > 0 {
                     correct as f64 / total as f64 * 100.0
@@ -241,7 +246,7 @@ pub fn build_accuracy_report(
                 .to_string();
             let passed = task
                 .get("passed")
-                .and_then(|v| v.as_bool())
+                .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
 
             let (p, t) = cat_counts.entry(category).or_insert((0, 0));
@@ -264,12 +269,12 @@ pub fn build_accuracy_report(
                     BTreeMap::from([
                         (
                             primary_score_name.to_string(),
-                            Score::float(rate, ScoreUnit::Percent).display(format!("{:.1}%", rate)),
+                            Score::float(rate, ScoreUnit::Percent).display(format!("{rate:.1}%")),
                         ),
                         (
                             "instances".to_string(),
                             Score::integer(*total_cat, ScoreUnit::Count)
-                                .display(format!("{}/{}", passed, total_cat)),
+                                .display(format!("{passed}/{total_cat}")),
                         ),
                     ]),
                 );
@@ -284,18 +289,18 @@ pub fn build_accuracy_report(
         }
     }
 
+    let mut diagnostics = b.diagnostics.clone();
+    diagnostics.push(Diagnostic {
+        level: "info".to_string(),
+        message: format!("{label}: {correct} correct out of {total} ({pass_rate:.1}%)"),
+    });
+
     Ok(BenchmarkResult {
         scores,
         breakdowns,
-        error_classification: BTreeMap::new(),
-        artifacts: vec![],
-        diagnostics: vec![Diagnostic {
-            level: "info".to_string(),
-            message: format!(
-                "{}: {} correct out of {} ({:.1}%)",
-                label, correct, total, pass_rate
-            ),
-        }],
+        error_classification: b.error_classification.clone(),
+        artifacts: b.artifacts.clone(),
+        diagnostics,
         raw: b.raw.clone(),
     })
 }

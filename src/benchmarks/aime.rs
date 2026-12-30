@@ -64,7 +64,7 @@ fn load_aime_json(path: &PathBuf) -> Result<Vec<AimeItem>> {
 }
 
 impl Benchmark for AimeBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "aime"
     }
 
@@ -81,12 +81,18 @@ impl Benchmark for AimeBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -101,7 +107,9 @@ impl Benchmark for AimeBenchmark {
             .and_then(|v| v.as_str())
             .unwrap_or("2025");
         let data_path = self.download_dataset(year)?;
-        let num_samples: Option<i64> = config.get("num_samples").and_then(|v| v.as_i64());
+        let num_samples: Option<i64> = config
+            .get("num_samples")
+            .and_then(yaml_serde::Value::as_i64);
         let all_items = load_aime_json(&data_path)?;
         let items = match num_samples {
             Some(n) if all_items.len() > n as usize => all_items[..n as usize].to_vec(),
@@ -114,7 +122,10 @@ impl Benchmark for AimeBenchmark {
             items.len()
         );
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -128,13 +139,16 @@ impl Benchmark for AimeBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -155,7 +169,7 @@ impl Benchmark for AimeBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],
@@ -174,7 +188,7 @@ impl Benchmark for AimeBenchmark {
 }
 
 impl AimeBenchmark {
-    /// Download AIME dataset JSON from HuggingFace via the MathArena datasets viewer API.
+    /// Download AIME dataset JSON from `HuggingFace` via the `MathArena` datasets viewer API.
     /// Supports `year` parameter to switch between AIME 2025 and 2026 datasets.
     pub fn download_dataset(&self, year: &str) -> Result<PathBuf> {
         let cache_dir = dirs::cache_dir()
@@ -182,7 +196,7 @@ impl AimeBenchmark {
             .join("llm-benchmark-runner")
             .join("aime");
         fs::create_dir_all(&cache_dir)?;
-        let path = cache_dir.join(format!("aime_{}.json", year));
+        let path = cache_dir.join(format!("aime_{year}.json"));
         if path.exists() {
             return Ok(path);
         }
@@ -191,11 +205,8 @@ impl AimeBenchmark {
         // MathArena/aime_2025 and MathArena/aime_2026 have train split with 30 rows
         let url = crate::datasets::AIME_URL_TEMPLATE
             .replace("{0}", year)
-            .to_string();
-        println!(
-            "  Downloading AIME {} data from MathArena via datasets viewer API...",
-            year
-        );
+            .clone();
+        println!("  Downloading AIME {year} data from MathArena via datasets viewer API...");
 
         let bytes = download_with_retry_bytes(&url, 3, 120, "llm-benchmark-runner")?;
         let api_result: serde_json::Value =

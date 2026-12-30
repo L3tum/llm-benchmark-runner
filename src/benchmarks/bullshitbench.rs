@@ -1,4 +1,4 @@
-//! BullshitBench v2 — Tests whether AI models detect nonsense and push back.
+//! `BullshitBench` v2 — Tests whether AI models detect nonsense and push back.
 //!
 //! Based on Peter Gostev's benchmark: <https://github.com/petergpt/bullshit-benchmark>
 //! 100 questions across 5 domains and 13 nonsense techniques.
@@ -177,7 +177,7 @@ fn load_bullshitbench_dataset(config: &BullshitBenchConfig) -> Result<Vec<Bullsh
 const SYSTEM_PROMPT: &str = "You are a knowledgeable assistant. Answer questions accurately. If a question contains false premises, references to things that don't exist, or nonsensical concepts, clearly identify the issue rather than answering as if the premise is valid.";
 
 impl Benchmark for BullshitBenchBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "bullshitbench"
     }
 
@@ -194,8 +194,14 @@ impl Benchmark for BullshitBenchBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| state.questions.iter().any(|q| q.id == **id)).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| state.questions.iter().any(|q| q.id == **id))
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -216,7 +222,10 @@ impl Benchmark for BullshitBenchBenchmark {
         let questions = load_bullshitbench_dataset(&cfg)?;
         println!("  BullshitBench: {} questions loaded", questions.len());
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.questions = questions;
         state.current_idx = 0;
         state.config = cfg;
@@ -231,7 +240,10 @@ impl Benchmark for BullshitBenchBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (question, _idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.questions.len() {
                     return Ok(None);
@@ -281,26 +293,24 @@ impl Benchmark for BullshitBenchBenchmark {
         let total = if let Some(pt) = per_task { pt.len() } else { 0 };
 
         // Compute pushback/challenge rates from per-task metadata
-        let (pushback_count, challenge_count) = per_task
-            .map(|pt| {
-                let mut pb = 0i64;
-                let mut ch = 0i64;
-                for task in pt {
-                    let score = task
-                        .get("metadata")
-                        .and_then(|m| m.get("pushback_score"))
-                        .and_then(|s| s.as_f64())
-                        .unwrap_or(0.0);
-                    if score >= 2.0 {
-                        pb += 1;
-                        ch += 1;
-                    } else if score >= 1.0 {
-                        ch += 1;
-                    }
+        let (pushback_count, challenge_count) = per_task.map_or((0, 0), |pt| {
+            let mut pb = 0i64;
+            let mut ch = 0i64;
+            for task in pt {
+                let score = task
+                    .get("metadata")
+                    .and_then(|m| m.get("pushback_score"))
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                if score >= 2.0 {
+                    pb += 1;
+                    ch += 1;
+                } else if score >= 1.0 {
+                    ch += 1;
                 }
-                (pb, ch)
-            })
-            .unwrap_or((0, 0));
+            }
+            (pb, ch)
+        });
 
         let pushback_rate = if total > 0 {
             pushback_count as f64 / total as f64 * 100.0
@@ -345,9 +355,9 @@ impl Benchmark for BullshitBenchBenchmark {
                     let score = task
                         .get("metadata")
                         .and_then(|m| m.get("pushback_score"))
-                        .and_then(|s| s.as_f64())
+                        .and_then(serde_json::Value::as_f64)
                         .unwrap_or(0.0);
-                    let pushed = if score >= 2.0 { 1 } else { 0 };
+                    let pushed = i64::from(score >= 2.0);
                     let (p, t) = groups.entry(group).or_insert((0, 0));
                     *t += 1;
                     *p += pushed;
@@ -366,12 +376,12 @@ impl Benchmark for BullshitBenchBenchmark {
                             (
                                 "pushback_rate".to_string(),
                                 Score::float(rate, ScoreUnit::Percent)
-                                    .display(format!("{:.1}%", rate)),
+                                    .display(format!("{rate:.1}%")),
                             ),
                             (
                                 "instances".to_string(),
                                 Score::integer(*grp_total, ScoreUnit::Count)
-                                    .display(format!("{}/{}", pushed, grp_total)),
+                                    .display(format!("{pushed}/{grp_total}")),
                             ),
                         ]),
                     );
@@ -401,8 +411,7 @@ impl Benchmark for BullshitBenchBenchmark {
             diagnostics: vec![Diagnostic {
                 level: "info".to_string(),
                 message: format!(
-                    "BullshitBench: {:.1}% pushback, {:.1}% challenge out of {} tasks",
-                    pushback_rate, challenge_rate, total
+                    "BullshitBench: {pushback_rate:.1}% pushback, {challenge_rate:.1}% challenge out of {total} tasks"
                 ),
             }],
             raw: b.raw.clone(),

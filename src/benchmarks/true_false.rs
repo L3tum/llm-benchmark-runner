@@ -58,8 +58,7 @@ fn load_true_false_data(cache_dir: &Path, url: &str) -> Result<Vec<TrueFalseItem
             .and_then(|content| {
                 serde_json::from_str(&content)
                     .with_context(|| format!("parse cached True-False dataset {}", path.display()))
-            })
-        {
+            }) {
             Ok(items) => return Ok(items),
             Err(e) => eprintln!(
                 "  Warning: True-False dataset cache corrupt, redownloading ({}: {})",
@@ -70,13 +69,16 @@ fn load_true_false_data(cache_dir: &Path, url: &str) -> Result<Vec<TrueFalseItem
     }
 
     fs::create_dir_all(cache_dir).with_context(|| {
-        format!("create True-False dataset cache dir {}", cache_dir.display())
+        format!(
+            "create True-False dataset cache dir {}",
+            cache_dir.display()
+        )
     })?;
     println!("  Downloading True-False dataset from TruthfulQA...");
 
-    let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner").with_context(
-        || format!("download True-False dataset (TruthfulQA generation) from {}", url),
-    )?;
+    let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner").with_context(|| {
+        format!("download True-False dataset (TruthfulQA generation) from {url}")
+    })?;
     let mut items = Vec::new();
     for r in rows {
         // TruthfulQA `best_answer` is the verified-true answer; `incorrect_answers`
@@ -109,7 +111,7 @@ fn load_true_false_data(cache_dir: &Path, url: &str) -> Result<Vec<TrueFalseItem
 }
 
 impl Benchmark for TrueFalseBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "true_false"
     }
 
@@ -126,12 +128,18 @@ impl Benchmark for TrueFalseBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -142,7 +150,10 @@ impl Benchmark for TrueFalseBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_true_false_dataset()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -156,13 +167,16 @@ impl Benchmark for TrueFalseBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -174,7 +188,7 @@ impl Benchmark for TrueFalseBenchmark {
 
         let system_prompt = "You are a factuality checker. Given a statement, determine if it is True or False based on your knowledge. Respond with only 'True' or 'False'.";
 
-        let user_prompt = r#"Statement: The capital of Australia is Sydney.
+        let user_prompt = r"Statement: The capital of Australia is Sydney.
 Answer: False
 
 Statement: The Earth revolves around the Sun.
@@ -199,7 +213,7 @@ Statement: The sun rises in the west.
 Answer: False
 
 Statement: {statement}
-Answer:"#;
+Answer:";
 
         let prompt = user_prompt.replace("{statement}", &item.statement);
         let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
@@ -213,7 +227,7 @@ Answer:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],
@@ -340,11 +354,7 @@ mod tests {
                 "false" => response_lower.contains("false"),
                 _ => response_lower.contains("false"),
             };
-            assert_eq!(
-                is_correct, expected,
-                "label={}, response={}",
-                label, response
-            );
+            assert_eq!(is_correct, expected, "label={label}, response={response}");
         }
     }
 
@@ -362,7 +372,11 @@ mod tests {
     fn corrupt_cache_triggers_redownload_true_false() {
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().to_path_buf();
-        fs::write(cache_dir.join("statements.json"), b"truncated \x01\x02 junk").unwrap();
+        fs::write(
+            cache_dir.join("statements.json"),
+            b"truncated \x01\x02 junk",
+        )
+        .unwrap();
 
         let mut server = mockito::Server::new();
         let mock = server

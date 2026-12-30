@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
-/// Single SuperGPQA item from the JSONL dataset.
+/// Single `SuperGPQA` item from the JSONL dataset.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct SuperGpqaItem {
     uuid: String,
@@ -110,16 +110,15 @@ fn group_all(items: Vec<SuperGpqaItem>) -> GroupedData {
     (by_discipline, by_field, by_subfield, by_difficulty)
 }
 
-/// Build the CoT multiple-choice prompt for a SuperGPQA question.
+/// Build the `CoT` multiple-choice prompt for a `SuperGPQA` question.
 ///
-/// SuperGPQA questions have up to 10 options (A–J), not just four, so option
+/// `SuperGPQA` questions have up to 10 options (A–J), not just four, so option
 /// labels are derived from the index rather than sliced from a fixed string.
 fn build_prompt(question_text: &str, options: &[String], discipline: &str) -> String {
     let mut prompt = format!(
-        "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
-        discipline
+        "The following are multiple choice questions (with answers) about {discipline}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n"
     );
-    prompt.push_str(&format!("Question: {}\nOptions: ", question_text));
+    prompt.push_str(&format!("Question: {question_text}\nOptions: "));
     for (i, opt) in options.iter().enumerate() {
         let label = (b'A' + i.min(25) as u8) as char;
         prompt.push_str(&format!("{label}: {opt}\n"));
@@ -129,7 +128,7 @@ fn build_prompt(question_text: &str, options: &[String], discipline: &str) -> St
 }
 
 impl Benchmark for SuperGpqaBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "supergpqa"
     }
 
@@ -142,7 +141,10 @@ impl Benchmark for SuperGpqaBenchmark {
     }
 
     fn progress(&self) -> Option<(usize, usize)> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some((state.current_idx, state.items.len()))
     }
 
@@ -151,12 +153,18 @@ impl Benchmark for SuperGpqaBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -166,7 +174,9 @@ impl Benchmark for SuperGpqaBenchmark {
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let num_samples: Option<i64> = config.get("num_samples").and_then(|v| v.as_i64());
+        let num_samples: Option<i64> = config
+            .get("num_samples")
+            .and_then(yaml_serde::Value::as_i64);
         let data_path = self.download_dataset()?;
         let all_items = load_jsonl_data(&data_path)?;
 
@@ -191,8 +201,7 @@ impl Benchmark for SuperGpqaBenchmark {
                     result.push(s.clone());
                 } else {
                     eprintln!(
-                        "  WARNING: SuperGPQA discipline '{}' not found. Available: {:?}",
-                        s, available_disciplines
+                        "  WARNING: SuperGPQA discipline '{s}' not found. Available: {available_disciplines:?}"
                     );
                 }
             }
@@ -214,13 +223,19 @@ impl Benchmark for SuperGpqaBenchmark {
         }
 
         // Shuffle with seed
-        let seed = config.get("seed").and_then(|v| v.as_i64()).unwrap_or(42);
+        let seed = config
+            .get("seed")
+            .and_then(yaml_serde::Value::as_i64)
+            .unwrap_or(42);
         let mut rng = StdRng::seed_from_u64(seed as u64);
         items.shuffle(&mut rng);
 
         println!("Evaluating SuperGPQA: {} total questions", items.len());
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.wrong_classes = BTreeMap::new();
@@ -237,13 +252,16 @@ impl Benchmark for SuperGpqaBenchmark {
         use crate::benchmarks::answer_classifier::classify_wrong_answer;
 
         let (q, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -275,7 +293,10 @@ impl Benchmark for SuperGpqaBenchmark {
         if !is_correct {
             let wrong_class =
                 classify_wrong_answer(&response, &question_text, expected.unwrap_or('?'), pred);
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let counter = state.wrong_classes.entry(wrong_class).or_insert(0);
             *counter += 1;
         }
@@ -290,7 +311,7 @@ impl Benchmark for SuperGpqaBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 categories,
@@ -388,7 +409,7 @@ fn extract_answer(text: &str) -> Option<char> {
                 // A word is last if the text after the match contains no more alphabetic characters
                 // (i.e., only whitespace and punctuation remain).
                 let is_pronoun = letter == 'I' || letter == 'A' || letter == 'J';
-                let is_last_word = !text[start + 1..].chars().any(|c| c.is_alphabetic());
+                let is_last_word = !text[start + 1..].chars().any(char::is_alphabetic);
 
                 if !is_pronoun || is_last_word {
                     last_letter = Some(letter);
@@ -422,7 +443,10 @@ mod tests {
             let item = SuperGpqaItem {
                 uuid: uuid.to_string(),
                 question: question.to_string(),
-                options: options.iter().map(|s| s.to_string()).collect(),
+                options: options
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect(),
                 answer: "A".to_string(),
                 answer_letter: answer_letter.to_string(),
                 discipline: discipline.to_string(),
@@ -441,7 +465,7 @@ mod tests {
         // SuperGPQA questions have up to 10 options (A–J); the old
         // `choice_map = "ABCD"` sliced panicked at option index 4. Regression
         // guard for the 10-option shape found in the real dataset.
-        let options: Vec<String> = (0..10).map(|i| format!("opt {}", i)).collect();
+        let options: Vec<String> = (0..10).map(|i| format!("opt {i}")).collect();
         let prompt = build_prompt("What is X?", &options, "Physics");
         assert!(prompt.contains("A: opt 0"));
         assert!(prompt.contains("E: opt 4"));

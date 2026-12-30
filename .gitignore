@@ -44,3 +44,8 @@ tmp/
 
 # ---------- Planning ----------
 plans/
+
+# ---------- Python ----------
+__pycache__/
+*.pyc
+*.pyo

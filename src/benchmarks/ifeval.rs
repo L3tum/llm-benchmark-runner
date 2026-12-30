@@ -63,7 +63,7 @@ fn load_ifeval_dataset() -> Result<Vec<IFEvalRow>> {
     load_ifeval_data(&cache_dir, IFEVAL_URL)
 }
 
-/// Load IFEval from the local cache or download it. A corrupt or truncated
+/// Load `IFEval` from the local cache or download it. A corrupt or truncated
 /// cache entry (e.g. from an interrupted download) is replaced by a fresh
 /// download instead of failing the run.
 ///
@@ -80,9 +80,9 @@ fn load_ifeval_data(cache_dir: &Path, url: &str) -> Result<Vec<IFEvalRow>> {
             .and_then(|content| {
                 parse_ifeval_jsonl(&content)
                     .with_context(|| format!("parse cached IFEval {}", path.display()))
-            })
-        {
-            Ok(rows) => return Ok(rows),
+            }) {
+            Ok(rows) if !rows.is_empty() => return Ok(rows),
+            Ok(_) => eprintln!("  Warning: IFEval cache is empty, redownloading"),
             Err(e) => eprintln!(
                 "  Warning: IFEval cache corrupt, redownloading ({}: {})",
                 path.display(),
@@ -94,16 +94,24 @@ fn load_ifeval_data(cache_dir: &Path, url: &str) -> Result<Vec<IFEvalRow>> {
     fs::create_dir_all(cache_dir)
         .with_context(|| format!("create IFEval cache dir {}", cache_dir.display()))?;
     println!("  Downloading IFEval dataset...");
-    let bytes =
-        download_with_retry_bytes(url, 3, 60, "llm-benchmark-runner").with_context(
-            || format!("download IFEval from {}", url),
-        )?;
+    let bytes = download_with_retry_bytes(url, 3, 60, "llm-benchmark-runner")
+        .with_context(|| format!("download IFEval from {url}"))?;
+    let rows = parse_ifeval_jsonl(&String::from_utf8_lossy(&bytes))
+        .with_context(|| format!("parse IFEval download from {url}"))?;
+    if rows.is_empty() {
+        anyhow::bail!("IFEval download contains no rows");
+    }
     let tmp_path = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, &bytes)?;
-    fs::rename(&tmp_path, &path).context("failed to rename IFEval download")?;
-    parse_ifeval_jsonl(&String::from_utf8_lossy(&bytes)).with_context(
-        || format!("parse IFEval download from {}", url),
-    )
+    let write_result = (|| -> Result<()> {
+        fs::write(&tmp_path, &bytes)?;
+        fs::rename(&tmp_path, &path).context("failed to rename IFEval download")?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result?;
+    Ok(rows)
 }
 
 /// Parse a JSONL document (one JSON object per line) into rows.
@@ -116,15 +124,20 @@ fn parse_ifeval_jsonl(content: &str) -> Result<Vec<IFEvalRow>> {
 
 fn create_verifiers(instruction_ids: &[String], prompt: &str) -> Vec<InstructionVerifier> {
     let keyword = extract_keyword_from_prompt(prompt);
-    let mut verifiers = Vec::new();
-
-    for id in instruction_ids {
-        if let Some(verifier) = create_single_verifier(id, keyword.as_deref()) {
-            verifiers.push(verifier);
-        }
-    }
-
-    verifiers
+    instruction_ids
+        .iter()
+        .map(|id| {
+            create_single_verifier(id, keyword.as_deref()).unwrap_or_else(|| {
+                // Keep unknown instructions in the denominator and make them
+                // fail explicitly. Silently dropping them could turn a
+                // partially supported response into a perfect score.
+                InstructionVerifier {
+                    id: id.clone(),
+                    check_fn: Arc::new(|_| false),
+                }
+            })
+        })
+        .collect()
 }
 
 fn create_single_verifier(id: &str, keyword: Option<&str>) -> Option<InstructionVerifier> {
@@ -201,39 +214,11 @@ fn create_single_verifier(id: &str, keyword: Option<&str>) -> Option<Instruction
         // Format constraints
         "write_in_all_caps" => Some(InstructionVerifier {
             id: id.to_string(),
-            check_fn: Arc::new(|text| {
-                let words: Vec<&str> = text.split_whitespace().collect();
-                if words.is_empty() {
-                    return false;
-                }
-                let upper = words
-                    .iter()
-                    .filter(|w| w.chars().any(|c| c.is_alphabetic()))
-                    .count();
-                upper as f64 / words.len() as f64 > 0.9
-            }),
+            check_fn: Arc::new(|text| text_has_case(text, true)),
         }),
         "write_in_lowercase" => Some(InstructionVerifier {
             id: id.to_string(),
-            check_fn: Arc::new(|text| {
-                let words: Vec<&str> = text.split_whitespace().collect();
-                if words.is_empty() {
-                    return false;
-                }
-                let lower = words
-                    .iter()
-                    .filter(|w| w.chars().any(|c| c.is_alphabetic()))
-                    .count();
-                let alpha_words: Vec<&str> = words
-                    .iter()
-                    .filter(|w| w.chars().any(|c| c.is_alphabetic()))
-                    .copied()
-                    .collect();
-                if alpha_words.is_empty() {
-                    return false;
-                }
-                lower as f64 / alpha_words.len() as f64 > 0.9
-            }),
+            check_fn: Arc::new(|text| text_has_case(text, false)),
         }),
 
         _ => None,
@@ -256,7 +241,7 @@ fn keyword_count(text: &str, keyword: &str) -> usize {
     re.find_iter(&text_lower).count()
 }
 
-/// Extract the target keyword from an IFEval prompt.
+/// Extract the target keyword from an `IFEval` prompt.
 /// Matches patterns like: keyword 'X', word "X", the keyword 'X', the word "X".
 fn extract_keyword_from_prompt(prompt: &str) -> Option<String> {
     use regex::Regex;
@@ -266,20 +251,79 @@ fn extract_keyword_from_prompt(prompt: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// Check the actual case of cased characters. Digits and punctuation are
+/// ignored, but at least one upper- or lowercase character is required.
+fn text_has_case(text: &str, uppercase: bool) -> bool {
+    let mut has_cased_character = false;
+    for c in text.chars() {
+        if c.is_uppercase() {
+            has_cased_character = true;
+            if !uppercase {
+                return false;
+            }
+        } else if c.is_lowercase() {
+            has_cased_character = true;
+            if uppercase {
+                return false;
+            }
+        } else if c.is_alphabetic() {
+            // Titlecase and other cased Unicode characters need not report
+            // either is_uppercase() or is_lowercase(). If their case mappings
+            // differ, they are cased characters and cannot satisfy either
+            // uniform-case check. Uncased scripts have identical mappings and
+            // are ignored just like punctuation.
+            let upper: String = c.to_uppercase().collect();
+            let lower: String = c.to_lowercase().collect();
+            if upper != lower {
+                return false;
+            }
+        }
+    }
+    has_cased_character
+}
+
+/// Return true for a line with a real list marker and item text. Both
+/// numbered/lettered markers (`1.`, `2)`, `a.`) and common bullets are
+/// accepted; arbitrary prose beginning with a letter is not a list item.
+fn is_list_item_line(line: &str) -> bool {
+    let line = line.trim_start();
+
+    for marker in ["-", "*", "+"] {
+        if let Some(rest) = line.strip_prefix(marker)
+            && rest.chars().next().is_some_and(char::is_whitespace)
+            && !rest.trim().is_empty()
+        {
+            return true;
+        }
+    }
+
+    let Some(marker_end) = line.find(['.', ')']) else {
+        return false;
+    };
+    let marker = &line[..marker_end];
+    let after_marker = &line[marker_end + 1..];
+    if !after_marker.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let item_text = after_marker.trim();
+    if item_text.is_empty() {
+        return false;
+    }
+
+    (!marker.is_empty() && marker.chars().all(|c| c.is_ascii_digit()))
+        || (marker.len() == 1
+            && marker
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic()))
+}
+
 fn contains_numbered_list(text: &str, count: usize) -> bool {
-    let numbered = text
-        .lines()
-        .filter(|l| {
-            let l = l.trim();
-            l.starts_with(|c: char| c.is_numeric())
-                || l.starts_with(|c: char| c.is_ascii_lowercase())
-        })
-        .count();
-    numbered >= count
+    text.lines().filter(|line| is_list_item_line(line)).count() >= count
 }
 
 impl Benchmark for IFEvalBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ifeval"
     }
 
@@ -292,7 +336,10 @@ impl Benchmark for IFEvalBenchmark {
     }
 
     fn progress(&self) -> Option<(usize, usize)> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some((state.current_idx, state.items.len()))
     }
 
@@ -301,12 +348,18 @@ impl Benchmark for IFEvalBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -317,7 +370,10 @@ impl Benchmark for IFEvalBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let dataset = load_ifeval_dataset()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = dataset;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -331,13 +387,16 @@ impl Benchmark for IFEvalBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (row, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -352,7 +411,7 @@ impl Benchmark for IFEvalBenchmark {
         // Skip if no verifiers implemented
         if verifiers.is_empty() {
             return Ok(Some(
-                TaskResult::new(format!("task-{}", idx), false, 0.0, vec![]).with_metadata(Some(
+                TaskResult::new(format!("task-{idx}"), false, 0.0, vec![]).with_metadata(Some(
                     serde_json::json!({
                         "skipped": true,
                         "instruction_ids": row.instruction_ids,
@@ -384,9 +443,9 @@ impl Benchmark for IFEvalBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 all_followed,
-                followed as f64 / total as f64,
+                f64::from(followed) / f64::from(total),
                 row.instruction_ids.clone(),
             )
             .with_metadata(Some(serde_json::json!({
@@ -468,8 +527,22 @@ mod tests {
     #[test]
     fn contains_numbered_list_empty() {
         assert!(!contains_numbered_list("", 1));
-        // NOTE: impl counts any line starting with a lowercase letter as a list item.
-        assert!(contains_numbered_list("no list here", 1));
+        assert!(!contains_numbered_list("no list here", 1));
+        assert!(!contains_numbered_list("This is prose, not a list.", 1));
+        assert!(!contains_numbered_list("1. \n2. ", 2));
+    }
+
+    #[test]
+    fn contains_numbered_list_requires_markers_and_item_text() {
+        assert!(contains_numbered_list("1) first\n2) second", 2));
+        assert!(contains_numbered_list("- first\n* second", 2));
+        assert!(!contains_numbered_list("This is prose 1. not a list", 1));
+        assert!(!contains_numbered_list("a. \nb. ", 2));
+        assert!(!contains_numbered_list(
+            "1.2 is a version\n3.4 is another",
+            2
+        ));
+        assert!(!contains_numbered_list("1.First\n2.Second", 2));
     }
 
     // --- create_single_verifier tests ---
@@ -479,7 +552,7 @@ mod tests {
         let verifier = create_single_verifier("word_count_more_than_20", None).unwrap();
         let short = "hello world";
         let long = (0..25)
-            .map(|i| format!("word{}", i))
+            .map(|i| format!("word{i}"))
             .collect::<Vec<_>>()
             .join(" ");
         assert!(!(verifier.check_fn)(short));
@@ -491,7 +564,7 @@ mod tests {
         let verifier = create_single_verifier("word_count_less_than_20", None).unwrap();
         let short = "hello world";
         let long = (0..25)
-            .map(|i| format!("word{}", i))
+            .map(|i| format!("word{i}"))
             .collect::<Vec<_>>()
             .join(" ");
         assert!((verifier.check_fn)(short));
@@ -502,11 +575,11 @@ mod tests {
     fn create_single_verifier_word_count_equal_to_20() {
         let verifier = create_single_verifier("word_count_equal_to_20", None).unwrap();
         let exact = (0..20)
-            .map(|i| format!("word{}", i))
+            .map(|i| format!("word{i}"))
             .collect::<Vec<_>>()
             .join(" ");
         let off_by_one = (0..21)
-            .map(|i| format!("word{}", i))
+            .map(|i| format!("word{i}"))
             .collect::<Vec<_>>()
             .join(" ");
         assert!((verifier.check_fn)(&exact));
@@ -549,20 +622,22 @@ mod tests {
     fn create_single_verifier_write_in_all_caps() {
         let verifier = create_single_verifier("write_in_all_caps", None).unwrap();
         assert!((verifier.check_fn)("HELLO WORLD TEST"));
-        // NOTE: impl counts words containing any alphabetic char, so lowercase passes too.
-        assert!((verifier.check_fn)("hello world test"));
-        assert!((verifier.check_fn)("HELLO WORLD Test"));
-        // Fails only when too many words lack alphabetic characters.
+        assert!((verifier.check_fn)("HELLO, WORLD! 123"));
+        assert!(!(verifier.check_fn)("hello world test"));
+        assert!(!(verifier.check_fn)("HELLO WORLD Test"));
         assert!(!(verifier.check_fn)("!!! ??? ### 123"));
+        assert!(!(verifier.check_fn)(""));
     }
 
     #[test]
     fn create_single_verifier_write_in_lowercase() {
         let verifier = create_single_verifier("write_in_lowercase", None).unwrap();
         assert!((verifier.check_fn)("hello world test"));
-        // NOTE: impl requires only that alphabetic words exist.
-        assert!((verifier.check_fn)("HELLO WORLD TEST"));
+        assert!((verifier.check_fn)("hello, world! 123"));
+        assert!(!(verifier.check_fn)("HELLO WORLD TEST"));
+        assert!(!(verifier.check_fn)("hello WORLD"));
         assert!(!(verifier.check_fn)("123 456 789"));
+        assert!(!(verifier.check_fn)(""));
     }
 
     #[test]
@@ -601,14 +676,19 @@ mod tests {
     // --- create_verifiers tests ---
 
     #[test]
-    fn create_verifiers_filters_unknown() {
+    fn create_verifiers_keeps_unknown_as_failed_instructions() {
         let ids = vec![
             "word_count_more_than_20".to_string(),
             "unknown_instruction".to_string(),
             "write_in_lowercase".to_string(),
         ];
         let verifiers = create_verifiers(&ids, "");
-        assert_eq!(verifiers.len(), 2);
+        assert_eq!(verifiers.len(), 3);
+        let unknown = verifiers
+            .iter()
+            .find(|v| v.id == "unknown_instruction")
+            .unwrap();
+        assert!(!(unknown.check_fn)("any response"));
     }
 
     #[test]
@@ -720,6 +800,30 @@ mod tests {
             "error should name the dataset: {msg}"
         );
         mock.assert(); // proves the download was attempted (redownload path)
+    }
+
+    #[test]
+    fn empty_cache_is_replaced_by_a_valid_download() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().to_path_buf();
+        let path = cache_dir.join("ifeval_input_data.jsonl");
+        fs::write(&path, "").unwrap();
+        let row =
+            "{\"prompt\":\"write words\",\"instruction_id_list\":[\"word_count_more_than_20\"]}\n";
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/ifeval_input_data.jsonl")
+            .with_status(200)
+            .with_body(row)
+            .create();
+        let loaded = load_ifeval_data(
+            &cache_dir,
+            &format!("{}/ifeval_input_data.jsonl", server.url()),
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), row);
+        mock.assert();
     }
 
     #[test]

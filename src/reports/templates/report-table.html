@@ -1,0 +1,21 @@
+<div class="breakdown-table">
+    <h4>{{ bd.title }}{% if !bd.show_model %} (aggregate){% endif %}</h4>
+    <table>
+        <thead>
+            <tr>
+                {% if bd.show_model %}<th>Model</th>{% endif %}
+                <th>Row</th>
+                {% for metric in bd.metric_columns %}<th>{{ metric }}</th>{% endfor %}
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in bd.rows %}
+            <tr>
+                {% if bd.show_model %}<td>{{ row.model }}</td>{% endif %}
+                <td>{{ row.row_key }}</td>
+                {% for value in row.values %}<td>{{ value }}</td>{% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>

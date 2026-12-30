@@ -7,8 +7,25 @@ pub struct LogprobEntry {
     pub logprob: f64,
 }
 
+/// A logprob candidate annotated with its original position in the
+/// completion's `logprobs.content` array.
+///
+/// `LogprobEntry` intentionally remains unchanged for callers of the legacy
+/// flat API.  The positioned API below retains the content-array index even
+/// when the same token occurs at more than one position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionedLogprobEntry {
+    #[serde(alias = "token_index", alias = "index", alias = "token_position")]
+    pub position: usize,
+    pub token: String,
+    pub logprob: f64,
+}
+
+/// Backwards-compatible descriptive alias for the positioned representation.
+pub type LogprobEntryWithPosition = PositionedLogprobEntry;
+
 /// A structured tool call from a chat completion response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -93,17 +110,21 @@ pub struct Client {
     http: reqwest::blocking::Client,
     model_params: Option<serde_json::Map<String, serde_json::Value>>,
     /// Accumulated conversation history for multi-turn tool-use sessions.
-    /// Each entry is a message JSON object (role + content + optional tool_calls).
+    /// Each entry is a message JSON object (role + content + optional `tool_calls`).
     history: Vec<serde_json::Value>,
     /// Timestamp of the last successful health check, used to avoid redundant
-    /// per-benchmark health-check roundtrips (see runner::wait_for_health).
+    /// per-benchmark health-check roundtrips (see `runner::wait_for_health`).
     last_healthy: std::sync::Mutex<Option<std::time::Instant>>,
     /// Minimum interval between requests (rate limiting), and the time of the
     /// last request. Set via `set_rate_limit` from the model config.
     rate_limit: std::sync::Mutex<(std::time::Duration, Option<std::time::Instant>)>,
     /// Optional shared pacer for aggregate (cross-worker) rate limiting.
     /// `Mutex` (not just the `Arc`) because it is set after construction, mirroring `rate_limit`.
-    shared_pacing: std::sync::Mutex<Option<std::sync::Arc<PacingState>> >,
+    shared_pacing: std::sync::Mutex<Option<std::sync::Arc<PacingState>>>,
+    /// Positioned form of the most recent legacy logprob response.  The
+    /// `TokenTracker` compatibility wrapper still returns flat entries, but KLD
+    /// can retrieve the original content positions without a second HTTP call.
+    last_positioned_logprobs: std::sync::Mutex<Option<Vec<PositionedLogprobEntry>>>,
 }
 
 fn rough_token_count(text: &str) -> u64 {
@@ -164,18 +185,136 @@ fn token_usage_from_response(
     (output_tokens, thinking_tokens)
 }
 fn is_local_host(host: Option<&str>) -> bool {
-    matches!(
-        host,
-        Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("0.0.0.0")
+    matches!(host, Some("localhost" | "127.0.0.1" | "::1" | "0.0.0.0"))
+}
+
+/// Return true for IP addresses that must not be contacted by a redirect.
+/// This includes loopback, private, link-local, unspecified, unique-local,
+/// and IPv4-mapped-IPv6 forms of those addresses.
+fn is_unsafe_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_unsafe_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Check literal hosts before doing DNS resolution. `Url::host_str` retains
+/// brackets around IPv6 literals, so remove them before parsing.
+fn is_unsafe_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    matches!(literal.parse::<std::net::IpAddr>(), Ok(ip) if is_unsafe_ip(ip))
+}
+
+/// Resolve a host for SSRF validation. Production uses the system resolver;
+/// unit tests use literals only so tests never depend on live DNS.
+#[cfg(not(test))]
+fn resolve_host_for_validation(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    (host, port)
+        .to_socket_addrs()
+        .map(std::iter::Iterator::collect)
+        .map_err(|e| anyhow::anyhow!("Failed to resolve URL host '{host}': {e}"))
+}
+
+#[cfg(test)]
+fn resolve_host_for_validation(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::{IpAddr, SocketAddr};
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    Ok(Vec::new())
+}
+
+/// Validate a redirect target using the same rules as the download SSRF
+/// validator: HTTPS only, no private/reserved literal, and no private/reserved
+/// address anywhere in the DNS answer.
+#[cfg(test)]
+fn validate_url(url: &str) -> Result<()> {
+    validate_url_with_resolver(url, resolve_host_for_validation)
+}
+
+/// Injectable-resolver form of `validate_url` for deterministic DNS-rebinding
+/// tests. Any unsafe address in a multi-address DNS answer is rejected.
+fn validate_url_with_resolver<R>(url: &str, resolve: R) -> Result<()>
+where
+    R: FnOnce(&str, u16) -> Result<Vec<std::net::SocketAddr>>,
+{
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| anyhow::anyhow!("Invalid redirect URL '{url}': {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow::anyhow!(
+            "Redirect URL scheme '{}' not allowed (only https:// permitted): {}",
+            parsed.scheme(),
+            url
+        ));
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("Redirect URL has no host: {url}"))?;
+    if is_unsafe_host(host) {
+        return Err(anyhow::anyhow!(
+            "Redirect URL host '{host}' is a private/reserved address: {url}"
+        ));
+    }
+
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Some(unsafe_addr) = resolve(host, port)?
+        .into_iter()
+        .find(|addr| is_unsafe_ip(addr.ip()))
+    {
+        return Err(anyhow::anyhow!(
+            "Redirect URL host '{host}' resolved to a private/reserved address {unsafe_addr}: {url}"
+        ));
+    }
+    Ok(())
+}
+
+/// Build a redirect policy with an injectable resolver. The resolver is shared
+/// by all hops, and every target is checked before reqwest follows it.
+fn redirect_policy_with_resolver<R>(resolve: R) -> reqwest::redirect::Policy
+where
+    R: Fn(&str, u16) -> Result<Vec<std::net::SocketAddr>> + Send + Sync + 'static,
+{
+    reqwest::redirect::Policy::custom(
+        move |attempt: reqwest::redirect::Attempt| -> reqwest::redirect::Action {
+            if attempt.previous().len() > 10 {
+                return attempt.error("Too many redirects (max 10)");
+            }
+            let target = attempt.url();
+            let validation =
+                validate_url_with_resolver(target.as_str(), |host, port| resolve(host, port));
+            match validation {
+                Ok(()) => attempt.follow(),
+                Err(error) => {
+                    eprintln!("  Refusing redirect to unsafe target {target}: {error}");
+                    attempt.error(format!("Redirect target failed validation: {error}"))
+                }
+            }
+        },
     )
 }
 
 /// Per-request timeout. Covers the whole request lifecycle in reqwest terms:
 /// connecting, sending, waiting for headers, AND reading the full response
-/// body. Raised from 120s to 300s because long CoT generations on the
+/// body. Raised from 120s to 300s because long `CoT` generations on the
 /// external server can exceed 120s, and mid-stream aborts contributed to
 /// Ollama's cross-request KV-cache contamination (ollama/ollama#17475).
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// Shared, pooled HTTP client. A single `reqwest::blocking::Client` reuses
 /// connections and TLS sessions across all models/benchmarks instead of building
@@ -183,8 +322,12 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300)
 fn pooled_http_client() -> reqwest::blocking::Client {
     static POOL: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
+        // reqwest follows redirects by default. Validate every destination with
+        // the full SSRF validator, including DNS answers and the HTTPS scheme.
+        let redirect_policy = redirect_policy_with_resolver(resolve_host_for_validation);
         reqwest::blocking::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .redirect(redirect_policy)
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
@@ -239,6 +382,7 @@ pub struct PacingState {
 impl PacingState {
     /// Create a pacer enforcing at most one send per `interval`.
     /// A zero interval disables pacing (acquire returns immediately).
+    #[must_use]
     pub fn new(interval: std::time::Duration) -> Self {
         Self {
             interval_ns: interval.as_nanos() as u64,
@@ -275,14 +419,12 @@ impl PacingState {
             let now = self.now_ns();
             let cur = self.next_slot_ns.load(std::sync::atomic::Ordering::SeqCst);
             let (granted, next) = Self::alloc_slot(interval, cur, now);
-            match self
-                .next_slot_ns
-                .compare_exchange_weak(
-                    cur,
-                    next,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                ) {
+            match self.next_slot_ns.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
                 Ok(_) => {
                     let wait = granted.saturating_sub(now);
                     if wait > 0 {
@@ -315,8 +457,7 @@ impl Client {
         // prompts and model outputs are sensitive.
         if base_url.scheme() == "http" && !is_local_host(base_url.host_str()) {
             eprintln!(
-                "⚠️  WARNING: proxy URL uses unencrypted HTTP: {}. Use HTTPS in production.",
-                base_url
+                "⚠️  WARNING: proxy URL uses unencrypted HTTP: {base_url}. Use HTTPS in production."
             );
         }
         let http = pooled_http_client();
@@ -333,6 +474,7 @@ impl Client {
             last_healthy: std::sync::Mutex::new(None),
             rate_limit: std::sync::Mutex::new((std::time::Duration::ZERO, None)),
             shared_pacing: std::sync::Mutex::new(None),
+            last_positioned_logprobs: std::sync::Mutex::new(None),
         })
     }
 
@@ -356,7 +498,10 @@ impl Client {
             ),
             // Sessions inherit the model's shared pacer so parallel workers
             // stay within one aggregate provider rate (see PacingState).
-            shared_pacing: std::sync::Mutex::new(self.shared_pacing.lock().ok().and_then(|g| g.clone())),
+            shared_pacing: std::sync::Mutex::new(
+                self.shared_pacing.lock().ok().and_then(|g| g.clone()),
+            ),
+            last_positioned_logprobs: std::sync::Mutex::new(None),
         }
     }
 
@@ -399,7 +544,7 @@ impl Client {
         if let Some(last) = last {
             let elapsed = last.elapsed();
             if elapsed < interval {
-                std::thread::sleep(interval - elapsed);
+                std::thread::sleep(interval.checked_sub(elapsed).unwrap());
             }
         }
         if let Ok(mut guard) = self.rate_limit.lock() {
@@ -467,11 +612,15 @@ impl Client {
                     if !err.transient || attempt == CHAT_MAX_ATTEMPTS {
                         return Err(err.into_error(attempt));
                     }
-                    let delay =
-                        std::time::Duration::from_millis(500u64.saturating_mul(1u64 << (attempt - 1)));
+                    let delay = std::time::Duration::from_millis(
+                        500u64.saturating_mul(1u64 << (attempt - 1)),
+                    );
                     eprintln!(
                         "  Chat request failed: {} (retry {}/{} in {}ms)",
-                        err.inner, attempt, CHAT_MAX_ATTEMPTS, delay.as_millis()
+                        err.inner,
+                        attempt,
+                        CHAT_MAX_ATTEMPTS,
+                        delay.as_millis()
                     );
                     std::thread::sleep(delay);
                 }
@@ -500,10 +649,13 @@ impl Client {
                 } else {
                     "transport error".to_string()
                 };
+                let message = format!("{kind}: {e}");
                 return Err(ChatAttemptError {
                     // Transport failure (timeout, connection reset, DNS...): transient.
-                    transient: true,
-                    inner: anyhow::anyhow!("{}: {}", kind, e),
+                    // Preserve reqwest's source chain so redirect validation
+                    // errors remain visible to callers and tests.
+                    transient: !e.is_redirect(),
+                    inner: anyhow::Error::new(e).context(message),
                 });
             }
         };
@@ -515,7 +667,7 @@ impl Client {
             let transient = code == 429 || (500..600).contains(&code);
             return Err(ChatAttemptError {
                 transient,
-                inner: anyhow::anyhow!("API error: {}", status),
+                inner: anyhow::anyhow!("API error: {status}"),
             });
         }
         let response: ChatResponse = match resp.json() {
@@ -536,7 +688,7 @@ impl Client {
                 };
                 return Err(ChatAttemptError {
                     transient: true,
-                    inner: anyhow::anyhow!("{}: {}", kind, e),
+                    inner: anyhow::anyhow!("{kind}: {e}"),
                 });
             }
         };
@@ -594,12 +746,12 @@ impl Client {
             .map(|(logprobs, _, _)| logprobs)
     }
 
-    pub fn chat_completion_logprobs_with_usage(
+    fn request_positioned_logprobs(
         &self,
         model_name: &str,
         system: &str,
         user: &str,
-    ) -> Result<(Vec<LogprobEntry>, Option<u64>, Option<u64>)> {
+    ) -> Result<(Vec<PositionedLogprobEntry>, Option<u64>, Option<u64>)> {
         let mut req = self.build_base_body(
             model_name,
             &[
@@ -628,18 +780,98 @@ impl Client {
         if let Some(logprobs) = &response.choices[0].logprobs
             && let Some(content) = &logprobs.content
         {
-            // Aggregate logprobs from ALL tokens in the response, not just the first.
-            // The KLD benchmark needs the full sequence to compute KL divergence correctly.
-            let all_logprobs: Vec<LogprobEntry> = content
-                .iter()
-                .flat_map(|t| t.top_logprobs.iter().cloned())
-                .collect();
-            if all_logprobs.is_empty() {
+            // Keep the content-array index on every candidate.  In particular,
+            // do not use the flattened candidate index: several top-logprob
+            // candidates belong to the same generated token position.
+            let positioned: Vec<PositionedLogprobEntry> =
+                content
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(position, token)| {
+                        token.top_logprobs.iter().cloned().map(move |entry| {
+                            PositionedLogprobEntry {
+                                position,
+                                token: entry.token,
+                                logprob: entry.logprob,
+                            }
+                        })
+                    })
+                    .collect();
+            if positioned.is_empty() {
                 return Err(anyhow::anyhow!("No logprobs"));
             }
-            return Ok((all_logprobs, output_tokens, thinking_tokens));
+            return Ok((positioned, output_tokens, thinking_tokens));
         }
         Err(anyhow::anyhow!("No logprobs"))
+    }
+
+    /// Chat completion with logprobs while retaining each original content
+    /// position.  This is the position-preserving counterpart of the legacy
+    /// flat API and returns the same usage information.
+    pub fn chat_completion_logprobs_positioned_with_usage(
+        &self,
+        model_name: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<(Vec<PositionedLogprobEntry>, Option<u64>, Option<u64>)> {
+        self.clear_positioned_logprobs();
+        self.request_positioned_logprobs(model_name, system, user)
+    }
+
+    /// Alias using the more explicit `with_positions` wording for callers
+    /// that do not need to know the representation's type name.
+    pub fn chat_completion_logprobs_with_positions(
+        &self,
+        model_name: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<(Vec<PositionedLogprobEntry>, Option<u64>, Option<u64>)> {
+        self.chat_completion_logprobs_positioned_with_usage(model_name, system, user)
+    }
+
+    /// Legacy flat logprob API.  The response is still aggregated from all
+    /// content positions, but its positioned form is retained on this Client
+    /// for one retrieval by `take_positioned_logprobs`.
+    pub fn chat_completion_logprobs_with_usage(
+        &self,
+        model_name: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<(Vec<LogprobEntry>, Option<u64>, Option<u64>)> {
+        self.clear_positioned_logprobs();
+        let (positioned, output_tokens, thinking_tokens) =
+            self.request_positioned_logprobs(model_name, system, user)?;
+        let flat: Vec<LogprobEntry> = positioned
+            .iter()
+            .cloned()
+            .map(|entry| LogprobEntry {
+                token: entry.token,
+                logprob: entry.logprob,
+            })
+            .collect();
+        *self
+            .last_positioned_logprobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(positioned);
+        Ok((flat, output_tokens, thinking_tokens))
+    }
+
+    /// Take the positioned sequence saved by the legacy logprob call.  Taking
+    /// the value prevents a later unrelated response from being mistaken for
+    /// this response by KLD.  A poisoned mutex is recovered without losing the
+    /// saved sequence.
+    pub fn take_positioned_logprobs(&self) -> Option<Vec<PositionedLogprobEntry>> {
+        self.last_positioned_logprobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn clear_positioned_logprobs(&self) {
+        *self
+            .last_positioned_logprobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Chat completion with structured tool calling and optional conversation history.
@@ -651,7 +883,7 @@ impl Client {
     /// - `use_history = false`: Clear any accumulated history before sending this request
     ///   (fire-and-forget, no state carried forward).
     ///
-    /// Returns (text_content, tool_calls, output_tokens, thinking_tokens).
+    /// Returns (`text_content`, `tool_calls`, `output_tokens`, `thinking_tokens`).
     #[allow(clippy::type_complexity)]
     pub fn chat_completion_with_tools(
         &mut self,
@@ -706,21 +938,26 @@ impl Client {
         let text = message.content.clone().unwrap_or_default();
         let (output_tokens, thinking_tokens) = token_usage_from_response(&response, message);
 
-        // Parse tool calls from response
+        // Keep malformed calls in the result so TokenTracker can count them as
+        // invalid. A string fallback preserves the raw argument payload without
+        // pretending that it parsed successfully; non-object arguments are
+        // rejected by schema validation.
         let tool_calls = message
             .tool_calls
             .as_ref()
             .map(|calls| {
                 calls
                     .iter()
-                    .filter_map(|tc| {
-                        let args: serde_json::Value =
-                            serde_json::from_str(&tc.function.arguments).ok()?;
-                        Some(ToolCall {
+                    .map(|tc| {
+                        let arguments = serde_json::from_str(&tc.function.arguments)
+                            .unwrap_or_else(|_| {
+                                serde_json::Value::String(tc.function.arguments.clone())
+                            });
+                        ToolCall {
                             id: tc.id.clone(),
                             name: tc.function.name.clone(),
-                            arguments: args,
-                        })
+                            arguments,
+                        }
                     })
                     .collect()
             })
@@ -772,7 +1009,7 @@ mod tests {
 
     // ---- PacingState tests ----
 
-    /// Pure alloc_slot: with rate 100ms, four sequential acquires at now=0 are
+    /// Pure `alloc_slot`: with rate 100ms, four sequential acquires at now=0 are
     /// granted slots at 0, 100ms, 200ms, 300ms — exactly 100ms apart.
     #[test]
     fn pacing_alloc_slot_spaces_grants_by_interval() {
@@ -804,10 +1041,13 @@ mod tests {
         assert_eq!(g0, 0);
         // Second call at t=500ms (long after slot 0 opened): granted = now.
         let (g1, _nf) = PacingState::alloc_slot(interval, next_free, 500_000_000);
-        assert_eq!(g1, 500_000_000, "late caller must be granted 'now', not the stale slot");
+        assert_eq!(
+            g1, 500_000_000,
+            "late caller must be granted 'now', not the stale slot"
+        );
     }
 
-    /// Integration: 4 concurrent acquire() calls against one shared pacer at
+    /// Integration: 4 concurrent `acquire()` calls against one shared pacer at
     /// rate 100ms must yield granted slots that are ≥ 100ms apart.
     #[test]
     fn pacing_concurrent_acquires_respect_aggregate_rate() {
@@ -821,13 +1061,12 @@ mod tests {
         let granted: Vec<std::time::Duration> =
             handles.into_iter().map(|h| h.join().unwrap()).collect();
         let mut granted: Vec<u128> = granted.into_iter().map(|d| d.as_nanos()).collect();
-        granted.sort();
+        granted.sort_unstable();
         for w in granted.windows(2) {
             let gap = w[1] - w[0];
             assert!(
                 gap >= 100_000_000,
-                "granted slots must be ≥100ms apart, got gap {}ns",
-                gap
+                "granted slots must be ≥100ms apart, got gap {gap}ns"
             );
         }
     }
@@ -844,6 +1083,50 @@ mod tests {
             t.elapsed() < std::time::Duration::from_millis(50),
             "zero-interval pacer must not sleep"
         );
+    }
+
+    fn redirect_error<R>(location: &str, resolve: R) -> anyhow::Error
+    where
+        R: Fn(&str, u16) -> Result<Vec<std::net::SocketAddr>> + Send + Sync + 'static,
+    {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(302)
+            .with_header("Location", location)
+            .expect(1)
+            .create();
+        let mut client = Client::new(&server.url()).unwrap();
+        client.http = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(redirect_policy_with_resolver(resolve))
+            .build()
+            .unwrap();
+        let error = client.chat_completion("m", "", "hi").unwrap_err();
+        mock.assert();
+        error
+    }
+
+    #[test]
+    fn redirect_policy_enforces_https_on_every_hop() {
+        let error = redirect_error("http://example.com/chat", |_host, port| {
+            Ok(vec![std::net::SocketAddr::new(
+                "93.184.216.34".parse().unwrap(),
+                port,
+            )])
+        });
+        assert!(format!("{error:#}").contains("scheme"), "{error:#}");
+    }
+
+    #[test]
+    fn redirect_policy_rejects_dns_rebinding_before_connecting() {
+        let error = redirect_error("https://rebinding.example.com/chat", |_host, port| {
+            Ok(vec![std::net::SocketAddr::new(
+                "127.0.0.1".parse().unwrap(),
+                port,
+            )])
+        });
+        assert!(format!("{error:#}").contains("resolved"), "{error:#}");
     }
 
     fn msg() -> Message {
@@ -894,6 +1177,54 @@ mod tests {
         assert_eq!(
             c.base_url.join("chat/completions").unwrap().as_str(),
             "http://127.0.0.1:8080/chat/completions"
+        );
+    }
+
+    #[test]
+    fn redirect_validator_rejects_http_downgrade() {
+        let error = validate_url("http://example.com/chat").unwrap_err();
+        assert!(error.to_string().contains("scheme"));
+    }
+
+    #[test]
+    fn redirect_validator_rejects_private_literals_and_localhost() {
+        for url in [
+            "https://127.0.0.1/chat",
+            "https://10.0.0.8/chat",
+            "https://169.254.1.1/chat",
+            "https://[::1]/chat",
+            "https://[fc00::1]/chat",
+            "https://[::ffff:127.0.0.1]/chat",
+            "https://localhost/chat",
+        ] {
+            assert!(validate_url(url).is_err(), "{url} must be rejected");
+        }
+    }
+
+    #[test]
+    fn redirect_validator_rejects_dns_rebinding_to_private_address() {
+        let error =
+            validate_url_with_resolver("https://rebinding.example.com/chat", |_host, port| {
+                Ok(vec![
+                    std::net::SocketAddr::new("93.184.216.34".parse().unwrap(), port),
+                    std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+                ])
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("resolved"));
+    }
+
+    #[test]
+    fn redirect_validator_allows_public_https_and_public_dns_answer() {
+        assert!(validate_url("https://example.com/chat").is_ok());
+        assert!(
+            validate_url_with_resolver("https://public.example.com/chat", |_host, port| {
+                Ok(vec![std::net::SocketAddr::new(
+                    "93.184.216.34".parse().unwrap(),
+                    port,
+                )])
+            })
+            .is_ok()
         );
     }
 
@@ -1064,6 +1395,95 @@ mod tests {
         assert_eq!(all_logprobs[2].token, " world");
     }
 
+    fn multi_position_logprob_response() -> String {
+        serde_json::json!({
+            "choices": [{
+                "message": {"content": "repeat repeat"},
+                "logprobs": {"content": [
+                    {
+                        "token": "repeat",
+                        "logprob": -0.1,
+                        "top_logprobs": [
+                            {"token": "repeat", "logprob": -0.1},
+                            {"token": "first", "logprob": -2.0}
+                        ]
+                    },
+                    {
+                        "token": "repeat",
+                        "logprob": -0.2,
+                        "top_logprobs": [
+                            {"token": "repeat", "logprob": -0.2},
+                            {"token": "second", "logprob": -3.0}
+                        ]
+                    }
+                ]}
+            }],
+            "usage": {"completion_tokens": 2, "thinking_tokens": 1}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn positioned_logprobs_retain_content_indices_for_repeated_tokens() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(multi_position_logprob_response())
+            .expect(1)
+            .create();
+        let client = Client::new(&server.url()).unwrap();
+
+        let (entries, output, thinking) = client
+            .chat_completion_logprobs_positioned_with_usage("m", "sys", "prompt")
+            .unwrap();
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.position)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 1]
+        );
+        assert_eq!(entries[0].token, "repeat");
+        assert_eq!(entries[2].token, "repeat");
+        assert_ne!(entries[0].logprob, entries[2].logprob);
+        assert_eq!(entries[1].token, "first");
+        assert_eq!(entries[3].token, "second");
+        assert_eq!(output, Some(2));
+        assert_eq!(thinking, Some(1));
+        mock.assert();
+    }
+
+    #[test]
+    fn legacy_logprob_api_keeps_a_positioned_sidecar() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(multi_position_logprob_response())
+            .expect(1)
+            .create();
+        let client = Client::new(&server.url()).unwrap();
+
+        let (flat, _, _) = client
+            .chat_completion_logprobs_with_usage("m", "sys", "prompt")
+            .unwrap();
+        assert_eq!(flat.len(), 4);
+        let positioned = client.take_positioned_logprobs().unwrap();
+        assert_eq!(
+            positioned
+                .iter()
+                .map(|entry| entry.position)
+                .collect::<Vec<_>>(),
+            vec![0, 0, 1, 1]
+        );
+        assert_eq!(positioned[0].token, positioned[2].token);
+        assert!(client.take_positioned_logprobs().is_none());
+        mock.assert();
+    }
+
     /// Transient HTTP 5xx responses are retried (with backoff) until one
     /// attempt succeeds, so a single dropped request does not abort a benchmark.
     #[test]
@@ -1112,6 +1532,31 @@ mod tests {
         let err = client.chat_completion("m", "", "hi").unwrap_err();
         assert!(err.to_string().contains("API error: 404"));
         // Exactly one hit: no retry on non-transient 4xx.
+        mock.assert();
+    }
+
+    #[test]
+    fn malformed_tool_arguments_remain_in_result_and_history() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(
+                r#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"bad","function":{"name":"bash","arguments":"{"}}]}}]}"#,
+            )
+            .expect(1)
+            .create();
+        let mut client = Client::new(&server.url()).unwrap();
+        let (_, calls, _, _) = client
+            .chat_completion_with_tools("m", "", "hi", Vec::new(), None, true)
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::Value::String("{".to_string())
+        );
+        let assistant = client.history.last().unwrap();
+        assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{");
         mock.assert();
     }
 }

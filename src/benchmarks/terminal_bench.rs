@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Default ref (branch or commit) for the TerminalBench dataset.
+/// Default ref (branch or commit) for the `TerminalBench` dataset.
 ///
 /// Pin this to a specific commit hash in production to guarantee
 /// reproducible task sets.  Using `main` means the dataset can change
@@ -20,11 +20,11 @@ const TERMINAL_BENCH_REF: &str = "main";
 /// task data can be made reproducible and auditable per run.
 const TERMINAL_BENCH_COMMIT_ENV: &str = "TERMINAL_BENCH_COMMIT";
 
-/// Base URL for the TerminalBench GitHub raw content (ref appended at runtime).
+/// Base URL for the `TerminalBench` GitHub raw content (ref appended at runtime).
 const TERMINAL_BENCH_BASE: &str =
     "https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1";
 
-/// Resolve the ref (branch or commit) used to fetch TerminalBench task data.
+/// Resolve the ref (branch or commit) used to fetch `TerminalBench` task data.
 ///
 /// SECURITY (H2): the dataset is unpinned external task data — `allow_internet`
 /// and every other task field come from it. The default is the `main`
@@ -32,10 +32,16 @@ const TERMINAL_BENCH_BASE: &str =
 /// var to a specific commit to pin the source; the resolved ref is logged
 /// wherever it is used. A pinned commit is not the same as a verified one —
 /// treat the dataset as untrusted input and verify the source before
-/// trusting it (see README, TerminalBench section).
-fn terminal_bench_ref() -> String {
+/// trusting it (see README, `TerminalBench` section).
+///
+/// Return the exact revision selected for task downloads and cache keys. The
+/// runner can use this stable helper when constructing checkpoint identities;
+/// `pre_execute` captures the value so the rest of a run cannot observe a
+/// later environment change.
+#[must_use]
+pub fn terminal_bench_dataset_revision() -> String {
     match std::env::var(TERMINAL_BENCH_COMMIT_ENV) {
-        Ok(v) if !v.trim().is_empty() => v,
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => TERMINAL_BENCH_REF.to_string(),
     }
 }
@@ -43,7 +49,7 @@ fn terminal_bench_ref() -> String {
 /// Log which dataset ref is in use for this run (called once at download
 /// time and again before validation).
 fn log_dataset_ref(ref_: &str) {
-    if ref_ == TERMINAL_BENCH_REF && std::env::var(TERMINAL_BENCH_COMMIT_ENV).is_err() {
+    if ref_ == TERMINAL_BENCH_REF {
         eprintln!(
             "  TerminalBench: dataset source is the UNPINNED '{ref_}' branch of {TERMINAL_BENCH_BASE}. Task definitions (including allow_internet) can change between runs. Set {TERMINAL_BENCH_COMMIT_ENV}=<commit> to pin and verify a specific dataset commit."
         );
@@ -66,10 +72,10 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Validate a task name from the remote dataset before it is used in a file
-/// path.  The name must match `^[a-z0-9._-]+$` (no path separators, no `..`).
-/// Returns the safe `PathBuf` under `tasks_dir` on success.
-fn validate_task_name(task_name: &str, tasks_dir: &Path) -> Result<PathBuf> {
+/// Validate one path component from the remote dataset.  Dataset names are
+/// sometimes namespaced (for example, `terminal-bench/adaptive-rejection`);
+/// only the component after the namespace is used as a local path component.
+fn validate_task_name_component(task_name: &str) -> Result<()> {
     if task_name.is_empty()
         || task_name == "."
         || task_name == ".."
@@ -81,7 +87,43 @@ fn validate_task_name(task_name: &str, tasks_dir: &Path) -> Result<PathBuf> {
             "invalid terminal_bench task name from dataset: {task_name:?}"
         ));
     }
-    let dir = tasks_dir.join(task_name);
+    Ok(())
+}
+
+/// Convert a manifest/task.toml name to the local directory name.  Terminal
+/// Bench 2.1 uses `terminal-bench/<task>` in both dataset.toml and task.toml;
+/// the files themselves live under `tasks/<task>`.
+fn normalize_task_name(task_name: &str) -> Result<String> {
+    let local_name = if let Some((namespace, local_name)) = task_name.split_once('/') {
+        validate_task_name_component(namespace)
+            .with_context(|| format!("invalid task namespace in {task_name:?}"))?;
+        local_name
+    } else {
+        task_name
+    };
+    validate_task_name_component(local_name)?;
+    Ok(local_name.to_string())
+}
+
+fn terminal_task_file_url(ref_: &str, task_name: &str, file: &str) -> Result<String> {
+    let local_name = normalize_task_name(task_name)?;
+    Ok(format!(
+        "{TERMINAL_BENCH_BASE}/{ref_}/tasks/{local_name}/{file}"
+    ))
+}
+
+/// Validate a task name from the remote dataset before it is used in a file
+/// path.  Local components must match `^[a-z0-9._-]+$` (no path separators,
+/// no `..`); the canonical `terminal-bench/` namespace is stripped first.
+/// Returns the safe `PathBuf` under `tasks_dir` on success.
+fn validate_task_name(task_name: &str, tasks_dir: &Path) -> Result<PathBuf> {
+    // Accept the dataset's canonical namespace as a convenience for callers,
+    // while continuing to reject arbitrary path separators such as `a/b`.
+    let local_name = task_name
+        .strip_prefix("terminal-bench/")
+        .unwrap_or(task_name);
+    validate_task_name_component(local_name)?;
+    let dir = tasks_dir.join(local_name);
     // Belt-and-suspenders: if both tasks_dir and dir exist, confirm the
     // canonical path stays under the canonical tasks_dir.
     if tasks_dir.exists() && dir.exists() {
@@ -97,7 +139,7 @@ fn validate_task_name(task_name: &str, tasks_dir: &Path) -> Result<PathBuf> {
 }
 
 pub struct TerminalBenchBenchmark {
-    /// Internal iteration state protected by Mutex for execute_one
+    /// Internal iteration state protected by Mutex for `execute_one`
     state: Mutex<TerminalBenchState>,
 }
 
@@ -114,6 +156,21 @@ struct TerminalBenchTask {
     metadata: TaskMetadata,
     #[serde(default)]
     environment: Option<EnvConfig>,
+}
+
+impl TerminalBenchTask {
+    fn name(&self) -> &str {
+        self.metadata
+            .task_info
+            .as_ref()
+            .map_or("", |info| info.name.as_str())
+    }
+
+    /// Return the safe local cache-directory component while `name()` keeps
+    /// the upstream (possibly namespaced) dataset name for remote URLs.
+    fn local_name(&self) -> Result<String> {
+        normalize_task_name(self.name())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -174,6 +231,8 @@ fn default_storage() -> u64 {
 struct TerminalBenchConfig {
     max_iterations: usize,
     timeout_secs: u64,
+    dataset_revision: String,
+    cache_dir: PathBuf,
 }
 
 impl Default for TerminalBenchBenchmark {
@@ -186,6 +245,8 @@ impl Default for TerminalBenchBenchmark {
                 config: TerminalBenchConfig {
                     max_iterations: 50,
                     timeout_secs: 900, // 15 min default
+                    dataset_revision: String::new(),
+                    cache_dir: PathBuf::new(),
                 },
             }),
         }
@@ -193,13 +254,14 @@ impl Default for TerminalBenchBenchmark {
 }
 
 impl TerminalBenchBenchmark {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 }
 
 impl Benchmark for TerminalBenchBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "terminal_bench"
     }
 
@@ -216,12 +278,18 @@ impl Benchmark for TerminalBenchBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.tasks.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.tasks.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -232,14 +300,22 @@ impl Benchmark for TerminalBenchBenchmark {
         let timeout_secs = config::extract_u64(config, "timeout_secs").unwrap_or(900);
         let categories = config::extract_string_vec(config, "categories");
 
-        // Download/verify tasks
-        let tasks = download_tasks()?;
+        // Resolve the dataset revision once and use its revision-specific
+        // cache for every download for the rest of this run.
+        let dataset_revision = terminal_bench_dataset_revision();
+        let cache_dir = cache_dir_for_revision(&dataset_revision)?;
+        let tasks = download_tasks(&dataset_revision, &cache_dir)?;
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.tasks = filter_tasks(tasks, &categories, num_samples);
         state.config = TerminalBenchConfig {
             max_iterations,
             timeout_secs,
+            dataset_revision,
+            cache_dir,
         };
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -255,13 +331,16 @@ impl Benchmark for TerminalBenchBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (task, cfg, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.tasks.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -282,70 +361,189 @@ impl Benchmark for TerminalBenchBenchmark {
     }
 }
 
-/// Download TerminalBench 2.1 tasks from GitHub
-fn download_tasks() -> Result<Vec<TerminalBenchTask>> {
-    let cache_dir = cache_dir()?;
-    let tasks_dir = cache_dir.join("tasks");
+/// Download `TerminalBench` 2.1 tasks from GitHub
+/// Read both the legacy string form and the object form used by Terminal
+/// Bench 2.1's dataset.toml.  Object entries contain a namespaced `name` such
+/// as `terminal-bench/example`; local cache paths and upstream URLs are kept
+/// as separate values.
+fn manifest_task_entries(dataset: &toml::Value) -> Result<Vec<(String, String)>> {
+    let entries = dataset
+        .get("tasks")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| anyhow::anyhow!("dataset.toml has no tasks array"))?;
+    let mut names = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        let raw_name = entry
+            .as_str()
+            .or_else(|| entry.get("name").and_then(|value| value.as_str()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("dataset.toml task entry must be a string or have a name field")
+            })?;
+        let local_name = normalize_task_name(raw_name)
+            .with_context(|| format!("invalid dataset.toml task name {raw_name:?}"))?;
+        if !seen.insert(local_name.clone()) {
+            return Err(anyhow::anyhow!(
+                "dataset.toml contains duplicate task name {local_name:?}"
+            ));
+        }
+        // The manifest name is already the upstream path.  In particular,
+        // legacy string entries may be unnamespaced while 2.1 object entries
+        // are namespaced; never invent a namespace for those URLs.
+        names.push((local_name, raw_name.to_string()));
+    }
+    if names.is_empty() {
+        return Err(anyhow::anyhow!("dataset.toml contains no tasks"));
+    }
+    Ok(names)
+}
 
-    // Check cache first
-    if tasks_dir.exists() {
-        return load_tasks_from_dir(&tasks_dir);
+#[cfg(test)]
+fn manifest_task_names(dataset: &toml::Value) -> Result<Vec<String>> {
+    Ok(manifest_task_entries(dataset)?
+        .into_iter()
+        .map(|(local_name, _)| local_name)
+        .collect())
+}
+
+fn remove_path(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)?;
+    } else if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+const TERMINAL_BENCH_CACHE_FORMAT: &str = "terminal-bench cache v2";
+
+fn cache_completion_marker(dataset_revision: &str) -> String {
+    format!("{TERMINAL_BENCH_CACHE_FORMAT}\ndataset_revision={dataset_revision}\n")
+}
+
+/// A completion marker is valid only for the exact dataset revision whose
+/// files were downloaded. In particular, a v1 marker or a marker for another
+/// `TERMINAL_BENCH_COMMIT` must never be treated as a reusable cache.
+fn task_cache_matches_revision(tasks_dir: &Path, dataset_revision: &str) -> bool {
+    fs::read_to_string(tasks_dir.join(".complete"))
+        .is_ok_and(|marker| marker == cache_completion_marker(dataset_revision))
+}
+
+/// Publish a fully downloaded staging directory as the cache.  The revisioned
+/// completion marker is written before the rename, and an incomplete old cache
+/// is moved aside rather than being mistaken for a valid cache on the next run.
+fn publish_task_cache(staging_dir: &Path, tasks_dir: &Path, dataset_revision: &str) -> Result<()> {
+    atomic_write(
+        &staging_dir.join(".complete"),
+        cache_completion_marker(dataset_revision).as_bytes(),
+    )?;
+    let parent = tasks_dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("task cache path has no parent"))?;
+    let backup = parent.join(format!("tasks.backup.{}", std::process::id()));
+    if backup.exists() {
+        remove_path(&backup)?;
     }
 
-    // Download from GitHub
-    println!("  Downloading TerminalBench 2.1 tasks...");
-    let ref_ = terminal_bench_ref();
-    log_dataset_ref(&ref_);
-    std::fs::create_dir_all(&tasks_dir)?;
+    let had_previous = tasks_dir.exists();
+    if had_previous {
+        fs::rename(tasks_dir, &backup)?;
+    }
+    match fs::rename(staging_dir, tasks_dir) {
+        Ok(()) => {
+            if had_previous {
+                let _ = remove_path(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if had_previous {
+                fs::rename(&backup, tasks_dir)?;
+            }
+            Err(error.into())
+        }
+    }
+}
 
-    // Fetch dataset.toml for task list
-    let dataset_url = format!("{}/{}/tasks/dataset.toml", TERMINAL_BENCH_BASE, ref_);
+/// Download `TerminalBench` 2.1 tasks from GitHub.  A cache is published only
+/// after every required task file has been downloaded and parsed successfully.
+fn download_tasks(dataset_revision: &str, cache_dir: &Path) -> Result<Vec<TerminalBenchTask>> {
+    fs::create_dir_all(cache_dir)?;
+    let tasks_dir = cache_dir.join("tasks");
+
+    // An old cache without the exact revision marker may be partial or may
+    // belong to another dataset revision, so rebuild it.
+    if task_cache_matches_revision(&tasks_dir, dataset_revision) {
+        match load_tasks_from_dir(&tasks_dir) {
+            Ok(tasks) if !tasks.is_empty() => return Ok(tasks),
+            Ok(_) => eprintln!("  Warning: TerminalBench cache is empty; rebuilding it"),
+            Err(error) => {
+                eprintln!(
+                    "  Warning: TerminalBench cache is incomplete, rebuilding it ({error:#})"
+                );
+            }
+        }
+    }
+
+    println!("  Downloading TerminalBench 2.1 tasks...");
+    log_dataset_ref(dataset_revision);
+
+    let dataset_url = format!("{TERMINAL_BENCH_BASE}/{dataset_revision}/tasks/dataset.toml");
     let dataset_bytes =
         crate::download::download_with_retry_bytes(&dataset_url, 3, 30, "llm-benchmark-runner")?;
     let dataset_content = String::from_utf8_lossy(&dataset_bytes).to_string();
     let dataset: toml::Value =
         toml::from_str(&dataset_content).context("Failed to parse dataset.toml")?;
+    let task_entries = manifest_task_entries(&dataset)?;
 
-    // Get task list from dataset
-    let task_names: Vec<String> = dataset
-        .get("tasks")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Download each task's task.toml and instruction.md
-    for task_name in &task_names {
-        let task_dir = validate_task_name(task_name, &tasks_dir)?;
-        std::fs::create_dir_all(&task_dir)?;
-
-        // Download task.toml
-        let task_url = format!(
-            "{}/{}/tasks/{}/task.toml",
-            TERMINAL_BENCH_BASE, ref_, task_name
-        );
-        if let Ok(bytes) =
-            crate::download::download_with_retry_bytes(&task_url, 2, 30, "llm-benchmark-runner")
-        {
-            let content = String::from_utf8_lossy(&bytes).to_string();
-            atomic_write(&task_dir.join("task.toml"), content.as_bytes())?;
-        }
-
-        // Download instruction.md
-        let instr_url = format!(
-            "{}/{}/tasks/{}/instruction.md",
-            TERMINAL_BENCH_BASE, ref_, task_name
-        );
-        if let Ok(bytes) =
-            crate::download::download_with_retry_bytes(&instr_url, 2, 30, "llm-benchmark-runner")
-        {
-            let content = String::from_utf8_lossy(&bytes).to_string();
-            atomic_write(&task_dir.join("instruction.md"), content.as_bytes())?;
-        }
+    let staging_dir = cache_dir.join(format!("tasks.tmp.{}", std::process::id()));
+    if staging_dir.exists() {
+        remove_path(&staging_dir)?;
     }
+    fs::create_dir(&staging_dir)?;
+
+    let download_result = (|| -> Result<()> {
+        for (task_name, remote_name) in &task_entries {
+            let task_dir = validate_task_name(task_name, &staging_dir)?;
+            fs::create_dir_all(&task_dir)?;
+
+            let task_url = terminal_task_file_url(dataset_revision, remote_name, "task.toml")?;
+            let bytes = crate::download::download_with_retry_bytes(
+                &task_url,
+                2,
+                30,
+                "llm-benchmark-runner",
+            )
+            .with_context(|| format!("failed to download task.toml for {task_name}"))?;
+            atomic_write(
+                &task_dir.join("task.toml"),
+                String::from_utf8_lossy(&bytes).as_bytes(),
+            )?;
+
+            let instr_url =
+                terminal_task_file_url(dataset_revision, remote_name, "instruction.md")?;
+            let bytes = crate::download::download_with_retry_bytes(
+                &instr_url,
+                2,
+                30,
+                "llm-benchmark-runner",
+            )
+            .with_context(|| format!("failed to download instruction.md for {task_name}"))?;
+            atomic_write(
+                &task_dir.join("instruction.md"),
+                String::from_utf8_lossy(&bytes).as_bytes(),
+            )?;
+        }
+
+        if load_tasks_from_dir(&staging_dir)?.is_empty() {
+            return Err(anyhow::anyhow!("no valid TerminalBench tasks downloaded"));
+        }
+        publish_task_cache(&staging_dir, &tasks_dir, dataset_revision)
+    })();
+    if download_result.is_err() {
+        let _ = remove_path(&staging_dir);
+    }
+    download_result?;
 
     load_tasks_from_dir(&tasks_dir)
 }
@@ -355,51 +553,72 @@ fn load_tasks_from_dir(tasks_dir: &Path) -> Result<Vec<TerminalBenchTask>> {
 
     for entry in fs::read_dir(tasks_dir)? {
         let entry = entry?;
-        let task_toml = entry.path().join("task.toml");
-        if task_toml.exists() {
-            let content = fs::read_to_string(&task_toml)?;
-            if let Ok(task) =
-                parse_task_toml(&content, entry.file_name().to_string_lossy().to_string())
-            {
-                tasks.push(task);
-            }
+        if !entry.file_type()?.is_dir() {
+            continue;
         }
+        let task_toml = entry.path().join("task.toml");
+        if !task_toml.exists() {
+            return Err(anyhow::anyhow!(
+                "cached task {} is missing task.toml",
+                entry.path().display()
+            ));
+        }
+        let instruction_path = entry.path().join("instruction.md");
+        let instruction = fs::read_to_string(&instruction_path).with_context(|| {
+            format!(
+                "cached task {} is missing instruction.md",
+                entry.path().display()
+            )
+        })?;
+        if instruction.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "cached task {} has an empty instruction.md",
+                entry.path().display()
+            ));
+        }
+        let default_name = normalize_task_name(&entry.file_name().to_string_lossy())?;
+        let content = fs::read_to_string(&task_toml)?;
+        let task = parse_task_toml(&content, default_name.clone())
+            .with_context(|| format!("invalid cached task.toml in {}", entry.path().display()))?;
+        let local_name = task.local_name()?;
+        if local_name != default_name {
+            return Err(anyhow::anyhow!(
+                "cached task name {local_name:?} does not match directory {default_name:?}"
+            ));
+        }
+        tasks.push(task);
     }
 
-    tasks.sort_by(|a, b| {
-        a.metadata
-            .task_info
-            .as_ref()
-            .map(|t| &t.name)
-            .unwrap_or(&String::new())
-            .cmp(
-                b.metadata
-                    .task_info
-                    .as_ref()
-                    .map(|t| &t.name)
-                    .unwrap_or(&String::new()),
-            )
-    });
-
+    tasks.sort_by(|a, b| a.name().cmp(b.name()));
     Ok(tasks)
 }
 
 fn parse_task_toml(content: &str, default_name: String) -> Result<TerminalBenchTask> {
     let mut task: TerminalBenchTask = toml::from_str(content)?;
+    let default_name = if default_name.is_empty() {
+        None
+    } else {
+        Some(normalize_task_name(&default_name)?)
+    };
 
-    // Ensure task name is set
-    if task
-        .metadata
-        .task_info
-        .as_ref()
-        .map(|t| t.name.is_empty())
-        .unwrap_or(true)
-    {
-        if let Some(ref mut info) = task.metadata.task_info {
-            info.name = default_name.clone();
+    // task.toml in Terminal Bench 2.1 also uses namespaced names.  Validate
+    // them here; local_name() normalizes them for cache paths while name()
+    // retains the upstream name for remote downloads.
+    if let Some(ref mut info) = task.metadata.task_info {
+        if info.name.is_empty() {
+            info.name = default_name.ok_or_else(|| {
+                anyhow::anyhow!("task.toml has no task name or cache directory name")
+            })?;
         } else {
-            task.metadata.task_info = Some(TaskInfo { name: default_name });
+            // Validate the upstream name but retain it for remote downloads.
+            normalize_task_name(&info.name)?;
         }
+    } else {
+        task.metadata.task_info = Some(TaskInfo {
+            name: default_name.ok_or_else(|| {
+                anyhow::anyhow!("task.toml has no task name or cache directory name")
+            })?,
+        });
     }
 
     Ok(task)
@@ -418,8 +637,7 @@ fn filter_tasks(
                     .metadata
                     .metadata
                     .as_ref()
-                    .map(|m| m.category.as_str())
-                    .unwrap_or("other");
+                    .map_or("other", |m| m.category.as_str());
                 cats.iter().any(|c| c.as_str() == cat)
             })
             .collect()
@@ -442,7 +660,20 @@ fn cache_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Build the container spec for a TerminalBench task — the container in
+fn revision_cache_key(dataset_revision: &str) -> String {
+    crate::download::sha256_hex(dataset_revision.as_bytes())
+}
+
+/// Keep each selected dataset revision in a separate cache namespace. Hashing
+/// the ref makes arbitrary branch names safe path components while the marker
+/// retains the exact revision for auditing and validation.
+fn cache_dir_for_revision(dataset_revision: &str) -> Result<PathBuf> {
+    let dir = cache_dir()?.join(revision_cache_key(dataset_revision));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Build the container spec for a `TerminalBench` task — the container in
 /// which LLM-generated shell commands are executed.
 ///
 /// SECURITY (H2): this container runs LLM-generated commands, so:
@@ -458,9 +689,10 @@ fn build_agent_container_spec(task: &TerminalBenchTask, timeout_secs: u64) -> Do
         image: task
             .environment
             .as_ref()
-            .map(|e| e.docker_image.clone())
-            .unwrap_or_else(|| "ubuntu:22.04".to_string()),
-        command: Vec::new(),
+            .map_or_else(|| "ubuntu:22.04".to_string(), |e| e.docker_image.clone()),
+        // Keep the agent container alive; `DockerRunner` removes it when the
+        // configured lifetime expires or the container guard is dropped.
+        command: vec!["sleep".to_string(), "infinity".to_string()],
         // SECURITY: intentionally empty — agent containers never mount the
         // host Docker socket or any host path.
         mounts: Vec::new(),
@@ -470,19 +702,17 @@ fn build_agent_container_spec(task: &TerminalBenchTask, timeout_secs: u64) -> Do
         host_repo_path: None,
         // Network is off by default and only enabled when the task (from an
         // unpinned external dataset) requests it.
-        network_none: !task
-            .environment
-            .as_ref()
-            .map(|e| e.allow_internet)
-            .unwrap_or(false),
-        // Read-only root is kept; the agent gets writable /tmp, /workspace and
-        // /tests via tmpfs because tasks need to write files and install test
-        // dependencies.
+        network_none: !task.environment.as_ref().is_some_and(|e| e.allow_internet),
+        // Read-only root is kept; the agent gets writable /tmp, /workspace,
+        // /tests and /logs via tmpfs because tasks need to write files, install
+        // test dependencies, and emit agent/verifier logs.
         read_only_root: true,
         tmpfs: vec![
             "/tmp:rw,noexec,nosuid,size=64m".to_string(),
             "/workspace:rw,noexec,nosuid,size=256m".to_string(),
             "/tests:rw,nosuid,size=64m".to_string(),
+            "/logs:rw,nosuid,size=64m".to_string(),
+            "/logs/verifier:rw,nosuid,size=16m".to_string(),
         ],
         cap_drop_all: true,
         no_new_privileges: true,
@@ -491,8 +721,7 @@ fn build_agent_container_spec(task: &TerminalBenchTask, timeout_secs: u64) -> Do
             "{}m",
             task.environment
                 .as_ref()
-                .map(|e| e.memory_mb)
-                .unwrap_or(4096)
+                .map_or_else(default_memory, |e| e.memory_mb)
         )),
         cpus: task.environment.as_ref().and_then(|e| {
             if e.cpus > 0 {
@@ -522,7 +751,7 @@ fn build_agent_container_spec(task: &TerminalBenchTask, timeout_secs: u64) -> Do
     run_config
 }
 
-/// Execute a single TerminalBench task
+/// Execute a single `TerminalBench` task
 fn execute_single_task(
     task: &TerminalBenchTask,
     idx: usize,
@@ -530,12 +759,7 @@ fn execute_single_task(
     config: &TerminalBenchConfig,
     tracker: &mut TokenTracker,
 ) -> Result<TaskResult> {
-    let task_name = task
-        .metadata
-        .task_info
-        .as_ref()
-        .map(|t| t.name.as_str())
-        .unwrap_or("unknown");
+    let task_name = task.local_name()?;
     let categories = vec![
         task.metadata
             .metadata
@@ -549,20 +773,18 @@ fn execute_single_task(
             .unwrap_or_default(),
     ];
 
-    // Get instruction
-    let cache_dir = cache_dir()?;
+    // Get instruction from the same revision-specific cache used by
+    // `pre_execute`, even if the process environment changes mid-run.
+    let cache_dir = &config.cache_dir;
     let instruction_path = cache_dir
         .join("tasks")
-        .join(task_name)
+        .join(&task_name)
         .join("instruction.md");
     let instruction = fs::read_to_string(&instruction_path).unwrap_or_default();
 
     if instruction.is_empty() {
-        return Ok(TaskResult::new(
-            format!("task-{}", idx),
-            false,
-            0.0,
-            categories,
+        return Err(anyhow::anyhow!(
+            "TerminalBench task '{task_name}' has no instruction.md; refusing to record an unevaluated result"
         ));
     }
 
@@ -586,18 +808,15 @@ fn execute_single_task(
     }
     let run_config = build_agent_container_spec(task, config.timeout_secs);
     let docker_image = run_config.image.clone();
-    println!("  TerminalBench: {} (image: {})", task_name, docker_image);
+    println!("  TerminalBench: {task_name} (image: {docker_image})");
 
     let container = match DockerRunner::run_detached(&run_config) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("  Failed to start container for {}: {}", task_name, e);
-            return Ok(TaskResult::new(
-                format!("task-{}", idx),
-                false,
-                0.0,
-                categories,
-            ));
+            eprintln!("  Failed to start container for {task_name}: {e}");
+            return Err(e).with_context(|| {
+                format!("failed to start TerminalBench container for {task_name}")
+            });
         }
     };
 
@@ -618,8 +837,7 @@ When you complete the task, output a line containing only "DONE" to signal compl
 Always provide exactly one shell command per response, wrapped in a tool call to "shell_exec"."#;
 
     let user_prompt = format!(
-        "## Task\n{}\n\n## Instructions\nExecute shell commands to complete the task. Send one command at a time using the shell_exec tool.",
-        instruction
+        "## Task\n{instruction}\n\n## Instructions\nExecute shell commands to complete the task. Send one command at a time using the shell_exec tool."
     );
 
     // Define shell_exec tool
@@ -670,7 +888,7 @@ Always provide exactly one shell command per response, wrapped in a tool call to
         if text.trim().to_uppercase() == "DONE"
             || (text.lines().any(|l| l.trim().to_uppercase() == "DONE"))
         {
-            println!("  TerminalBench: {} completed (DONE signal)", task_name);
+            println!("  TerminalBench: {task_name} completed (DONE signal)");
             break;
         }
 
@@ -686,10 +904,25 @@ Always provide exactly one shell command per response, wrapped in a tool call to
                 executed_any = true;
 
                 // Execute command in container
-                let output = match DockerRunner::exec(&container, cmd) {
-                    Ok(out) => out,
-                    Err(e) => format!("Error: {}", e),
-                };
+                let output =
+                    match DockerRunner::exec_with_timeout(&container, cmd, config.timeout_secs) {
+                        Ok(result) => {
+                            let succeeded = result.success();
+                            let status = result.status_text();
+                            let stdout = result.stdout.chars().take(3000).collect::<String>();
+                            let stderr = result.stderr.chars().take(1000).collect::<String>();
+                            let mut rendered = if succeeded {
+                                stdout
+                            } else {
+                                format!("[Command failed: {status}]\nstdout:\n{stdout}")
+                            };
+                            if !stderr.is_empty() {
+                                rendered.push_str(&format!("\nstderr:\n{stderr}"));
+                            }
+                            rendered
+                        }
+                        Err(e) => format!("Error: {e}"),
+                    };
 
                 // Truncate long outputs and append to client history
                 let truncated = output.chars().take(4000).collect::<String>();
@@ -699,19 +932,24 @@ Always provide exactly one shell command per response, wrapped in a tool call to
 
         // If no tool calls were executed, the model may be stuck; break to avoid infinite loop
         if !executed_any && tool_calls.is_empty() {
-            println!(
-                "  TerminalBench: {} no tool calls, stopping iteration",
-                task_name
-            );
+            println!("  TerminalBench: {task_name} no tool calls, stopping iteration");
             break;
         }
     }
 
     // Run validation (guard ensures container cleanup)
-    let passed = validate_task(&container, task_name, &cache_dir)?;
+    // Keep the upstream name for remote test downloads; validate_task
+    // normalizes it separately for the local cache path.
+    let passed = validate_task(
+        &container,
+        task.name(),
+        cache_dir,
+        &config.dataset_revision,
+        config.timeout_secs,
+    )?;
 
     Ok(TaskResult::new(
-        format!("task-{}", idx),
+        format!("task-{idx}"),
         passed,
         if passed { 1.0 } else { 0.0 },
         categories.clone(),
@@ -723,23 +961,51 @@ Always provide exactly one shell command per response, wrapped in a tool call to
     }))))
 }
 
+const REWARD_MISSING_SENTINEL: &str = "__TERMINAL_BENCH_REWARD_MISSING__";
+const REWARD_FILE_COMMAND: &str = "if [ -f /logs/verifier/reward.txt ]; then cat /logs/verifier/reward.txt 2>/dev/null; else echo '__TERMINAL_BENCH_REWARD_MISSING__'; fi";
+
+/// Decide whether a task passed using its test status, reward, and output.
+///
+/// A written reward is authoritative: only reward `1` can pass, and only when
+/// the test command succeeded. The pytest-output fallback is available solely
+/// when the reward file was missing.
+fn should_pass(test_succeeded: bool, reward: &str, test_output: &str) -> bool {
+    let reward = reward.trim();
+    if reward == "1" {
+        return test_succeeded;
+    }
+    if reward != REWARD_MISSING_SENTINEL || !test_succeeded {
+        return false;
+    }
+    test_output.contains("passed")
+        && !test_output.contains("failed")
+        && !test_output.contains("ERROR")
+}
+
 /// Validate task by running the official test suite.
 ///
 /// Terminal-Bench 2.1 tasks have a `tests/` directory containing `test.sh` and
 /// `test_outputs.py`. The `test.sh` script installs dependencies (apt-get, pip, etc.)
 /// and runs pytest, then writes `1` (pass) or `0` (fail) to `/logs/verifier/reward.txt`.
-fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<bool> {
-    // Defense in depth: validate task_name before using it in a path.
-    validate_task_name(task_name, &cache_dir.join("tasks"))?;
-    let tests_dir = cache_dir.join("tasks").join(task_name).join("tests");
+fn validate_task(
+    container: &str,
+    task_name: &str,
+    cache_dir: &Path,
+    dataset_revision: &str,
+    timeout_secs: u64,
+) -> Result<bool> {
+    // Defense in depth: validate task_name before using it in a path.  Remote
+    // URLs retain the namespaced name, while local cache paths use only the
+    // normalized directory component.
+    let local_name = normalize_task_name(task_name)?;
+    validate_task_name(&local_name, &cache_dir.join("tasks"))?;
+    let tests_dir = cache_dir.join("tasks").join(&local_name).join("tests");
 
-    // If no test directory in cache, try to download it
+    // If no test directory in cache, try to download it from the same dataset
+    // revision as the instruction and task definition.
     if !tests_dir.exists() {
-        let ref_ = terminal_bench_ref();
-        let base_url = format!("{}/{}/tasks", TERMINAL_BENCH_BASE, ref_);
-
         // Download test.sh
-        let test_sh_url = format!("{}/{}/tests/test.sh", base_url, task_name);
+        let test_sh_url = terminal_task_file_url(dataset_revision, &local_name, "tests/test.sh")?;
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&test_sh_url, 2, 30, "llm-benchmark-runner")
         {
@@ -748,7 +1014,8 @@ fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<b
         }
 
         // Download test_outputs.py (common Python test file)
-        let test_py_url = format!("{}/{}/tests/test_outputs.py", base_url, task_name);
+        let test_py_url =
+            terminal_task_file_url(dataset_revision, &local_name, "tests/test_outputs.py")?;
         if let Ok(bytes) =
             crate::download::download_with_retry_bytes(&test_py_url, 2, 30, "llm-benchmark-runner")
         {
@@ -762,51 +1029,82 @@ fn validate_task(container: &str, task_name: &str, cache_dir: &Path) -> Result<b
         for entry in fs::read_dir(&tests_dir)? {
             let entry = entry?;
             let src = entry.path();
-            let _ = DockerRunner::cp_to(container, &src, "/tests/");
+            DockerRunner::cp_to(container, &src, "/tests/")?;
         }
 
         // Ensure /logs/verifier directory exists in container
-        let _ = DockerRunner::exec(container, "mkdir -p /logs/verifier");
+        let mkdir =
+            DockerRunner::exec_with_timeout(container, "mkdir -p /logs/verifier", timeout_secs)?;
+        if !mkdir.success() {
+            return Err(anyhow::anyhow!(
+                "TerminalBench could not create verifier directory: {}",
+                mkdir.error_message()
+            ));
+        }
 
-        // Run test.sh which installs deps and writes reward.txt
-        let test_output = DockerRunner::exec(
+        // Do not pipe through `tail`: that would hide test.sh's exit status.
+        // The result object retains both streams for diagnostics.
+        let test_output = DockerRunner::exec_with_timeout(
             container,
-            "cd /tests && chmod +x test.sh && bash test.sh 2>&1 | tail -50",
-        )
-        .unwrap_or_default();
+            "cd /tests && chmod +x test.sh && bash test.sh",
+            timeout_secs,
+        )?;
+        if !test_output.success() {
+            eprintln!(
+                "  TerminalBench: test command failed: {}",
+                test_output.error_message()
+            );
+        }
 
         // Check reward.txt for pass/fail
-        let reward = DockerRunner::exec(
-            container,
-            "cat /logs/verifier/reward.txt 2>/dev/null || echo '0'",
-        )?;
-
-        if reward.trim() == "1" {
-            return Ok(true);
+        let reward = DockerRunner::exec_with_timeout(container, REWARD_FILE_COMMAND, timeout_secs)?;
+        if !reward.success() {
+            return Err(anyhow::anyhow!(
+                "TerminalBench could not read reward.txt: {}",
+                reward.error_message()
+            ));
         }
 
-        // If reward.txt wasn't written but test_output looks successful
-        if test_output.contains("passed")
-            && !test_output.contains("failed")
-            && !test_output.contains("ERROR")
-        {
-            return Ok(true);
-        }
-
-        return Ok(false);
+        let output = format!("{}\n{}", test_output.stdout, test_output.stderr);
+        return Ok(should_pass(test_output.success(), &reward.stdout, &output));
     }
 
     // Fallback: check reward.txt directly (some tasks may have pre-existing verifier)
-    let reward = DockerRunner::exec(
-        container,
-        "cat /logs/verifier/reward.txt 2>/dev/null || echo '0'",
-    )?;
-    Ok(reward.trim() == "1")
+    let reward = DockerRunner::exec_with_timeout(container, REWARD_FILE_COMMAND, timeout_secs)?;
+    if !reward.success() {
+        return Err(anyhow::anyhow!(
+            "TerminalBench could not read reward.txt: {}",
+            reward.error_message()
+        ));
+    }
+    // Without test.sh there is no pytest output to fall back to. Only an
+    // explicit reward of 1 can pass; a missing reward remains a failure.
+    Ok(should_pass(true, &reward.stdout, ""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_zero_reward_is_authoritative_failure() {
+        let output = "1 passed in 0.01s";
+        assert!(!should_pass(true, "0", output));
+    }
+
+    #[test]
+    fn missing_reward_uses_legacy_pytest_fallback() {
+        let output = "1 passed in 0.01s";
+        assert!(should_pass(true, REWARD_MISSING_SENTINEL, output));
+        assert!(!should_pass(false, REWARD_MISSING_SENTINEL, output));
+        assert!(!should_pass(true, REWARD_MISSING_SENTINEL, ""));
+    }
+
+    #[test]
+    fn reward_one_requires_successful_test_command() {
+        assert!(should_pass(true, "1", ""));
+        assert!(!should_pass(false, "1", "1 passed in 0.01s"));
+    }
 
     fn make_task(name: &str, category: &str) -> TerminalBenchTask {
         TerminalBenchTask {
@@ -950,6 +1248,24 @@ mod tests {
     }
 
     #[test]
+    fn terminal_bench_agent_spec_has_writable_logs_tmpfs() {
+        let spec = build_agent_container_spec(&make_task("plain-task", "other"), 60);
+        assert!(spec.read_only_root);
+        for path in ["/logs", "/logs/verifier"] {
+            let mount = spec
+                .tmpfs
+                .iter()
+                .find(|entry| entry.split(':').next() == Some(path))
+                .unwrap_or_else(|| panic!("missing writable tmpfs for {path}"));
+            let options = mount.split_once(':').unwrap().1;
+            assert!(
+                options.split(',').any(|option| option == "rw"),
+                "{path} tmpfs must be writable: {mount}"
+            );
+        }
+    }
+
+    #[test]
     fn terminal_bench_agent_spec_network_disabled_by_default() {
         let no_env = make_task("plain-task", "other");
         let spec = build_agent_container_spec(&no_env, 60);
@@ -1011,6 +1327,15 @@ mod tests {
     }
 
     #[test]
+    fn validate_task_name_accepts_terminal_bench_namespace() {
+        let base = PathBuf::from("/nonexistent/tasks");
+        assert_eq!(
+            validate_task_name("terminal-bench/hello", &base).unwrap(),
+            base.join("hello")
+        );
+    }
+
+    #[test]
     fn validate_task_name_rejects_traversal_and_separators() {
         let base = PathBuf::from("/nonexistent/tasks");
         for name in [
@@ -1029,5 +1354,132 @@ mod tests {
                 "should reject {name:?}"
             );
         }
+    }
+
+    #[test]
+    fn manifest_accepts_strings_and_namespaced_object_entries() {
+        let dataset: toml::Value = toml::from_str(
+            r#"
+            tasks = [
+              "plain-task",
+              { name = "terminal-bench/namespaced-task", digest = "sha256:abc" },
+            ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest_task_names(&dataset).unwrap(),
+            vec!["plain-task".to_string(), "namespaced-task".to_string()]
+        );
+        let entries = manifest_task_entries(&dataset).unwrap();
+        assert_eq!(entries[0].1, "plain-task");
+        assert_eq!(entries[1].1, "terminal-bench/namespaced-task");
+    }
+
+    #[test]
+    fn namespaced_task_toml_uses_local_cache_name() {
+        let task = parse_task_toml(
+            r#"
+            [task]
+            name = "terminal-bench/demo-task"
+            [metadata]
+            category = "other"
+            "#,
+            "demo-task".to_string(),
+        )
+        .unwrap();
+        assert_eq!(task.name(), "terminal-bench/demo-task");
+        assert_eq!(task.local_name().unwrap(), "demo-task");
+        assert_eq!(
+            normalize_task_name("terminal-bench/demo-task").unwrap(),
+            "demo-task"
+        );
+        assert!(normalize_task_name("terminal-bench/nested/name").is_err());
+    }
+
+    #[test]
+    fn local_cache_loads_namespaced_task_toml() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks_dir = root.path().join("tasks");
+        let task_dir = tasks_dir.join("demo-task");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(
+            task_dir.join("task.toml"),
+            "[task]\nname = \"terminal-bench/demo-task\"\n[metadata]\ncategory = \"other\"\n",
+        )
+        .unwrap();
+        fs::write(task_dir.join("instruction.md"), "do the task").unwrap();
+        let tasks = load_tasks_from_dir(&tasks_dir).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].local_name().unwrap(), "demo-task");
+    }
+
+    #[test]
+    fn namespaced_remote_urls_use_local_task_directory() {
+        let url = terminal_task_file_url("main", "terminal-bench/demo-task", "task.toml").unwrap();
+        assert!(url.ends_with("/tasks/demo-task/task.toml"));
+        assert!(!url.contains("/tasks/terminal-bench/demo-task/"));
+    }
+
+    #[test]
+    fn incomplete_cached_tasks_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks_dir = root.path().join("tasks");
+        let task_dir = tasks_dir.join("demo-task");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("instruction.md"), "do the task").unwrap();
+        assert!(load_tasks_from_dir(&tasks_dir).is_err());
+
+        fs::write(
+            task_dir.join("task.toml"),
+            "[task]\nname = \"terminal-bench/demo-task\"\n",
+        )
+        .unwrap();
+        fs::write(task_dir.join("instruction.md"), "  \n").unwrap();
+        assert!(load_tasks_from_dir(&tasks_dir).is_err());
+    }
+
+    #[test]
+    fn cache_revision_controls_cache_key_and_completion_marker() {
+        assert_ne!(
+            revision_cache_key("dataset-commit-a"),
+            revision_cache_key("dataset-commit-b")
+        );
+        assert_eq!(
+            revision_cache_key("dataset-commit-a"),
+            revision_cache_key("dataset-commit-a")
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let tasks_dir = root.path().join("tasks");
+        fs::create_dir(&tasks_dir).unwrap();
+        fs::write(
+            tasks_dir.join(".complete"),
+            cache_completion_marker("dataset-commit-a"),
+        )
+        .unwrap();
+        assert!(task_cache_matches_revision(&tasks_dir, "dataset-commit-a"));
+        assert!(!task_cache_matches_revision(&tasks_dir, "dataset-commit-b"));
+
+        fs::write(tasks_dir.join(".complete"), b"terminal-bench cache v1\n").unwrap();
+        assert!(!task_cache_matches_revision(&tasks_dir, "dataset-commit-a"));
+    }
+
+    #[test]
+    fn cache_publication_replaces_incomplete_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("tasks.tmp");
+        let published = root.path().join("tasks");
+        fs::create_dir(&staging).unwrap();
+        fs::create_dir(&published).unwrap();
+        fs::write(staging.join("new-task"), b"new").unwrap();
+        fs::write(published.join("old-task"), b"old").unwrap();
+
+        publish_task_cache(&staging, &published, "dataset-commit-a").unwrap();
+        assert_eq!(fs::read(published.join("new-task")).unwrap(), b"new");
+        assert!(!published.join("old-task").exists());
+        assert!(task_cache_matches_revision(&published, "dataset-commit-a"));
+        assert!(!task_cache_matches_revision(&published, "dataset-commit-b"));
+        assert!(!staging.exists());
     }
 }

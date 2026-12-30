@@ -152,7 +152,7 @@ fn generate_ruler_tasks(max_items: usize) -> Vec<RulerItem> {
 
             // Build context with needle embedded at a random position
             let target_word_count = *context_len;
-            let needle = format!("{} {}.", prompt, value);
+            let needle = format!("{prompt} {value}.");
 
             // Build the filler list first, then insert needle at random position
             let words_per_filler = 8; // approximate
@@ -167,7 +167,7 @@ fn generate_ruler_tasks(max_items: usize) -> Vec<RulerItem> {
             filler_list.insert(insert_pos, needle);
 
             let context = filler_list.join(" ");
-            let question = format!("What {}?", prompt);
+            let question = format!("What {prompt}?");
             let answer = value.to_string();
 
             items.push(RulerItem {
@@ -183,8 +183,25 @@ fn generate_ruler_tasks(max_items: usize) -> Vec<RulerItem> {
     items
 }
 
+/// Return whether a non-empty model response contains the expected needle.
+///
+/// The empty string is a valid substring of every answer, so it must be
+/// rejected before doing exact/substring matching. This also covers missing
+/// or whitespace-only chat responses.
+fn response_matches_answer(response: &str, answer: &str) -> bool {
+    let response = response.trim();
+    let answer = answer.trim();
+    if response.is_empty() || answer.is_empty() {
+        return false;
+    }
+
+    let response_lower = response.to_lowercase();
+    let answer_lower = answer.to_lowercase();
+    response_lower == answer_lower || response_lower.contains(&answer_lower)
+}
+
 impl Benchmark for RulerBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ruler"
     }
 
@@ -199,7 +216,7 @@ impl Benchmark for RulerBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let max_items = config
             .get("max_items")
-            .and_then(|v| v.as_u64())
+            .and_then(yaml_serde::Value::as_u64)
             .unwrap_or(60) as usize;
         let items = generate_ruler_tasks(max_items);
         println!(
@@ -207,7 +224,10 @@ impl Benchmark for RulerBenchmark {
             items.len(),
             max_items
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -219,12 +239,18 @@ impl Benchmark for RulerBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -240,13 +266,16 @@ impl Benchmark for RulerBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -266,20 +295,11 @@ impl Benchmark for RulerBenchmark {
 
         let response = tracker.chat_completion(&model.model_name, system_prompt, &user_prompt)?;
         let response_trimmed = response.trim();
-
-        // Exact match or substring containment
-        let is_correct = response_trimmed.to_lowercase() == item.answer.to_lowercase()
-            || response_trimmed
-                .to_lowercase()
-                .contains(&item.answer.to_lowercase())
-            || item
-                .answer
-                .to_lowercase()
-                .contains(&response_trimmed.to_lowercase());
+        let is_correct = response_matches_answer(response_trimmed, &item.answer);
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![item.task_type.clone()],
@@ -331,5 +351,24 @@ mod tests {
         for task in &tasks {
             assert!(task.context.contains(&task.answer));
         }
+    }
+
+    #[test]
+    fn empty_or_missing_response_is_never_correct() {
+        assert!(!response_matches_answer("", "8472-XJ-3901"));
+        assert!(!response_matches_answer("  \n\t ", "8472-XJ-3901"));
+        assert!(!response_matches_answer("", ""));
+    }
+
+    #[test]
+    fn nonempty_response_still_supports_exact_and_substring_matching() {
+        assert!(response_matches_answer("8472-xj-3901", "8472-XJ-3901"));
+        assert!(response_matches_answer(
+            "The answer is 8472-XJ-3901.",
+            "8472-XJ-3901"
+        ));
+        assert!(!response_matches_answer("different", "8472-XJ-3901"));
+        assert!(!response_matches_answer("4", "42"));
+        assert!(!response_matches_answer("42", "42-ALPHA"));
     }
 }

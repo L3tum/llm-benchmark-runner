@@ -1,10 +1,10 @@
-//! LLM SQL Benchmark — AdventureWorks Edition
+//! LLM SQL Benchmark — `AdventureWorks` Edition
 //!
-//! Evaluates LLM SQL generation capabilities against the AdventureWorks dataset.
+//! Evaluates LLM SQL generation capabilities against the `AdventureWorks` dataset.
 //! Downloads CSV tables at runtime from the official nlothian benchmark repo,
-//! imports them into a temporary SQLite database via rusqlite, and runs
+//! imports them into a temporary `SQLite` database via rusqlite, and runs
 //! multi-turn tool-calling: LLM writes SQL -> we execute it -> validate results.
-//! No external CLI dependencies (rusqlite bundles SQLite).
+//! No external CLI dependencies (rusqlite bundles `SQLite`).
 
 use crate::benchmarks::Benchmark;
 use crate::config::Model;
@@ -16,10 +16,10 @@ use csv::ReaderBuilder;
 use rand::prelude::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -62,6 +62,12 @@ struct SqlState {
     current_idx: usize,
     completed_ids: std::collections::HashSet<String>,
     db_path: Option<PathBuf>,
+    /// Unfiltered questions are retained so rearming for another model does
+    /// not download and parse the dataset again.
+    dataset_questions: Option<Vec<SqlQuestion>>,
+    /// One read-only connection is shared by all tasks and model runs. The
+    /// mutex also makes concurrent task execution safe with `SQLite`.
+    connection: Option<Arc<Mutex<Connection>>>,
 }
 
 pub struct SqlBenchmark {
@@ -76,6 +82,8 @@ impl Default for SqlBenchmark {
                 current_idx: 0,
                 completed_ids: std::collections::HashSet::new(),
                 db_path: None,
+                dataset_questions: None,
+                connection: None,
             }),
         }
     }
@@ -83,17 +91,19 @@ impl Default for SqlBenchmark {
 
 impl Drop for SqlBenchmark {
     fn drop(&mut self) {
-        if let Ok(state) = self.state.lock()
-            && let Some(ref path) = state.db_path
-        {
-            let _ = std::fs::remove_file(path);
+        if let Ok(mut state) = self.state.lock() {
+            // Close our cached handle before unlinking the temporary file.
+            state.connection.take();
+            if let Some(path) = state.db_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
 
 // ─── CSV / Data Loading ─────────────────────────────────────────────────────
 
-/// GitHub raw URLs for AdventureWorks CSV tables from the nlothian benchmark.
+/// GitHub raw URLs for `AdventureWorks` CSV tables from the nlothian benchmark.
 const CSV_BASE: &str = "https://raw.githubusercontent.com/nlothian/llm-sql-benchmark/main/packages/data-adventureworks/assets/tables";
 
 const TABLE_CSV_FILES: &[(&str, &str)] = &[
@@ -106,16 +116,16 @@ const TABLE_CSV_FILES: &[(&str, &str)] = &[
     ("Sales_Territory", "Sales_Territory.csv"),
 ];
 
-/// Download a CSV file from GitHub and import it into the SQLite connection.
+/// Download a CSV file from GitHub and import it into the `SQLite` connection.
 fn download_and_import_csv(
     conn: &mut Connection,
     table_name: &str,
     csv_filename: &str,
 ) -> Result<()> {
-    let url = format!("{}/{}", CSV_BASE, csv_filename);
+    let url = format!("{CSV_BASE}/{csv_filename}");
     let user_agent = "llm-benchmark-runner/0.1";
 
-    println!("  Downloading {} ({}) ...", table_name, csv_filename);
+    println!("  Downloading {table_name} ({csv_filename}) ...");
     let bytes = download_with_retry_bytes(&url, 3, 120, user_agent)?;
     import_csv(conn, table_name, &bytes)?;
     Ok(())
@@ -130,7 +140,7 @@ fn import_csv(conn: &mut Connection, table_name: &str, csv_bytes: &[u8]) -> Resu
 
     let headers = reader
         .headers()
-        .map_err(|e| anyhow::anyhow!("Failed to read CSV headers for {}: {}", table_name, e))?
+        .map_err(|e| anyhow::anyhow!("Failed to read CSV headers for {table_name}: {e}"))?
         .clone();
 
     let num_cols = headers.len();
@@ -146,12 +156,12 @@ fn import_csv(conn: &mut Connection, table_name: &str, csv_bytes: &[u8]) -> Resu
         col_names_quoted.join(", ")
     );
     conn.execute_batch(&create_sql)
-        .map_err(|e| anyhow::anyhow!("Failed to create table {}: {}", table_name, e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to create table {table_name}: {e}"))?;
 
     let mut row_count = 0;
     let tx = conn
         .transaction()
-        .map_err(|e| anyhow::anyhow!("Failed to begin transaction: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to begin transaction: {e}"))?;
 
     let insert_sql = format!(
         "INSERT INTO {} VALUES ({})",
@@ -163,35 +173,25 @@ fn import_csv(conn: &mut Connection, table_name: &str, csv_bytes: &[u8]) -> Resu
     );
     let mut stmt = tx
         .prepare(&insert_sql)
-        .map_err(|e| anyhow::anyhow!("Failed to prepare statement for {}: {}", table_name, e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to prepare statement for {table_name}: {e}"))?;
 
     for result in reader.records() {
         let record = result.map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to read CSV row {} for {}: {}",
-                row_count,
-                table_name,
-                e
-            )
+            anyhow::anyhow!("Failed to read CSV row {row_count} for {table_name}: {e}")
         })?;
 
         stmt.execute(rusqlite::params_from_iter(record.iter()))
             .map_err(|e| {
-                anyhow::anyhow!(
-                    "Failed to insert row {} into {}: {}",
-                    row_count,
-                    table_name,
-                    e
-                )
+                anyhow::anyhow!("Failed to insert row {row_count} into {table_name}: {e}")
             })?;
         row_count += 1;
     }
 
     drop(stmt);
     tx.commit()
-        .map_err(|e| anyhow::anyhow!("Failed to commit transaction for {}: {}", table_name, e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to commit transaction for {table_name}: {e}"))?;
 
-    println!("    Imported {} rows into {}", row_count, table_name);
+    println!("    Imported {row_count} rows into {table_name}");
     Ok(())
 }
 
@@ -199,7 +199,7 @@ fn import_csv(conn: &mut Connection, table_name: &str, csv_bytes: &[u8]) -> Resu
 
 const QUESTIONS_URL: &str = "https://raw.githubusercontent.com/nlothian/llm-sql-benchmark/main/packages/data-adventureworks/questions.json";
 
-/// Remote format from the nlothian repo — we map it to our SqlQuestion struct.
+/// Remote format from the nlothian repo — we map it to our `SqlQuestion` struct.
 #[derive(Debug, serde::Deserialize)]
 struct RemoteQuestions {
     #[serde(rename = "questions")]
@@ -218,17 +218,17 @@ struct RemoteSqlQuestion {
     first_row: Option<serde_json::Value>,
 }
 
-/// Download questions.json from the nlothian repo and parse into SqlQuestion list.
+/// Download questions.json from the nlothian repo and parse into `SqlQuestion` list.
 fn load_questions() -> Result<Vec<SqlQuestion>> {
     let bytes = download_with_retry_bytes(QUESTIONS_URL, 3, 120, "llm-benchmark-runner")?;
     load_questions_from_bytes(&bytes)
 }
 
-/// Parse AdventureWorks questions.json bytes into an SqlQuestion list.
+/// Parse `AdventureWorks` questions.json bytes into an `SqlQuestion` list.
 /// Pure (no I/O) — exercised against the vendored fixture in tests.
 fn load_questions_from_bytes(bytes: &[u8]) -> Result<Vec<SqlQuestion>> {
     let remote: RemoteQuestions = serde_json::from_slice(bytes)
-        .map_err(|e| anyhow::anyhow!("Failed to parse AdventureWorks questions.json: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Failed to parse AdventureWorks questions.json: {e}"))?;
 
     let mut questions = Vec::new();
     for q in remote.raw_questions {
@@ -268,6 +268,9 @@ fn load_questions_from_bytes(bytes: &[u8]) -> Result<Vec<SqlQuestion>> {
         });
     }
 
+    if questions.is_empty() {
+        anyhow::bail!("AdventureWorks questions.json contains no questions");
+    }
     Ok(questions)
 }
 
@@ -279,20 +282,334 @@ struct SqlExecResult {
     error: Option<String>,
 }
 
+/// Build the temporary database once, then reopen it read-only for model
+/// queries. The write connection is needed only for CSV initialization.
+fn nonnegative_config_u64(config: &yaml_serde::Value, key: &str) -> Result<Option<u64>> {
+    let Some(value) = config.get(key) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(number) = value.as_u64() {
+        return Ok(Some(number));
+    }
+    if let Some(number) = value.as_i64() {
+        if number < 0 {
+            anyhow::bail!("{key} must be non-negative");
+        }
+        return Ok(Some(number as u64));
+    }
+    let number = value
+        .as_f64()
+        .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer"))?;
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+        anyhow::bail!("{key} must be a non-negative integer");
+    }
+    Ok(Some(number as u64))
+}
+
+fn create_sql_database(db_path: &PathBuf) -> Result<Connection> {
+    // Build beside the destination and publish only after every table has
+    // imported successfully.  A failed later CSV cannot leave a partial DB at
+    // the path used by subsequent model runs.
+    let tmp_path = db_path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let result = (|| -> Result<()> {
+        let mut conn = Connection::open(&tmp_path)
+            .map_err(|e| anyhow::anyhow!("Failed to create SQLite database: {e}"))?;
+        for (table_name, csv_file) in TABLE_CSV_FILES {
+            download_and_import_csv(&mut conn, table_name, csv_file)?;
+        }
+        for (table_name, _) in TABLE_CSV_FILES {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table_name],
+                |row| row.get(0),
+            )?;
+            if count != 1 {
+                anyhow::bail!("SQLite initialization omitted table {table_name}");
+            }
+        }
+        drop(conn);
+        std::fs::rename(&tmp_path, db_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result?;
+    Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| anyhow::anyhow!("Failed to open read-only SQLite database: {e}"))
+}
+
+/// Return the first SQL keyword after whitespace and comments. This is used
+/// as a whitelist in addition to `SQLite`'s read-only statement flag, since
+/// PRAGMA/transaction/attachment statements can also be read-only.
+fn first_sql_keyword(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                return None;
+            }
+            continue;
+        }
+        break;
+    }
+
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if start == i {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&bytes[start..i]).to_ascii_uppercase())
+    }
+}
+
+/// Find the outer statement keyword after a WITH...CTE list. Parentheses,
+/// quotes, and comments are skipped so a VALUES inside a CTE is not mistaken
+/// for the outer statement.
+fn with_outer_keyword(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut cte_closed = false;
+    let mut quote = 0u8;
+    let mut bracket_identifier = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if line_comment {
+            if b == b'\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if quote != 0 {
+            if b == quote {
+                if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                    i += 2;
+                    continue;
+                }
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_identifier {
+            if b == b']' {
+                bracket_identifier = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                line_comment = true;
+                i += 2;
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                block_comment = true;
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' | b'`' => quote = b,
+            b'[' => bracket_identifier = true,
+            b'(' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        cte_closed = true;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            b if depth == 0 && cte_closed && b.is_ascii_alphabetic() => {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let word = String::from_utf8_lossy(&bytes[start..i]).to_ascii_uppercase();
+                if matches!(
+                    word.as_str(),
+                    "SELECT" | "VALUES" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
+                ) {
+                    return Some(word);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_select_statement(sql: &str) -> bool {
+    match first_sql_keyword(sql).as_deref() {
+        Some("SELECT") => true,
+        Some("WITH") => matches!(with_outer_keyword(sql).as_deref(), Some("SELECT")),
+        _ => false,
+    }
+}
+
+/// Detect a second SQL statement while ignoring semicolons in quoted
+/// identifiers/strings and SQL comments. Repeated trailing semicolons are
+/// harmless; any other content after the first semicolon is rejected.
+fn has_multiple_statements(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut quote = 0u8;
+    let mut bracket_identifier = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    let mut semicolon_seen = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if line_comment {
+            if b == b'\n' {
+                line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if quote != 0 {
+            if b == quote {
+                if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                    i += 2;
+                    continue;
+                }
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_identifier {
+            if b == b']' {
+                bracket_identifier = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                line_comment = true;
+                i += 2;
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                block_comment = true;
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' | b'`' => {
+                if semicolon_seen {
+                    return true;
+                }
+                quote = b;
+            }
+            b'[' => {
+                if semicolon_seen {
+                    return true;
+                }
+                bracket_identifier = true;
+            }
+            b';' => semicolon_seen = true,
+            b if b.is_ascii_whitespace() => {}
+            _ if semicolon_seen => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Path-based compatibility wrapper used by focused SQL tests. Production
+/// execution uses the cached connection in `execute_sql_with_connection`.
+#[cfg(test)]
 fn execute_sql(db_path: &PathBuf, sql: &str) -> SqlExecResult {
-    let conn = match Connection::open(db_path) {
+    let conn = match Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(c) => c,
         Err(e) => {
             return SqlExecResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
-                error: Some(format!("Failed to open database: {}", e)),
+                error: Some(format!("Failed to open database: {e}")),
             };
         }
     };
+    execute_sql_with_connection(&conn, sql)
+}
+
+fn execute_sql_with_connection(conn: &Connection, sql: &str) -> SqlExecResult {
+    if has_multiple_statements(sql) {
+        return SqlExecResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            error: Some("SQL Error: only one read-only SELECT statement is allowed".to_string()),
+        };
+    }
 
     // Strip trailing semicolon for rusqlite
     let trimmed = sql.trim().trim_end_matches(';');
+    if !is_select_statement(trimmed) {
+        return SqlExecResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            error: Some("SQL Error: only SELECT or WITH...SELECT queries are allowed".to_string()),
+        };
+    }
 
     let mut stmt = match conn.prepare(trimmed) {
         Ok(s) => s,
@@ -300,15 +617,26 @@ fn execute_sql(db_path: &PathBuf, sql: &str) -> SqlExecResult {
             return SqlExecResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
-                error: Some(format!("SQL Error: {}", e)),
+                error: Some(format!("SQL Error: {e}")),
             };
         }
     };
 
+    // sqlite3_stmt_readonly rejects INSERT/UPDATE/DELETE/DDL and DML with
+    // RETURNING before any mutation can be executed. The read-only open flag
+    // is a second line of defense for statements with side effects.
+    if !stmt.readonly() {
+        return SqlExecResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            error: Some("SQL Error: only read-only SELECT queries are allowed".to_string()),
+        };
+    }
+
     let columns: Vec<String> = stmt
         .column_names()
         .into_iter()
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
 
     let mut rows = Vec::new();
@@ -318,33 +646,52 @@ fn execute_sql(db_path: &PathBuf, sql: &str) -> SqlExecResult {
             return SqlExecResult {
                 columns,
                 rows,
-                error: Some(format!("SQL Error: {}", e)),
+                error: Some(format!("SQL Error: {e}")),
             };
         }
     };
 
-    while let Some(row) = row_iter.next().ok().flatten() {
+    loop {
+        let row = match row_iter.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(e) => {
+                return SqlExecResult {
+                    columns,
+                    rows,
+                    error: Some(format!("SQL Error while stepping query: {e}")),
+                };
+            }
+        };
         let mut row_values = Vec::new();
         for (i, _col_name) in columns.iter().enumerate() {
-            let val = row.get_ref(i).ok();
+            let val = match row.get_ref(i) {
+                Ok(value) => value,
+                Err(e) => {
+                    return SqlExecResult {
+                        columns,
+                        rows,
+                        error: Some(format!("SQL Error reading column {i}: {e}")),
+                    };
+                }
+            };
             match val {
-                Some(rusqlite::types::ValueRef::Null) => row_values.push("NULL".to_string()),
-                Some(rusqlite::types::ValueRef::Integer(v)) => row_values.push(v.to_string()),
-                Some(rusqlite::types::ValueRef::Real(v)) => {
+                rusqlite::types::ValueRef::Null => row_values.push("NULL".to_string()),
+                rusqlite::types::ValueRef::Integer(v) => row_values.push(v.to_string()),
+                rusqlite::types::ValueRef::Real(v) => {
                     let formatted = if v.fract() == 0.0 {
-                        format!("{:.1}", v)
+                        format!("{v:.1}")
                     } else {
-                        format!("{}", v)
+                        format!("{v}")
                     };
                     row_values.push(formatted);
                 }
-                Some(rusqlite::types::ValueRef::Text(v)) => {
+                rusqlite::types::ValueRef::Text(v) => {
                     row_values.push(String::from_utf8_lossy(v).to_string());
                 }
-                Some(rusqlite::types::ValueRef::Blob(v)) => {
+                rusqlite::types::ValueRef::Blob(v) => {
                     row_values.push(format!("[BLOB {} bytes]", v.len()));
                 }
-                None => row_values.push("NULL".to_string()),
             }
         }
         rows.push(row_values);
@@ -419,9 +766,8 @@ fn validate_result(result: &SqlExecResult, question: &SqlQuestion) -> bool {
                         {
                             if (expected_f - actual_f).abs() <= 0.01 {
                                 continue;
-                            } else {
-                                return false;
                             }
+                            return false;
                         }
                         // Fall back to string comparison
                         let expected_str = expected_val.as_str().unwrap_or("");
@@ -439,7 +785,7 @@ fn validate_result(result: &SqlExecResult, question: &SqlQuestion) -> bool {
 }
 
 impl Benchmark for SqlBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "sql_benchmark"
     }
 
@@ -456,51 +802,67 @@ impl Benchmark for SqlBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.questions.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.questions.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let num_samples: Option<usize> = config
-            .get("num_samples")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as usize);
+        let num_samples: Option<usize> = nonnegative_config_u64(config, "num_samples")?
+            .map(|value| {
+                usize::try_from(value).map_err(|_| anyhow::anyhow!("num_samples is too large"))
+            })
+            .transpose()?;
         let difficulty_filter = config
             .get("difficulty")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string());
-        let seed = config
-            .get("seed")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as u64)
-            .unwrap_or(42);
+        let seed = nonnegative_config_u64(config, "seed")?.unwrap_or(42);
 
-        // Create temp database file
-        let db_path =
-            std::env::temp_dir().join(format!("sql_benchmark_aw_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db_path);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // Setup database — download CSVs and import them
-        let mut conn = Connection::open(&db_path)
-            .map_err(|e| anyhow::anyhow!("Failed to create SQLite database: {}", e))?;
-
-        // Download and import all 7 CSV tables
-        for (table_name, csv_file) in TABLE_CSV_FILES {
-            download_and_import_csv(&mut conn, table_name, csv_file)?;
+        // pre_execute is called again for every model. Reuse both the imported
+        // dataset and its read-only connection instead of deleting/reloading
+        // the database and opening a new connection for every task.
+        let cache_valid =
+            state.db_path.as_ref().is_some_and(|path| path.exists()) && state.connection.is_some();
+        if !cache_valid {
+            // Keep any previous database in place until the staged rebuild
+            // has successfully published its replacement.
+            state.db_path = None;
+            state.connection = None;
+            let db_path =
+                std::env::temp_dir().join(format!("sql_benchmark_aw_{}.db", std::process::id()));
+            let conn = create_sql_database(&db_path)?;
+            state.db_path = Some(db_path);
+            state.connection = Some(Arc::new(Mutex::new(conn)));
         }
-        drop(conn);
 
-        // Load and filter questions
-        let all_questions = load_questions()?;
-        let mut questions: Vec<SqlQuestion> = all_questions;
+        if state
+            .dataset_questions
+            .as_ref()
+            .is_none_or(std::vec::Vec::is_empty)
+        {
+            state.dataset_questions = Some(load_questions()?);
+        }
+        let mut questions = state.dataset_questions.clone().unwrap_or_default();
 
-        // Shuffle for reproducibility
+        // Shuffle for reproducibility, then apply this model's filters to the
+        // cached unfiltered dataset.
         let mut rng = StdRng::seed_from_u64(seed);
         questions.shuffle(&mut rng);
 
@@ -520,11 +882,9 @@ impl Benchmark for SqlBenchmark {
             seed
         );
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.questions = questions;
         state.current_idx = 0;
         state.completed_ids.clear();
-        state.db_path = Some(db_path);
         Ok(())
     }
 
@@ -534,23 +894,26 @@ impl Benchmark for SqlBenchmark {
         _config: &yaml_serde::Value,
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
-        let (question, idx, db_path) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let path = state.db_path.clone().ok_or_else(|| {
-                anyhow::anyhow!("SQL database not initialized, call pre_execute first")
+        let (question, idx, connection) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let connection = state.connection.clone().ok_or_else(|| {
+                anyhow::anyhow!("SQL connection not initialized, call pre_execute first")
             })?;
             loop {
                 if state.current_idx >= state.questions.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
                 let q = state.questions[idx].clone();
                 state.current_idx += 1;
-                break (q, idx, path);
+                break (q, idx, connection);
             }
         };
 
@@ -629,8 +992,7 @@ Note: Column names with spaces (like "Sales Amount", "Business Type", "Fiscal Ye
                     msg.push_str("\n\nLast query result:\n");
                     if let Some(ref err) = r.error {
                         msg.push_str(&format!(
-                            "ERROR: {}\n\nWrite a corrected SQL query using run_sql_query(sql).",
-                            err
+                            "ERROR: {err}\n\nWrite a corrected SQL query using run_sql_query(sql)."
                         ));
                     } else {
                         msg.push_str(&format!(
@@ -677,7 +1039,12 @@ Note: Column names with spaces (like "Sales Amount", "Business Type", "Fiscal Ye
                 } else if tc.name == "run_sql_query"
                     && let Some(sql) = tc.arguments.get("sql").and_then(|v| v.as_str())
                 {
-                    let result = execute_sql(&db_path, sql);
+                    let result = {
+                        let conn = connection
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        execute_sql_with_connection(&conn, sql)
+                    };
                     tracker.append_tool_result(
                         &tc.id,
                         &serde_json::to_string(&result).unwrap_or_default(),
@@ -695,7 +1062,7 @@ Note: Column names with spaces (like "Sales Amount", "Business Type", "Fiscal Ye
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![difficulty.to_string()],
@@ -734,9 +1101,24 @@ mod tests {
     }
 
     #[test]
+    fn numeric_settings_reject_negative_and_fractional_values() {
+        let negative: yaml_serde::Value =
+            yaml_serde::from_str("num_samples: -1\nseed: -2").unwrap();
+        assert!(nonnegative_config_u64(&negative, "num_samples").is_err());
+        assert!(nonnegative_config_u64(&negative, "seed").is_err());
+        let fractional: yaml_serde::Value = yaml_serde::from_str("seed: 1.5").unwrap();
+        assert!(nonnegative_config_u64(&fractional, "seed").is_err());
+    }
+
+    #[test]
+    fn empty_question_dataset_is_rejected() {
+        assert!(load_questions_from_bytes(br#"{"questions": []}"#).is_err());
+    }
+
+    #[test]
     fn load_questions_fixture_matches_schema() {
-        let bytes = std::fs::read(fixture_path())
-            .expect("read vendored tests/fixtures/questions.json");
+        let bytes =
+            std::fs::read(fixture_path()).expect("read vendored tests/fixtures/questions.json");
         let questions = load_questions_from_bytes(&bytes)
             .expect("vendored fixture should parse with the production loader");
         assert!(!questions.is_empty(), "fixture should contain questions");
@@ -778,8 +1160,8 @@ mod tests {
     #[ignore = "requires network access to raw.githubusercontent.com"]
     #[test]
     fn test_questions_live_download_matches_vendored_fixture() {
-        let fixture = std::fs::read(fixture_path())
-            .expect("read vendored tests/fixtures/questions.json");
+        let fixture =
+            std::fs::read(fixture_path()).expect("read vendored tests/fixtures/questions.json");
         let bytes = download_with_retry_bytes(
             QUESTIONS_URL,
             2,
@@ -1026,11 +1408,11 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let mut conn = Connection::open(&db_path).unwrap();
 
-        let csv_data = br#"Name,Age,City
+        let csv_data = br"Name,Age,City
 Alice,30,NYC
 Bob,25,LA
 Charlie,35,Chicago
-"#;
+";
 
         import_csv(&mut conn, "people", csv_data).unwrap();
 
@@ -1100,5 +1482,129 @@ Mouse,Electronics,"USB, Wireless"
 
         drop(conn);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn execute_sql_rejects_destructive_mutations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("mutations.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE test (id INTEGER, name TEXT);
+             INSERT INTO test VALUES (1, 'Alice'), (2, 'Bob');",
+        )
+        .unwrap();
+        drop(conn);
+
+        for sql in [
+            "DELETE FROM test",
+            "UPDATE test SET name = 'changed' WHERE id = 1",
+            "INSERT INTO test VALUES (3, 'Cara')",
+            "DROP TABLE test",
+            "CREATE TABLE other (id INTEGER)",
+            "SELECT id FROM test; DELETE FROM test",
+        ] {
+            let result = execute_sql(&db_path, sql);
+            assert!(result.error.is_some(), "mutation was not rejected: {sql}");
+        }
+        let quoted_semicolon = execute_sql(&db_path, "SELECT ';' AS punctuation");
+        assert!(quoted_semicolon.error.is_none());
+
+        let conn = Connection::open(&db_path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM test", [], |row| row.get(0))
+            .unwrap();
+        let name: String = conn
+            .query_row("SELECT name FROM test WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(name, "Alice");
+    }
+
+    #[test]
+    fn execute_sql_rejects_empty_and_non_select_statements() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("whitelist.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE test (id INTEGER);")
+            .unwrap();
+        drop(conn);
+
+        for sql in [
+            "",
+            "  \n\t",
+            "-- comment only",
+            "/* comment only */",
+            "PRAGMA case_sensitive_like=ON",
+            "BEGIN",
+            "ATTACH DATABASE ':memory:' AS other",
+            "VALUES (1)",
+            "WITH x AS (SELECT 1 AS id) VALUES (1)",
+            "EXPLAIN SELECT 1",
+        ] {
+            let result = execute_sql(&db_path, sql);
+            assert!(result.error.is_some(), "statement was not rejected: {sql}");
+        }
+
+        let cte = execute_sql(&db_path, "WITH x AS (SELECT 1 AS id) SELECT id FROM x");
+        assert!(cte.error.is_none(), "valid CTE rejected: {:?}", cte.error);
+        assert_eq!(cte.rows, vec![vec!["1".to_string()]]);
+        let multiple_ctes = execute_sql(
+            &db_path,
+            "WITH a AS (SELECT 1 AS id), b AS (SELECT 2 AS id) SELECT id FROM b",
+        );
+        assert!(multiple_ctes.error.is_none());
+        assert_eq!(multiple_ctes.rows, vec![vec!["2".to_string()]]);
+    }
+
+    #[test]
+    fn execute_sql_surfaces_step_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("step-error.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE test (id INTEGER);")
+            .unwrap();
+        drop(conn);
+        let result = execute_sql(&db_path, "SELECT load_extension('no_such_extension')");
+        assert!(result.error.is_some(), "step error was swallowed");
+    }
+
+    #[test]
+    fn pre_execute_reuses_cached_dataset_and_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("cached.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE test (id INTEGER); INSERT INTO test VALUES (1);")
+            .unwrap();
+        drop(conn);
+        let read_only =
+            Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let shared_connection = Arc::new(Mutex::new(read_only));
+        let question = SqlQuestion {
+            id: 1,
+            question: "cached question".to_string(),
+            difficulty: SqlDifficulty::Easy,
+            expected_columns: vec!["id".to_string()],
+            expected_row_count: Some(1),
+            expected_first_row: None,
+        };
+
+        let bench = SqlBenchmark::default();
+        {
+            let mut state = bench.state.lock().unwrap();
+            state.db_path = Some(db_path);
+            state.connection = Some(Arc::clone(&shared_connection));
+            state.dataset_questions = Some(vec![question]);
+        }
+
+        // Both datasets are already cached. If pre_execute tries to download
+        // either one, this test fails instead of silently reinitializing.
+        bench.pre_execute(&yaml_serde::Value::Null).unwrap();
+        let state = bench.state.lock().unwrap();
+        assert_eq!(state.questions.len(), 1);
+        assert!(Arc::ptr_eq(
+            state.connection.as_ref().unwrap(),
+            &shared_connection
+        ));
     }
 }

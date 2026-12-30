@@ -54,7 +54,7 @@ fn load_squad_v2() -> Result<Vec<SquadV2Item>> {
     load_squad_v2_data(&cache_dir, crate::datasets::SQUAD_V2.url)
 }
 
-/// Load SQuAD 2.0 from the local cache or download it. A corrupt or truncated
+/// Load `SQuAD` 2.0 from the local cache or download it. A corrupt or truncated
 /// cache entry (e.g. from an interrupted download) is replaced by a fresh
 /// download instead of failing the run.
 fn load_squad_v2_data(cache_dir: &Path, url: &str) -> Result<Vec<SquadV2Item>> {
@@ -67,8 +67,7 @@ fn load_squad_v2_data(cache_dir: &Path, url: &str) -> Result<Vec<SquadV2Item>> {
             .and_then(|content| {
                 serde_json::from_str(&content)
                     .with_context(|| format!("parse cached SQuAD 2.0 {}", path.display()))
-            })
-        {
+            }) {
             Ok(items) => return Ok(items),
             Err(e) => eprintln!(
                 "  Warning: SQuAD 2.0 cache corrupt, redownloading ({}: {})",
@@ -82,7 +81,7 @@ fn load_squad_v2_data(cache_dir: &Path, url: &str) -> Result<Vec<SquadV2Item>> {
         .with_context(|| format!("create squad cache dir {}", cache_dir.display()))?;
     println!("  Downloading SQuAD 2.0 dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .with_context(|| format!("download SQuAD 2.0 from {}", url))?;
+        .with_context(|| format!("download SQuAD 2.0 from {url}"))?;
     let items: Vec<SquadV2Item> = rows
         .iter()
         .map(|r| {
@@ -124,7 +123,7 @@ fn load_squad_v2_data(cache_dir: &Path, url: &str) -> Result<Vec<SquadV2Item>> {
 }
 
 impl Benchmark for SquadV2Benchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "squad_v2"
     }
 
@@ -141,12 +140,18 @@ impl Benchmark for SquadV2Benchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -157,7 +162,10 @@ impl Benchmark for SquadV2Benchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_squad_v2()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -171,13 +179,16 @@ impl Benchmark for SquadV2Benchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -224,7 +235,7 @@ impl Benchmark for SquadV2Benchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 f1 * 100.0,
                 vec![category.to_string()],
@@ -254,27 +265,26 @@ impl Benchmark for SquadV2Benchmark {
                 let em_correct = per_task
                     .iter()
                     .filter(|t| {
-                        t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false)
-                            && !t
-                                .get("categories")
+                        t.get("passed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                            && t.get("categories")
                                 .and_then(|v| v.as_array())
                                 .and_then(|arr| arr.first())
                                 .and_then(|v| v.as_str())
-                                .map(|s| s == "unanswerable")
-                                .unwrap_or(false)
+                                .is_none_or(|s| s != "unanswerable")
                     })
                     .count() as i64;
                 let f1_total: f64 = per_task
                     .iter()
                     .filter(|t| {
-                        !t.get("categories")
+                        t.get("categories")
                             .and_then(|v| v.as_array())
                             .and_then(|arr| arr.first())
                             .and_then(|v| v.as_str())
-                            .map(|s| s == "unanswerable")
-                            .unwrap_or(false)
+                            .is_none_or(|s| s != "unanswerable")
                     })
-                    .filter_map(|t| t.get("score").and_then(|v| v.as_f64()))
+                    .filter_map(|t| t.get("score").and_then(serde_json::Value::as_f64))
                     .sum();
                 let unanswerable_tasks: Vec<_> = per_task
                     .iter()
@@ -283,22 +293,25 @@ impl Benchmark for SquadV2Benchmark {
                             .and_then(|v| v.as_array())
                             .and_then(|arr| arr.first())
                             .and_then(|v| v.as_str())
-                            .map(|s| s == "unanswerable")
-                            .unwrap_or(false)
+                            .is_some_and(|s| s == "unanswerable")
                     })
                     .collect();
                 let unanswerable_total = unanswerable_tasks.len() as i64;
                 let unanswerable_correct = unanswerable_tasks
                     .iter()
-                    .filter(|t| t.get("passed").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .filter(|t| {
+                        t.get("passed")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                    })
                     .count() as i64;
                 let out: i64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("output_tokens").and_then(|v| v.as_i64()))
+                    .filter_map(|t| t.get("output_tokens").and_then(serde_json::Value::as_i64))
                     .sum();
                 let think: i64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("thinking_tokens").and_then(|v| v.as_i64()))
+                    .filter_map(|t| t.get("thinking_tokens").and_then(serde_json::Value::as_i64))
                     .sum();
                 (
                     total,
@@ -311,22 +324,26 @@ impl Benchmark for SquadV2Benchmark {
                 )
             } else {
                 (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("exact_match_correct")
-                        .and_then(|v| v.as_i64())
+                    raw.get("total")
+                        .and_then(serde_json::Value::as_i64)
                         .unwrap_or(0),
-                    raw.get("f1").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    raw.get("exact_match_correct")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                    raw.get("f1")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0),
                     raw.get("unanswerable_total")
-                        .and_then(|v| v.as_i64())
+                        .and_then(serde_json::Value::as_i64)
                         .unwrap_or(0),
                     raw.get("unanswerable_correct")
-                        .and_then(|v| v.as_i64())
+                        .and_then(serde_json::Value::as_i64)
                         .unwrap_or(0),
                     raw.get("output_tokens")
-                        .and_then(|v| v.as_i64())
+                        .and_then(serde_json::Value::as_i64)
                         .unwrap_or(0),
                     raw.get("thinking_tokens")
-                        .and_then(|v| v.as_i64())
+                        .and_then(serde_json::Value::as_i64)
                         .unwrap_or(0),
                 )
             }
@@ -623,7 +640,11 @@ mod tests {
             answers: Some(vec![SquadV2Answer { text: "a".into() }]),
             is_impossible: Some(false),
         }];
-        fs::write(cache_dir.join("SQuAD2.0.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+        fs::write(
+            cache_dir.join("SQuAD2.0.json"),
+            serde_json::to_vec(&items).unwrap(),
+        )
+        .unwrap();
 
         let loaded = load_squad_v2_data(&cache_dir, "https://example.invalid/unused").unwrap();
         assert_eq!(loaded.len(), 1);

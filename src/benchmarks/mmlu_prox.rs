@@ -48,28 +48,28 @@ const ALL_LANGUAGES: &[&str] = &[
 ];
 
 fn load_language(cache_dir: &std::path::Path, lang: &str) -> Result<Vec<MmluProXItem>> {
-    let path = cache_dir.join(format!("{}.json", lang));
+    let path = cache_dir.join(format!("{lang}.json"));
     if path.exists() {
         let content = fs::read_to_string(&path)?;
         return serde_json::from_str(&content).context("parse cached MMLU-ProX");
     }
     let url = crate::datasets::MMLU_PROX_URL_TEMPLATE.replace("{0}", lang);
-    println!("  Downloading MMLU-ProX language '{}'...", lang);
+    println!("  Downloading MMLU-ProX language '{lang}'...");
     let rows = download_parquet_records(&url, 3, 60, "llm-benchmark-runner")
-        .with_context(|| format!("download MMLU-ProX {} parquet", lang))?;
+        .with_context(|| format!("download MMLU-ProX {lang} parquet"))?;
     let items: Vec<MmluProXItem> = rows
         .iter()
         .map(|r| {
             let mut choices = Vec::new();
             for i in 0..10 {
-                if let Some(v) = r.get(format!("option_{}", i)).and_then(|v| v.as_str()) {
+                if let Some(v) = r.get(format!("option_{i}")).and_then(|v| v.as_str()) {
                     choices.push(v.to_string());
                 }
             }
             MmluProXItem {
                 id: r
                     .get("question_id")
-                    .map(|v| v.to_string())
+                    .map(std::string::ToString::to_string)
                     .unwrap_or_default(),
                 language: lang.to_string(),
                 category: r
@@ -109,14 +109,14 @@ fn load_mmlu_prox(languages: &[String]) -> Result<Vec<MmluProXItem>> {
         }
         match load_language(&cache_dir, &lang) {
             Ok(items) => all.extend(items),
-            Err(e) => eprintln!("  WARNING: skipping MMLU-ProX language '{}': {}", lang, e),
+            Err(e) => eprintln!("  WARNING: skipping MMLU-ProX language '{lang}': {e}"),
         }
     }
     Ok(all)
 }
 
 impl Benchmark for MmluProxBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "mmlu_prox"
     }
 
@@ -133,12 +133,18 @@ impl Benchmark for MmluProxBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -150,7 +156,12 @@ impl Benchmark for MmluProxBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let languages: Vec<String> = crate::config::extract_string_vec(config, "languages")
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| ALL_LANGUAGES.iter().map(|s| s.to_string()).collect());
+            .unwrap_or_else(|| {
+                ALL_LANGUAGES
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect()
+            });
         let items = load_mmlu_prox(&languages)?;
         println!(
             "MMLU-ProX: {} questions across {} language(s): {}",
@@ -158,7 +169,10 @@ impl Benchmark for MmluProxBenchmark {
             languages.len(),
             languages.join(", ")
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -172,13 +186,16 @@ impl Benchmark for MmluProxBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -190,7 +207,7 @@ impl Benchmark for MmluProxBenchmark {
 
         let system_prompt = "You are a multilingual multiple-choice question expert. Select the single correct answer from the options. Respond with only the letter.";
 
-        let user_prompt = r#"Question: What is the capital of France?
+        let user_prompt = r"Question: What is the capital of France?
 A. Paris
 B. London
 C. Berlin
@@ -204,7 +221,7 @@ Answer: B
 
 Question: {question}
 {choices}
-Answer:"#;
+Answer:";
 
         let mut choices_str = String::new();
         let labels: Vec<char> = ('A'..='J').collect();
@@ -231,7 +248,7 @@ Answer:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 categories,

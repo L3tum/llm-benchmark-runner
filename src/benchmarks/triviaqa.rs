@@ -76,7 +76,7 @@ fn load_trivia_qa() -> Result<Vec<TriviaQARow>> {
 }
 
 impl Benchmark for TriviaQABenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "triviaqa"
     }
 
@@ -93,12 +93,18 @@ impl Benchmark for TriviaQABenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -109,7 +115,10 @@ impl Benchmark for TriviaQABenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_trivia_qa()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -123,13 +132,16 @@ impl Benchmark for TriviaQABenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -142,29 +154,25 @@ impl Benchmark for TriviaQABenchmark {
         let system_prompt =
             "You are a trivia expert. Answer with a single factual entity (person, place, thing).";
 
-        let user_prompt = r#"Question: Who discovered penicillin?
+        let user_prompt = r"Question: Who discovered penicillin?
 Answer: Alexander Fleming
 
 Question: What is the largest ocean on Earth?
 Answer: Pacific Ocean
 
 Question: {question}
-Answer:"#;
+Answer:";
 
         let prompt = user_prompt.replace("{question}", &item.question);
         let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
 
         let response = response.trim().to_lowercase();
-        let is_correct = item
-            .entity_pages
-            .as_ref()
-            .map(|entities| {
-                entities.iter().any(|e| {
-                    let title = e.title.to_lowercase();
-                    response.contains(&title) || title.contains(&response)
-                })
+        let is_correct = item.entity_pages.as_ref().is_some_and(|entities| {
+            entities.iter().any(|e| {
+                let title = e.title.to_lowercase();
+                response.contains(&title) || title.contains(&response)
             })
-            .unwrap_or(false);
+        });
 
         let entity_titles: Vec<String> = item
             .entity_pages
@@ -174,7 +182,7 @@ Answer:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],

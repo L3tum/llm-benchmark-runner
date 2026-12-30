@@ -3,17 +3,17 @@
 
 # ---------------------------------------------------------------------------
 # Profiles — pick one by changing the value of profile below, then use
-#   benchmarks: !macro [{{profile}}, {}]
+#   benchmarks: !macro ["{{profile}}", {}]
 # to expand the selected list.
 #
-#   "all"              — every registered benchmark (60 total, incl. Docker)
-#   "all_no_docker"    — all benchmarks that do NOT require Docker (53 total)
+#   "all"              — curated benchmark profile (56 total, incl. Docker)
+#   "all_no_docker"    — curated profile without Docker-only benchmarks (45 total)
 # ---------------------------------------------------------------------------
 variables:
   profile: "all_no_docker"
 
 macros:
-  # Run every registered benchmark.
+  # Run the curated full benchmark profile.
   all:
     - mmlu_pro
     - supergpqa
@@ -49,14 +49,12 @@ macros:
     - swebench_multilingual
     - tool_hallucination
     - terminal_bench
-    - stable_toolbench
     - truthful_qa
     - truthful_qa_mc2
     - fever
     - halueval
     - true_false
     - faithdial
-    - hdm_bench
     - nq_open
     - triviaqa
     - mmlu_pro_plus
@@ -66,18 +64,17 @@ macros:
     - xsum
     - cnn_dailymail
     - ea_mt
-    - scifact
     - snli
     - popqa
     - cruxeval
     - ruler
     - halubench
     - bbh
-    - factbench
     - truthful_qa_gen
 
   # All benchmarks that do NOT require Docker containers.
-  # Excludes: multipl_e, swebench, swebench_verified, swebench_pro,
+  # Excludes: coding_eval, humaneval, humaneval_plus, mbpp_plus,
+  #           multipl_e, swebench, swebench_verified, swebench_pro,
   #           swebench_multilingual, terminal_bench, cruxeval
   all_no_docker:
     - mmlu_pro
@@ -103,19 +100,13 @@ macros:
     - minebench_tools
     - ifeval
     - harmbench
-    - coding_eval
-    - humaneval
-    - humaneval_plus
-    - mbpp_plus
     - tool_hallucination
-    - stable_toolbench
     - truthful_qa
     - truthful_qa_mc2
     - fever
     - halueval
     - true_false
     - faithdial
-    - hdm_bench
     - nq_open
     - triviaqa
     - mmlu_pro_plus
@@ -125,13 +116,11 @@ macros:
     - xsum
     - cnn_dailymail
     - ea_mt
-    - scifact
     - snli
     - popqa
     - ruler
     - halubench
     - bbh
-    - factbench
     - truthful_qa_gen
 
 models:
@@ -154,7 +143,7 @@ models:
 # Benchmarks to run. Use a profile macro for "all" or "all_no_docker",
 # or replace the line below with an explicit list for fine-grained control.
 benchmarks:
-  !macro [{{profile}}, {}]
+  !macro ["{{profile}}", {}]
 
 # To override with a custom list, replace the line above with explicit entries:
 # benchmarks:
@@ -239,8 +228,10 @@ benchmark:
     # To enable extended jailbreak harness in the future, set to true.
   coding_eval:
     # Backwards-compatible umbrella config shape; prefer the explicit benchmark names above.
+    # num_samples is applied independently to each configured taskset.
     tasksets:
-      humaneval_plus: ~
+      - name: humaneval_plus
+        task_type: humaneval_plus
     num_samples: 10
   fictional_language:
     # Fictional language translation benchmark.

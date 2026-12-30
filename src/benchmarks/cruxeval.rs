@@ -73,10 +73,7 @@ fn load_cruxeval_dataset(_subset: CruxEvalSubset, max_items: usize) -> Result<Ve
     }
 
     fs::create_dir_all(&cache_dir).expect("Failed to create cache dir");
-    println!(
-        "  Downloading CRUXEval test set (up to {} instances)...",
-        max_items
-    );
+    println!("  Downloading CRUXEval test set (up to {max_items} instances)...");
 
     // cruxeval-org/cruxeval ships a single test.jsonl with code/input/output/id.
     let bytes = download_with_retry_bytes(url, 3, 120, "llm-benchmark-runner")?;
@@ -117,7 +114,7 @@ fn load_cruxeval_dataset(_subset: CruxEvalSubset, max_items: usize) -> Result<Ve
     Ok(items)
 }
 
-/// Python normalization script for CRUXEval evaluation (executed in Docker).
+/// Python normalization script for `CRUXEval` evaluation (executed in Docker).
 const CRUX_EVAL_SCRIPT: &str = r#"
 import sys
 import ast
@@ -258,7 +255,7 @@ fn evaluate_repair_docker(fixed_code: &str, test_input: &str, ground_truth: &str
 }
 
 impl Benchmark for CruxEvalBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "cruxeval"
     }
 
@@ -282,7 +279,7 @@ impl Benchmark for CruxEvalBenchmark {
         };
         let max_items = config
             .get("max_items")
-            .and_then(|v| v.as_u64())
+            .and_then(yaml_serde::Value::as_u64)
             .unwrap_or(200) as usize;
         let items = load_cruxeval_dataset(subset, max_items)?;
         let subset_name = match subset {
@@ -296,7 +293,10 @@ impl Benchmark for CruxEvalBenchmark {
             items.len(),
             max_items
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.subset = subset;
@@ -309,12 +309,18 @@ impl Benchmark for CruxEvalBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -326,13 +332,16 @@ impl Benchmark for CruxEvalBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx, subset) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -357,7 +366,7 @@ impl Benchmark for CruxEvalBenchmark {
 
         let user_prompt = match subset {
             CruxEvalSubset::Output => {
-                r#"Predict the exact output of this Python code when executed.
+                r"Predict the exact output of this Python code when executed.
 
 Code:
 ```python
@@ -368,10 +377,10 @@ Input:
 <input>{input}</input>
 
 Output:
-"#
+"
             }
             CruxEvalSubset::Input => {
-                r#"Predict the exact input that was provided to this Python code to produce the given output.
+                r"Predict the exact input that was provided to this Python code to produce the given output.
 
 Code:
 ```python
@@ -382,10 +391,10 @@ Output:
 <output>{output}</output>
 
 Input:
-"#
+"
             }
             CruxEvalSubset::Repair => {
-                r#"This Python code has a bug. Given the code, its input, and the expected output, fix the bug.
+                r"This Python code has a bug. Given the code, its input, and the expected output, fix the bug.
 
 Buggy Code:
 ```python
@@ -400,7 +409,7 @@ Expected Output:
 
 Fixed Code:
 ```python
-"#
+"
             }
         };
 
@@ -436,7 +445,7 @@ Fixed Code:
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],

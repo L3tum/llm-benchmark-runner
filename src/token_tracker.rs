@@ -10,16 +10,19 @@ pub struct TokenTracker {
     inner: Client,
     output_tokens: u64,
     thinking_tokens: u64,
-    /// Total tool calls made across all chat_completion_with_tools calls.
+    /// Total tool calls made across all `chat_completion_with_tools` calls.
     tool_calls_total: u64,
     /// Tool calls whose name and arguments matched the provided schema.
     tool_calls_valid: u64,
     /// Tool calls that did not match the provided schema.
     tool_calls_invalid: u64,
+    /// The last response was recorded automatically. This lets callers that
+    /// explicitly record the same response without double-counting it.
+    last_auto_recorded_tool_calls: Option<Vec<ToolCall>>,
 }
 
 impl TokenTracker {
-    /// Create a new TokenTracker wrapping the given Client.
+    /// Create a new `TokenTracker` wrapping the given Client.
     pub fn new(inner: Client) -> Self {
         Self {
             inner,
@@ -28,6 +31,7 @@ impl TokenTracker {
             tool_calls_total: 0,
             tool_calls_valid: 0,
             tool_calls_invalid: 0,
+            last_auto_recorded_tool_calls: None,
         }
     }
 
@@ -67,6 +71,23 @@ impl TokenTracker {
     /// 2. All required parameters are present
     /// 3. Parameter types are compatible (string, number, integer, boolean, array, object)
     pub fn record_tool_calls(&mut self, tool_calls: &[ToolCall], schemas: &[serde_json::Value]) {
+        // chat_completion_with_tools records every response automatically so
+        // agent loops that do not call this method still produce runner deltas.
+        // Existing callers often record the same response explicitly; make that
+        // second recording idempotent.
+        if self
+            .last_auto_recorded_tool_calls
+            .as_ref()
+            .is_some_and(|recorded| recorded == tool_calls)
+        {
+            self.last_auto_recorded_tool_calls = None;
+            return;
+        }
+        self.last_auto_recorded_tool_calls = None;
+        self.record_tool_calls_inner(tool_calls, schemas);
+    }
+
+    fn record_tool_calls_inner(&mut self, tool_calls: &[ToolCall], schemas: &[serde_json::Value]) {
         for tc in tool_calls {
             self.tool_calls_total += 1;
             if Self::validate_tool_call(tc, schemas) {
@@ -79,6 +100,13 @@ impl TokenTracker {
 
     /// Validate a single tool call against the provided schemas.
     fn validate_tool_call(tc: &ToolCall, schemas: &[serde_json::Value]) -> bool {
+        // Tool arguments must be a JSON object. This also makes malformed
+        // argument payloads (retained by Client as strings) invalid instead of
+        // silently disappearing from the validity counts.
+        if !tc.arguments.is_object() {
+            return false;
+        }
+
         // Find the matching tool schema by name
         let Some(schema) = schemas.iter().find(|s| {
             s.get("function")
@@ -109,7 +137,7 @@ impl TokenTracker {
             .unwrap_or_default();
 
         let Some(args) = tc.arguments.as_object() else {
-            return required.is_empty(); // no object args but no required fields
+            return false;
         };
 
         for req in &required {
@@ -175,7 +203,9 @@ impl TokenTracker {
     }
 
     /// Chat completion with structured tool calling and optional conversation history.
-    /// Returns the text content and any structured tool calls.
+    /// Returns the text content and any structured tool calls. Calls are recorded
+    /// automatically; an explicit `record_tool_calls` for the same response is a
+    /// no-op, which keeps existing benchmark callers and agent loops consistent.
     pub fn chat_completion_with_tools(
         &mut self,
         model_name: &str,
@@ -185,6 +215,8 @@ impl TokenTracker {
         model_params: Option<&HashMap<String, serde_json::Value>>,
         use_history: bool,
     ) -> Result<(String, Vec<ToolCall>)> {
+        self.last_auto_recorded_tool_calls = None;
+        let schemas = tools.clone();
         let (text, tool_calls, output_tokens, thinking_tokens) =
             self.inner.chat_completion_with_tools(
                 model_name,
@@ -196,6 +228,8 @@ impl TokenTracker {
             )?;
         self.output_tokens += output_tokens.unwrap_or(0);
         self.thinking_tokens += thinking_tokens.unwrap_or(0);
+        self.record_tool_calls_inner(&tool_calls, &schemas);
+        self.last_auto_recorded_tool_calls = Some(tool_calls.clone());
         Ok((text, tool_calls))
     }
 
@@ -206,6 +240,7 @@ impl TokenTracker {
 
     /// Clear accumulated conversation history.
     pub fn clear_history(&mut self) {
+        self.last_auto_recorded_tool_calls = None;
         self.inner.clear_history();
     }
 
@@ -247,6 +282,7 @@ mod tests {
             tool_calls_total: 0,
             tool_calls_valid: 0,
             tool_calls_invalid: 0,
+            last_auto_recorded_tool_calls: None,
         };
         let (out, thinking) = tracker.snapshot();
         assert_eq!(out, 100);
@@ -263,6 +299,7 @@ mod tests {
             tool_calls_total: 0,
             tool_calls_valid: 0,
             tool_calls_invalid: 0,
+            last_auto_recorded_tool_calls: None,
         };
         assert_eq!(tracker.output_tokens(), 77);
     }
@@ -277,6 +314,7 @@ mod tests {
             tool_calls_total: 0,
             tool_calls_valid: 0,
             tool_calls_invalid: 0,
+            last_auto_recorded_tool_calls: None,
         };
         assert_eq!(tracker.thinking_tokens(), 15);
     }
@@ -291,6 +329,7 @@ mod tests {
             tool_calls_total: 5,
             tool_calls_valid: 4,
             tool_calls_invalid: 1,
+            last_auto_recorded_tool_calls: None,
         };
         let (total, valid, invalid) = tracker.tool_call_snapshot();
         assert_eq!(total, 5);
@@ -387,5 +426,55 @@ mod tests {
             arguments: serde_json::json!({}),
         };
         assert!(!TokenTracker::validate_tool_call(&tc, &schema));
+    }
+
+    #[test]
+    fn validate_tool_call_rejects_malformed_argument_payload() {
+        let tc = ToolCall {
+            id: "call_bad".to_string(),
+            name: "bash".to_string(),
+            arguments: serde_json::Value::String("{".to_string()),
+        };
+        assert!(!TokenTracker::validate_tool_call(&tc, &[]));
+    }
+
+    #[test]
+    fn tool_responses_are_counted_once_and_malformed_calls_are_invalid() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_body(
+                r#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"ok","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}},{"id":"bad","function":{"name":"bash","arguments":"{"}}]}}]}"#,
+            )
+            .expect(1)
+            .create();
+        let client = Client::new(&server.url()).unwrap();
+        let mut tracker = TokenTracker::new(client);
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"]
+                }
+            }
+        })];
+
+        let (_, calls) = tracker
+            .chat_completion_with_tools("m", "", "hi", tools.clone(), None, false)
+            .unwrap();
+        assert_eq!(calls.len(), 2, "malformed calls must not be dropped");
+        // SWE/Terminal do not call record_tool_calls themselves; the automatic
+        // recording above is what makes their runner deltas visible.
+        assert_eq!(tracker.tool_call_snapshot(), (2, 1, 1));
+
+        // Existing benchmark loops record explicitly after the wrapper call.
+        // That must not double-count the automatically recorded response.
+        tracker.record_tool_calls(&calls, &tools);
+        assert_eq!(tracker.tool_call_snapshot(), (2, 1, 1));
+        mock.assert();
     }
 }

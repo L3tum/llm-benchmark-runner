@@ -15,7 +15,7 @@ fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write;
     let mut hex = String::with_capacity(64);
     for byte in digest {
-        write!(hex, "{:02x}", byte).expect("write to String is infallible");
+        write!(hex, "{byte:02x}").expect("write to String is infallible");
     }
     hex
 }

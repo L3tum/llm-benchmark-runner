@@ -46,7 +46,7 @@ fn load_faithdial_dataset() -> Result<Vec<FaithDialItem>> {
     load_faithdial_data(&cache_dir, crate::datasets::FAITHDIAL.url)
 }
 
-/// Load FaithDial from the local cache or download it. A corrupt or truncated
+/// Load `FaithDial` from the local cache or download it. A corrupt or truncated
 /// cache entry (e.g. from an interrupted download) is replaced by a fresh
 /// download instead of failing the run.
 fn load_faithdial_data(cache_dir: &Path, url: &str) -> Result<Vec<FaithDialItem>> {
@@ -59,8 +59,7 @@ fn load_faithdial_data(cache_dir: &Path, url: &str) -> Result<Vec<FaithDialItem>
             .and_then(|content| {
                 serde_json::from_str(&content)
                     .with_context(|| format!("parse cached FaithDial {}", path.display()))
-            })
-        {
+            }) {
             Ok(items) => return Ok(items),
             Err(e) => eprintln!(
                 "  Warning: FaithDial cache corrupt, redownloading ({}: {})",
@@ -74,11 +73,11 @@ fn load_faithdial_data(cache_dir: &Path, url: &str) -> Result<Vec<FaithDialItem>
         .with_context(|| format!("create FaithDial cache dir {}", cache_dir.display()))?;
     println!("  Downloading FaithDial dataset...");
     let bytes = download_with_retry_bytes(url, 3, 60, "llm-benchmark-runner")
-        .with_context(|| format!("download FaithDial from {}", url))?;
+        .with_context(|| format!("download FaithDial from {url}"))?;
 
     // McGill-NLP/FaithDial test.json: list of {utterances:[...], dialog_idx}.
     let doc: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse FaithDial download from {}", url))?;
+        .with_context(|| format!("parse FaithDial download from {url}"))?;
     let mut items = Vec::new();
     if let Some(dialogues) = doc.as_array() {
         for dlg in dialogues {
@@ -113,21 +112,16 @@ fn load_faithdial_data(cache_dir: &Path, url: &str) -> Result<Vec<FaithDialItem>
                     history
                 } else {
                     format!(
-                        "{}
-{}",
-                        history, knowledge
+                        "{history}
+{knowledge}"
                     )
                 };
-                let hallucinated = u
-                    .get("BEGIN")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter().filter_map(|x| x.as_str()).any(|s| {
-                            let l = s.to_lowercase();
-                            l.contains("contradiction") || l.contains("hallucination")
-                        })
+                let hallucinated = u.get("BEGIN").and_then(|v| v.as_array()).is_some_and(|a| {
+                    a.iter().filter_map(|x| x.as_str()).any(|s| {
+                        let l = s.to_lowercase();
+                        l.contains("contradiction") || l.contains("hallucination")
                     })
-                    .unwrap_or(false);
+                });
                 items.push(FaithDialItem {
                     context,
                     response,
@@ -149,7 +143,7 @@ fn load_faithdial_data(cache_dir: &Path, url: &str) -> Result<Vec<FaithDialItem>
 }
 
 impl Benchmark for FaithDialBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "faithdial"
     }
 
@@ -166,12 +160,18 @@ impl Benchmark for FaithDialBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -182,7 +182,10 @@ impl Benchmark for FaithDialBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_faithdial_dataset()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -196,13 +199,16 @@ impl Benchmark for FaithDialBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -214,7 +220,7 @@ impl Benchmark for FaithDialBenchmark {
 
         let system_prompt = "You are a factuality evaluator for dialogues. Given a dialogue with background knowledge and an assistant response, determine if the response hallucinates information not supported by the dialogue. Respond with 'hallucinated' or 'not_hallucinated'.";
 
-        let user_prompt = r#"Dialogue: What's the weather like today?
+        let user_prompt = r"Dialogue: What's the weather like today?
 Response: It's sunny.
 Label: not_hallucinated
 
@@ -250,7 +256,7 @@ Now, evaluate the following:
 
 Dialogue: {context}
 Response: {response}
-Label:"#;
+Label:";
 
         let prompt = user_prompt
             .replace("{context}", &item.context)
@@ -267,7 +273,7 @@ Label:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],
@@ -399,11 +405,7 @@ mod tests {
                 "0" => response_lower.contains("not_hallucinated"),
                 _ => response_lower.contains("not_hallucinated"),
             };
-            assert_eq!(
-                is_correct, expected,
-                "label={}, response={}",
-                label, response
-            );
+            assert_eq!(is_correct, expected, "label={label}, response={response}");
         }
     }
 

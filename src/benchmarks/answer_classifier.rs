@@ -7,13 +7,14 @@ pub struct ExtractionResult {
     pub wrong_class: Option<WrongAnswerClass>,
 }
 
-/// Classifies a wrong answer into the most specific WrongAnswerClass.
+/// Classifies a wrong answer into the most specific `WrongAnswerClass`.
 ///
 /// Classification hierarchy:
-/// 1. If `predicted_answer` is Some and is a valid letter but wrong → WrongAnswerKey
-/// 2. If `predicted_answer` is Some but is an invalid letter → InvalidAnswerKey
-/// 3. If `predicted_answer` is None → apply heuristics: NoAnswer, Looping, Truncated,
-///    Refused, Uncertainty, OffTopic
+/// 1. If `predicted_answer` is Some and is a valid letter but wrong → `WrongAnswerKey`
+/// 2. If `predicted_answer` is Some but is an invalid letter → `InvalidAnswerKey`
+/// 3. If `predicted_answer` is None → apply heuristics: `NoAnswer`, Looping, Truncated,
+///    Refused, Uncertainty, `OffTopic`
+#[must_use]
 pub fn classify_wrong_answer(
     response: &str,
     question: &str,

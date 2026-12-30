@@ -1,3 +1,36 @@
+#![allow(
+    clippy::assigning_clones,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::format_push_string,
+    clippy::missing_errors_doc,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::implicit_hasher,
+    clippy::float_cmp,
+    clippy::match_same_arms,
+    clippy::unnecessary_wraps,
+    clippy::similar_names,
+    clippy::needless_pass_by_value,
+    clippy::missing_panics_doc,
+    clippy::ref_option,
+    clippy::semicolon_if_nothing_returned,
+    clippy::manual_let_else,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::format_collect,
+    clippy::return_self_not_must_use,
+    clippy::map_unwrap_or,
+    clippy::default_trait_access,
+    clippy::comparison_chain,
+    clippy::needless_continue,
+    clippy::unused_self,
+    clippy::struct_excessive_bools,
+    clippy::no_effect_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons
+)]
+
 //! Integration tests for the new benchmarks.
 //!
 //! These tests verify report generation and benchmark structure
@@ -9,7 +42,7 @@ use llm_benchmark_runner::reports::accuracy::build_accuracy_report;
 use llm_benchmark_runner::reports::model::{BenchmarkCategory, BenchmarkResult, BreakdownTable};
 use std::collections::BTreeMap;
 
-/// Test that build_accuracy_report correctly computes per-category breakdown.
+/// Test that `build_accuracy_report` correctly computes per-category breakdown.
 #[test]
 fn build_accuracy_report_per_category() {
     // Simulate per-task results for a translation benchmark
@@ -76,7 +109,7 @@ fn build_accuracy_report_per_category() {
     );
 }
 
-/// Test that build_accuracy_report handles custom count key (passed vs correct).
+/// Test that `build_accuracy_report` handles custom count key (passed vs correct).
 #[test]
 fn build_accuracy_report_with_passed_key() {
     let tasks = [
@@ -225,11 +258,7 @@ fn build_accuracy_report_mixed_categories() {
         llm_benchmark_runner::reports::model::ScoreValue::Integer(i) => i as f64,
         _ => 0.0,
     };
-    assert!(
-        (val - 75.0).abs() < 0.1,
-        "Expected ~75% pass@1, got {}",
-        val
-    );
+    assert!((val - 75.0).abs() < 0.1, "Expected ~75% pass@1, got {val}");
 
     // Check breakdown exists
     assert!(result.breakdowns.contains_key("By Language"));
@@ -416,7 +445,7 @@ fn resume_flow_partial_results() {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
         .collect();
     assert_eq!(completed, vec!["mmlu_pro"]);
 
@@ -426,7 +455,7 @@ fn resume_flow_partial_results() {
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .filter_map(|v| v.as_str().map(std::string::ToString::to_string))
         .collect();
     assert_eq!(failed, vec!["gpqa"]);
 
@@ -446,7 +475,7 @@ fn resume_flow_partial_results() {
     // Verify the runner would skip completed benchmarks:
     // In the real flow, run_model receives `completed_benchmarks` and skips them.
     let completed_set: std::collections::HashSet<&str> =
-        completed.iter().map(|s| s.as_str()).collect();
+        completed.iter().map(std::string::String::as_str).collect();
     let all_benchmarks = ["mmlu_pro", "gpqa", "aime"];
     let remaining: Vec<&str> = all_benchmarks
         .iter()

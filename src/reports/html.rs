@@ -1,10 +1,15 @@
 use super::categories::{get_category_order, slugify_name};
-use super::generator::{HtmlReport, ReportContext, ReportGenerator};
-use super::model::*;
+use super::generator::{ReportContext, ReportGenerator};
+use super::model::{
+    MetricSchema, ReportInput, ReportTable, ReportTableRow, TestReportData,
+    project_aggregate_score_table, project_aggregate_tables, project_model_breakdown_tables,
+};
+use crate::shared::{BenchmarkCategory, BenchmarkResult, Score, ScoreValue, TestName};
 use anyhow::Result;
 use askama::Template;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 mod filters;
 
@@ -56,21 +61,9 @@ pub struct CategoryModelResult {
     pub best: bool,
 }
 
-/// A breakdown table (e.g., "By Subject") for a single benchmark.
-#[derive(Serialize, Clone)]
-pub struct BreakdownTableEntry {
-    pub title: String,
-    /// Per-model rows in this table.
-    pub rows: Vec<BreakdownTableRow>,
-}
-
-/// A single row in a breakdown table for a specific model.
-#[derive(Serialize, Clone)]
-pub struct BreakdownTableRow {
-    pub model: String,
-    /// Per-category values (e.g., "Mathematics: 65.0%").
-    pub categories: Vec<(String, String)>,
-}
+/// Shared model/aggregate table projection used by the HTML templates.
+pub type BreakdownTableEntry = ReportTable;
+pub type BreakdownTableRow = ReportTableRow;
 
 /// A pairwise comparison row for KLD.
 #[derive(Serialize, Clone)]
@@ -105,22 +98,26 @@ pub struct MinebenchResult {
 /// * `results` — The vector of model results to annotate
 /// * `higher_is_better` — If false, the *minimum* score is best (e.g., KLD)
 fn mark_best(results: &mut [CategoryModelResult], higher_is_better: bool) {
+    let numeric_scores = results
+        .iter()
+        .map(|result| result.primary_score_raw)
+        .filter(|score| score.is_finite());
     let best_score = if higher_is_better {
-        results
-            .iter()
-            .map(|r| r.primary_score_raw)
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        numeric_scores.max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     } else {
+        // Recreate the iterator because the higher-is-better arm consumed it.
         results
             .iter()
-            .map(|r| r.primary_score_raw)
+            .map(|result| result.primary_score_raw)
+            .filter(|score| score.is_finite())
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     };
     let Some(best_score) = best_score else {
         return;
     };
-    for r in results {
-        r.best = (r.primary_score_raw - best_score).abs() < 1e-9;
+    for result in results {
+        result.best = result.primary_score_raw.is_finite()
+            && (result.primary_score_raw - best_score).abs() < 1e-9;
     }
 }
 
@@ -131,6 +128,15 @@ impl ReportGenerator for HtmlReportGenerator {
 
     fn generate(&self, ctx: &ReportContext<'_>) -> Result<Self::Output> {
         let input = ctx.input;
+
+        // Validate every benchmark before projecting any template data. This
+        // rejects ambiguous primary metrics instead of selecting by map order.
+        for test_data in input.tests.values() {
+            MetricSchema::for_model_results(&test_data.model_results)?;
+            if let Some(aggregate) = &test_data.aggregate {
+                MetricSchema::from_score_maps([("aggregate", &aggregate.scores)])?;
+            }
+        }
 
         // Build category data for template
         let categories = get_category_order();
@@ -176,62 +182,45 @@ fn entry_type_for(name: &str) -> BenchmarkEntryType {
     match name {
         crate::benchmarks::BENCHMARK_KLD => BenchmarkEntryType::KldPairwise,
         "minebench" => BenchmarkEntryType::Minebench,
-        "swe_bench" | "swebench_verified" | "swebench_pro" | "swebench_multilingual" => {
-            BenchmarkEntryType::SweBench
-        }
+        "swe_bench"
+        | "swebench"
+        | "swebench_verified"
+        | "swebench_pro"
+        | "swebench_multilingual" => BenchmarkEntryType::SweBench,
         _ => BenchmarkEntryType::Standard,
     }
 }
 
-/// Build per-model results from a TestReportData for standard benchmarks.
+/// Build per-model results from a `TestReportData` for standard benchmarks.
 fn build_standard_model_results(td: &TestReportData) -> Vec<CategoryModelResult> {
+    let schema = MetricSchema::for_model_results(&td.model_results)
+        .expect("HTML generator validates metric schemas before projection");
+    let higher_is_better = schema.primary_higher_is_better().unwrap_or(true);
     let mut results: Vec<CategoryModelResult> = td
         .model_results
         .iter()
-        .map(|(model, br)| {
-            let (primary_score, primary_raw, _) = br
-                .scores
-                .iter()
-                .find(|(_, s)| s.primary)
-                .map(|(_, s)| {
-                    let raw = match &s.value {
-                        ScoreValue::Float(f) => *f,
-                        ScoreValue::Integer(i) => *i as f64,
-                        _ => 0.0,
+        .map(|(model, result)| {
+            let (primary_score, primary_raw) = schema.primary_score(&result.scores).map_or_else(
+                || ("–".to_string(), f64::NAN),
+                |(_, score)| {
+                    let raw = match &score.value {
+                        ScoreValue::Float(value) => *value,
+                        ScoreValue::Integer(value) => *value as f64,
+                        ScoreValue::Bool(value) => f64::from(i32::from(*value)),
+                        ScoreValue::Text(_) | ScoreValue::Missing => f64::NAN,
                     };
-                    (s.display_value(), raw, s.higher_is_better.unwrap_or(true))
-                })
-                .unwrap_or_else(|| ("–".to_string(), 0.0, true));
+                    (score.display_value(), raw)
+                },
+            );
 
-            let output_tokens = br
+            let output_tokens = result
                 .scores
                 .get("output_tokens")
-                .map(|s| s.display_value())
-                .unwrap_or_else(|| "–".into());
-            let thinking_tokens = br
+                .map_or_else(|| "–".into(), Score::display_value);
+            let thinking_tokens = result
                 .scores
                 .get("thinking_tokens")
-                .map(|s| s.display_value())
-                .unwrap_or_else(|| "–".into());
-
-            // Extract per-category breakdown rows from breakdowns
-            let mut breakdown_rows = Vec::new();
-            for table in br.breakdowns.values() {
-                for (cat, metrics) in &table.rows {
-                    let primary = metrics
-                        .iter()
-                        .find(|(_, s)| s.primary)
-                        .map(|(_, s)| s.display_value());
-                    let val = primary.unwrap_or_else(|| {
-                        metrics
-                            .values()
-                            .map(|s| s.display_value())
-                            .next()
-                            .unwrap_or("–".into())
-                    });
-                    breakdown_rows.push((cat.clone(), val));
-                }
-            }
+                .map_or_else(|| "–".into(), Score::display_value);
 
             CategoryModelResult {
                 model: model.clone(),
@@ -239,74 +228,29 @@ fn build_standard_model_results(td: &TestReportData) -> Vec<CategoryModelResult>
                 primary_score_raw: primary_raw,
                 output_tokens,
                 thinking_tokens,
-                breakdown_rows,
+                // Kept for compatibility with older internal callers. The
+                // templates now render the complete projected tables instead.
+                breakdown_rows: vec![],
                 best: false,
             }
         })
         .collect();
 
-    // Mark best
-    let higher = td
-        .model_results
-        .values()
-        .next()
-        .and_then(|br| {
-            br.scores
-                .iter()
-                .find(|(_, s)| s.primary)
-                .map(|(_, s)| s.higher_is_better.unwrap_or(true))
-        })
-        .unwrap_or(true);
-    mark_best(&mut results, higher);
+    mark_best(&mut results, higher_is_better);
     results
 }
 
-/// Build breakdown table entries from a TestReportData.
+/// Build model breakdown and aggregate table entries directly from report data.
 fn build_breakdown_tables(td: &TestReportData) -> Vec<BreakdownTableEntry> {
-    let mut tables = Vec::new();
-
-    // Collect unique breakdown keys across all models
-    let mut all_keys: HashMap<String, String> = HashMap::new(); // key → title
-    for br in td.model_results.values() {
-        for (bk, table) in &br.breakdowns {
-            all_keys
-                .entry(bk.clone())
-                .or_insert_with(|| table.title.clone());
+    let mut tables = project_model_breakdown_tables(&td.model_results);
+    if let Some(aggregate) = &td.aggregate {
+        if let Some(table) =
+            project_aggregate_score_table(aggregate).expect("aggregate schema was validated")
+        {
+            tables.push(table);
         }
+        tables.extend(project_aggregate_tables(aggregate));
     }
-
-    for (bk, title) in &all_keys {
-        let mut table_entry = BreakdownTableEntry {
-            title: title.clone(),
-            rows: Vec::new(),
-        };
-
-        for (model, br) in &td.model_results {
-            if let Some(table) = br.breakdowns.get(bk) {
-                let categories: Vec<(String, String)> = table
-                    .rows
-                    .iter()
-                    .map(|(cat, metrics)| {
-                        let val = metrics
-                            .values()
-                            .map(|s| s.display_value())
-                            .next()
-                            .unwrap_or("–".into());
-                        (cat.clone(), val)
-                    })
-                    .collect();
-                table_entry.rows.push(BreakdownTableRow {
-                    model: model.clone(),
-                    categories,
-                });
-            }
-        }
-
-        if !table_entry.rows.is_empty() {
-            tables.push(table_entry);
-        }
-    }
-
     tables
 }
 
@@ -314,32 +258,30 @@ fn build_breakdown_tables(td: &TestReportData) -> Vec<BreakdownTableEntry> {
 fn build_kld_entries(kld_td: Option<&TestReportData>) -> Vec<CategoryBenchmarkEntry> {
     let mut entries = Vec::new();
 
-    // KLD pairwise
-    if let Some(td) = kld_td
-        && let Some(agg) = &td.aggregate
-        && let Some(table) = agg.breakdowns.get("pairwise_kld")
-    {
-        let mut pairwise_rows = Vec::new();
-        for (row, metrics) in &table.rows {
-            if let Some(kld_score) = metrics.get("avg_kld") {
-                pairwise_rows.push(CategoryPairwiseRow {
-                    pair_name: row.clone(),
-                    avg_kld: match &kld_score.value {
-                        ScoreValue::Float(f) => *f,
-                        _ => 0.0,
-                    },
-                    avg_kld_str: kld_score.display_value(),
-                });
-            }
-        }
-        if !pairwise_rows.is_empty() {
+    // Render aggregate tables directly, including every row and metric.
+    if let Some(td) = kld_td {
+        let breakdowns = td
+            .aggregate
+            .as_ref()
+            .map(|aggregate| {
+                let mut tables = Vec::new();
+                if let Some(table) = project_aggregate_score_table(aggregate)
+                    .expect("aggregate schema was validated")
+                {
+                    tables.push(table);
+                }
+                tables.extend(project_aggregate_tables(aggregate));
+                tables
+            })
+            .unwrap_or_default();
+        if !breakdowns.is_empty() {
             entries.push(CategoryBenchmarkEntry {
                 name: "kld_pairwise".to_string(),
                 display_name: "KLD Pairwise Comparison".to_string(),
                 entry_type: BenchmarkEntryType::KldPairwise,
                 model_results: vec![],
-                breakdowns: vec![],
-                pairwise_rows,
+                breakdowns,
+                pairwise_rows: vec![],
             });
         }
     }
@@ -362,13 +304,11 @@ fn build_kld_entries(kld_td: Option<&TestReportData>) -> Vec<CategoryBenchmarkEn
                         output_tokens: br
                             .scores
                             .get("output_tokens")
-                            .map(|s| s.display_value())
-                            .unwrap_or_else(|| "–".into()),
+                            .map_or_else(|| "–".into(), super::super::shared::Score::display_value),
                         thinking_tokens: br
                             .scores
                             .get("thinking_tokens")
-                            .map(|s| s.display_value())
-                            .unwrap_or_else(|| "–".into()),
+                            .map_or_else(|| "–".into(), super::super::shared::Score::display_value),
                         breakdown_rows: vec![],
                         best: false,
                     }
@@ -438,13 +378,11 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                         let output_tokens = br
                             .scores
                             .get("output_tokens")
-                            .map(|s| s.display_value())
-                            .unwrap_or_else(|| "–".into());
+                            .map_or_else(|| "–".into(), super::super::shared::Score::display_value);
                         let thinking_tokens = br
                             .scores
                             .get("thinking_tokens")
-                            .map(|s| s.display_value())
-                            .unwrap_or_else(|| "–".into());
+                            .map_or_else(|| "–".into(), super::super::shared::Score::display_value);
                         CategoryModelResult {
                             model: m.clone(),
                             primary_score: "–".to_string(),
@@ -461,7 +399,7 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                     display_name: display_name.clone(),
                     entry_type: etype,
                     model_results,
-                    breakdowns: vec![],
+                    breakdowns: build_breakdown_tables(td),
                     pairwise_rows: vec![],
                 });
             }
@@ -473,7 +411,7 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
                         display_name: display_name.clone(),
                         entry_type: etype,
                         model_results,
-                        breakdowns: vec![],
+                        breakdowns: build_breakdown_tables(td),
                         pairwise_rows: vec![],
                     });
                 }
@@ -495,7 +433,7 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
         .unwrap_or(0);
 
     CategoryData {
-        name: cat.display().to_string(),
+        name: cat.display().clone(),
         name_slug: slugify_name(cat.display()),
         has_results,
         benchmarks,
@@ -505,92 +443,595 @@ fn build_category_data_for_cat(cat: &BenchmarkCategory, input: &ReportInput) -> 
 
 // ─── Minebench-specific helper (kept for template compat) ───────────────────
 
-/// Cache of parsed Minebench building data, keyed by file path (P4.5c).
-/// Avoids re-reading and re-parsing the same file across multiple report renders.
+/// Parsed content is cached with the exact source text. The content check is
+/// intentional: mtime/size alone can miss rapid same-length rewrites.
+struct MinebenchCacheEntry {
+    content: String,
+    name: String,
+    buildings: Vec<Building>,
+}
+
 static MINEBENCH_BUILDING_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, Vec<Building>>>,
+    std::sync::Mutex<HashMap<PathBuf, MinebenchCacheEntry>>,
 > = std::sync::OnceLock::new();
 
-fn minebench_cache() -> &'static std::sync::Mutex<HashMap<String, Vec<Building>>> {
+fn minebench_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, MinebenchCacheEntry>> {
     MINEBENCH_BUILDING_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// Parse minebench building data from a JSON file, using a per-path cache.
-fn parse_minebench_buildings(output_file: &str) -> Vec<Building> {
-    // Check cache first
-    if let Ok(guard) = minebench_cache().lock()
-        && let Some(cached) = guard.get(output_file)
+#[cfg(test)]
+pub(crate) fn clear_minebench_building_cache() {
+    minebench_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn missing_minebench_building() -> Building {
+    Building {
+        name: "missing".to_string(),
+        valid_json: false,
+        json_content: String::new(),
+    }
+}
+
+fn invalid_minebench_building(name: &str, content: String) -> Building {
+    Building {
+        name: name.to_string(),
+        valid_json: false,
+        json_content: content,
+    }
+}
+
+fn minebench_name_from_path(output_file: &str, fallback: Option<&str>) -> String {
+    if let Some(name) = fallback
+        && !name.is_empty()
+        && name != "unknown"
     {
-        return cached.clone();
+        return name.to_string();
+    }
+    if let Some(stem) = Path::new(output_file)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        && let Some((_, building)) = stem.rsplit_once("-minebench-")
+        && !building.is_empty()
+    {
+        return building.to_string();
+    }
+    "building".to_string()
+}
+
+fn minebench_inline_json(value: &serde_json::Value) -> Option<&str> {
+    value
+        .get("json_output")
+        .or_else(|| value.get("raw_response"))
+        .and_then(|output| output.as_str())
+        .filter(|output| !output.is_empty())
+}
+
+fn minebench_building_from_value(name: &str, value: &serde_json::Value) -> Building {
+    let name = if name.trim().is_empty() {
+        "unknown"
+    } else {
+        name
+    };
+    // post_execute entries may contain output_file/json_output alongside the
+    // building fields. Older wrappers may instead contain only json_output.
+    let has_building_fields = ["version", "boxes", "lines", "blocks"]
+        .iter()
+        .any(|field| value.get(field).is_some_and(|value| !value.is_null()));
+    let nested = if has_building_fields {
+        None
+    } else {
+        minebench_inline_json(value)
+            .and_then(|output| serde_json::from_str::<serde_json::Value>(output).ok())
+    };
+    let building_value = nested.as_ref().unwrap_or(value);
+    let valid_json =
+        crate::benchmarks::minebench::validate_minebench_building_value(building_value).is_ok();
+    Building {
+        name: name.to_string(),
+        valid_json,
+        json_content: building_value.to_string(),
+    }
+}
+
+fn minebench_buildings_from_value(
+    name: &str,
+    value: &serde_json::Value,
+    depth: usize,
+    model_name: Option<&str>,
+) -> Vec<Building> {
+    if depth > 1024 {
+        return vec![invalid_minebench_building(name, value.to_string())];
+    }
+    let has_building_fields = ["version", "boxes", "lines", "blocks"]
+        .iter()
+        .any(|field| value.get(field).is_some_and(|value| !value.is_null()));
+    if !has_building_fields
+        && minebench_inline_json(value).is_none()
+        && let Some(reference) = value
+            .get("output_file")
+            .and_then(|path| path.as_str())
+            .filter(|path| !path.is_empty())
+    {
+        let mut parsed =
+            parse_minebench_buildings_with_name_at(reference, Some(name), depth + 1, model_name);
+        if parsed.len() == 1
+            && !parsed[0].valid_json
+            && matches!(parsed[0].name.as_str(), "missing" | "invalid" | "building")
+        {
+            parsed[0].name = name.to_string();
+        }
+        return parsed;
+    }
+    vec![minebench_building_from_value(name, value)]
+}
+
+fn minebench_buildings_from_map(
+    buildings: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+    model_name: Option<&str>,
+) -> Vec<Building> {
+    buildings
+        .iter()
+        .flat_map(|(name, value)| minebench_buildings_from_value(name, value, depth, model_name))
+        .collect()
+}
+
+/// Accept both the canonical one-building artifact written by Minebench and
+/// the legacy models.*.buildings aggregate used by the mock/report format.
+fn parse_minebench_root(
+    root: &serde_json::Value,
+    fallback_name: &str,
+    depth: usize,
+    model_name: Option<&str>,
+) -> Vec<Building> {
+    let has_model_container =
+        root.get("models").is_some() || root.get("minebench_outputs").is_some();
+    if let Some(models) = root.get("models").and_then(|models| models.as_object()) {
+        let mut result = Vec::new();
+        for (model_key, model) in models {
+            if model_name.is_some_and(|name| name != model_key) {
+                continue;
+            }
+            if let Some(buildings) = model
+                .get("buildings")
+                .and_then(|buildings| buildings.as_object())
+            {
+                result.extend(minebench_buildings_from_map(buildings, depth, model_name));
+            }
+        }
+        if !result.is_empty() {
+            return result;
+        }
     }
 
-    let result = if std::path::Path::new(output_file).exists() {
-        let raw = std::fs::read_to_string(output_file).unwrap_or_default();
-        if let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) {
-            root.get("models")
-                .and_then(|m| m.as_object())
-                .unwrap_or(&serde_json::Map::new())
-                .values()
-                .filter_map(|model_data| model_data["buildings"].as_object())
-                .flat_map(|buildings| {
-                    buildings.iter().map(|(name, building_data)| Building {
-                        name: name.clone(),
-                        valid_json: building_data["version"].is_string()
-                            && building_data["blocks"].is_array(),
-                        json_content: building_data.to_string(),
-                    })
-                })
-                .collect()
-        } else {
-            vec![Building {
-                name: "invalid".to_string(),
-                valid_json: false,
-                json_content: String::new(),
-            }]
+    if !has_model_container
+        && let Some(buildings) = root
+            .get("buildings")
+            .and_then(|buildings| buildings.as_object())
+    {
+        let result = minebench_buildings_from_map(buildings, depth, model_name);
+        if !result.is_empty() {
+            return result;
         }
-    } else {
-        vec![Building {
-            name: "missing".to_string(),
-            valid_json: false,
-            json_content: String::new(),
-        }]
+    }
+
+    if let Some(outputs) = root
+        .get("minebench_outputs")
+        .and_then(|outputs| outputs.as_object())
+    {
+        let mut result = Vec::new();
+        for (model_key, model_output) in outputs {
+            if model_name.is_some_and(|name| name != model_key) {
+                continue;
+            }
+            if let Some(buildings) = model_output.as_object() {
+                result.extend(minebench_buildings_from_map(buildings, depth, model_name));
+            }
+        }
+        if !result.is_empty() {
+            return result;
+        }
+    }
+
+    if has_model_container && model_name.is_some() {
+        return vec![invalid_minebench_building(
+            fallback_name,
+            format!("missing model {}", model_name.unwrap_or_default()),
+        )];
+    }
+
+    if let Some(array) = root.as_array() {
+        return array
+            .iter()
+            .enumerate()
+            .flat_map(|(index, value)| {
+                let name = value
+                    .get("name")
+                    .or_else(|| value.get("building"))
+                    .and_then(|name| name.as_str())
+                    .filter(|name| !name.trim().is_empty())
+                    .map_or_else(|| format!("building-{index}"), ToOwned::to_owned);
+                minebench_buildings_from_value(&name, value, depth, model_name)
+            })
+            .collect();
+    }
+
+    // A direct artifact is one building object, not a models/buildings map.
+    if root.is_object() {
+        let has_building_fields = ["version", "boxes", "lines", "blocks"]
+            .iter()
+            .any(|field| root.get(field).is_some_and(|value| !value.is_null()));
+        if !has_building_fields
+            && let Some(nested) = root.get("building").filter(|value| value.is_object())
+        {
+            return minebench_buildings_from_value(fallback_name, nested, depth, model_name);
+        }
+        return minebench_buildings_from_value(fallback_name, root, depth, model_name);
+    }
+
+    vec![invalid_minebench_building("invalid", root.to_string())]
+}
+
+#[cfg(test)]
+fn parse_minebench_buildings_with_name(
+    output_file: &str,
+    fallback_name: Option<&str>,
+) -> Vec<Building> {
+    parse_minebench_buildings_with_name_at(output_file, fallback_name, 0, None)
+}
+
+fn parse_minebench_buildings_for_model(
+    output_file: &str,
+    fallback_name: Option<&str>,
+    model_name: &str,
+) -> Vec<Building> {
+    parse_minebench_buildings_with_name_at(output_file, fallback_name, 0, Some(model_name))
+}
+
+fn minebench_has_path_only_reference(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            let has_building_fields = ["version", "boxes", "lines", "blocks"]
+                .iter()
+                .any(|field| object.get(*field).is_some_and(|value| !value.is_null()));
+            if !has_building_fields
+                && minebench_inline_json(value).is_none()
+                && object
+                    .get("output_file")
+                    .and_then(|path| path.as_str())
+                    .is_some_and(|path| !path.is_empty())
+            {
+                return true;
+            }
+            object.values().any(minebench_has_path_only_reference)
+        }
+        serde_json::Value::Array(array) => array.iter().any(minebench_has_path_only_reference),
+        _ => false,
+    }
+}
+
+fn rebase_minebench_output_files(value: &mut serde_json::Value, base: &Path) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(reference) = object
+                .get("output_file")
+                .and_then(|value| value.as_str())
+                .filter(|path| !path.is_empty())
+                .map(ToOwned::to_owned)
+            {
+                let reference_path = Path::new(&reference);
+                if !reference_path.is_absolute() {
+                    let normal = base.join(reference_path);
+                    let rebased = if normal.exists() {
+                        normal
+                    } else if reference_path.starts_with(base) && reference_path.exists() {
+                        reference_path.to_path_buf()
+                    } else if let Some(directory_name) = base.file_name()
+                        && reference_path.starts_with(Path::new(directory_name))
+                    {
+                        let legacy = base
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(reference_path);
+                        if legacy.exists() { legacy } else { normal }
+                    } else {
+                        normal
+                    };
+                    object.insert(
+                        "output_file".to_string(),
+                        serde_json::Value::String(rebased.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+            for child in object.values_mut() {
+                rebase_minebench_output_files(child, base);
+            }
+        }
+        serde_json::Value::Array(array) => {
+            for child in array {
+                rebase_minebench_output_files(child, base);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_minebench_buildings_with_name_at(
+    output_file: &str,
+    fallback_name: Option<&str>,
+    depth: usize,
+    model_name: Option<&str>,
+) -> Vec<Building> {
+    if depth > 1024 {
+        return vec![invalid_minebench_building("invalid", String::new())];
+    }
+    let Some(_visit) = crate::benchmarks::minebench::MinebenchFileVisitGuard::new(output_file)
+    else {
+        return vec![invalid_minebench_building("invalid", String::new())];
+    };
+    let path = PathBuf::from(output_file);
+    let fallback_name = minebench_name_from_path(output_file, fallback_name);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            minebench_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&path);
+            return vec![Building {
+                name: fallback_name,
+                valid_json: false,
+                json_content: format!("missing artifact: {output_file}"),
+            }];
+        }
+        Err(error) => {
+            return vec![Building {
+                name: fallback_name,
+                valid_json: false,
+                json_content: format!("unable to read {output_file}: {error}"),
+            }];
+        }
     };
 
-    // Store in cache
-    if let Ok(mut guard) = minebench_cache().lock() {
-        guard.insert(output_file.to_string(), result.clone());
+    let cacheable = serde_json::from_str::<serde_json::Value>(&raw).map_or(true, |root| {
+        !minebench_has_path_only_reference(&root)
+            && !(model_name.is_some()
+                && (root.get("models").is_some() || root.get("minebench_outputs").is_some()))
+    });
+    if cacheable {
+        let cache = minebench_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.get(&path)
+            && cached.content == raw
+            && cached.name == fallback_name
+        {
+            return cached.buildings.clone();
+        }
     }
 
+    let mut result = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(mut root) => {
+            let base = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            rebase_minebench_output_files(&mut root, base);
+            parse_minebench_root(&root, &fallback_name, depth, model_name)
+        }
+        Err(_) => vec![invalid_minebench_building("invalid", raw.clone())],
+    };
+    // A parseable but empty/wrong-shaped document is still an invalid build;
+    // never report a successful empty viewer data set.
+    if result.is_empty() {
+        result.push(invalid_minebench_building(&fallback_name, raw.clone()));
+    }
+
+    if cacheable {
+        minebench_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                path,
+                MinebenchCacheEntry {
+                    content: raw,
+                    name: fallback_name,
+                    buildings: result.clone(),
+                },
+            );
+    }
     result
+}
+
+/// Parse minebench building data from a JSON file, using a content-validated
+/// per-path cache.
+#[cfg(test)]
+fn parse_minebench_buildings(output_file: &str) -> Vec<Building> {
+    parse_minebench_buildings_with_name(output_file, None)
+}
+
+fn parse_minebench_inline(
+    content: &str,
+    fallback_name: &str,
+    model_name: Option<&str>,
+) -> Vec<Building> {
+    let mut result = match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(root) => parse_minebench_root(&root, fallback_name, 0, model_name),
+        Err(_) => vec![invalid_minebench_building("invalid", content.to_string())],
+    };
+    if result.is_empty() {
+        result.push(invalid_minebench_building(
+            fallback_name,
+            content.to_string(),
+        ));
+    }
+    result
+}
+
+fn extend_minebench_buildings(target: &mut Vec<Building>, new_buildings: Vec<Building>) {
+    for mut building in new_buildings {
+        if target.iter().any(|existing| {
+            existing.name == building.name && existing.json_content == building.json_content
+        }) {
+            continue;
+        }
+        if target.iter().any(|existing| existing.name == building.name) {
+            let base = building.name.clone();
+            let mut suffix = 2;
+            while target
+                .iter()
+                .any(|existing| existing.name == format!("{base}-{suffix}"))
+            {
+                suffix += 1;
+            }
+            building.name = format!("{base}-{suffix}");
+        }
+        target.push(building);
+    }
 }
 
 fn to_minebench_result(model: String, br: &BenchmarkResult) -> MinebenchResult {
     let output_tokens = br
         .scores
         .get("output_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
+        .map_or_else(|| "–".into(), super::super::shared::Score::display_value);
     let thinking_tokens = br
         .scores
         .get("thinking_tokens")
-        .map(|s| s.display_value())
-        .unwrap_or_else(|| "–".into());
-    let output_file = br
-        .artifacts
-        .iter()
-        .find(|a| a.label == "Output")
-        .map(|a| a.path.clone())
-        .unwrap_or_default();
+        .map_or_else(|| "–".into(), super::super::shared::Score::display_value);
 
-    let buildings = if output_file.is_empty() {
-        vec![Building {
-            name: "missing".to_string(),
-            valid_json: false,
-            json_content: String::new(),
-        }]
-    } else {
-        parse_minebench_buildings(&output_file)
-    };
+    let task_outputs = crate::benchmarks::minebench::minebench_task_outputs_for_model(
+        &br.raw,
+        &br.artifacts,
+        &model,
+    );
+    let mut output_names: HashMap<String, String> = task_outputs
+        .iter()
+        .filter(|output| {
+            !output.output_file.is_empty()
+                && !output.building.is_empty()
+                && output.building != "unknown"
+        })
+        .map(|output| (output.output_file.clone(), output.building.clone()))
+        .collect();
+    let path_counts: HashMap<String, usize> = task_outputs
+        .iter()
+        .filter(|output| !output.output_file.is_empty())
+        .fold(HashMap::new(), |mut counts, output| {
+            *counts.entry(output.output_file.clone()).or_insert(0) += 1;
+            counts
+        });
+    let aggregate_sources: std::collections::HashSet<String> = task_outputs
+        .iter()
+        .map(|output| output.source_file.clone())
+        .filter(|path| !path.is_empty())
+        .collect();
+
+    let mut buildings = Vec::new();
+    let mut covered_inline_names = std::collections::HashSet::new();
+    for output in &task_outputs {
+        let content = crate::benchmarks::minebench::minebench_output_content(output);
+        let shared_path = !output.output_file.is_empty()
+            && path_counts.get(&output.output_file).copied().unwrap_or(0) > 1;
+        let inline_only = output.output_file.is_empty() && output.source_file.is_empty();
+        if !content.is_empty() && (shared_path || inline_only) {
+            let fallback = if output.building.is_empty() || output.building == "unknown" {
+                let path = if output.output_file.is_empty() {
+                    &output.source_file
+                } else {
+                    &output.output_file
+                };
+                minebench_name_from_path(path, None)
+            } else {
+                output.building.clone()
+            };
+            let parsed = parse_minebench_inline(&content, &fallback, Some(&model));
+            covered_inline_names.extend(parsed.iter().map(|building| building.name.clone()));
+            extend_minebench_buildings(&mut buildings, parsed);
+        }
+    }
+
+    for output in &task_outputs {
+        if output.missing {
+            let name = if output.building.is_empty() || output.building == "unknown" {
+                minebench_name_from_path(&output.source_file, None)
+            } else {
+                output.building.clone()
+            };
+            covered_inline_names.insert(name.clone());
+            extend_minebench_buildings(
+                &mut buildings,
+                vec![Building {
+                    name,
+                    valid_json: false,
+                    json_content: format!("missing aggregate entry in {}", output.source_file),
+                }],
+            );
+        }
+    }
+
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for artifact in br.artifacts.iter().filter(|artifact| {
+        (artifact.label == "Output" || artifact.label.starts_with("Output:"))
+            && !task_outputs.is_empty()
+    }) {
+        if !artifact.path.is_empty()
+            && !aggregate_sources.contains(&artifact.path)
+            && seen.insert(artifact.path.clone())
+        {
+            paths.push(artifact.path.clone());
+        }
+    }
+    // Raw metadata is a fallback for old saved results whose typed artifact
+    // list was empty. Expanded aggregates use direct siblings when available,
+    // or their source aggregate when no direct file has been materialized.
+    for output in &task_outputs {
+        if output.missing {
+            continue;
+        }
+        let path = if !output.output_file.is_empty() {
+            Some(output.output_file.clone())
+        } else if !output.source_file.is_empty() {
+            let direct = crate::benchmarks::minebench::minebench_direct_path_from_source(
+                &output.source_file,
+                &output.building,
+                output.task_index,
+            );
+            if Path::new(&direct).exists() {
+                output_names.insert(direct.clone(), output.building.clone());
+                Some(direct)
+            } else {
+                Some(output.source_file.clone())
+            }
+        } else {
+            None
+        };
+        if let Some(path) = path
+            && seen.insert(path.clone())
+        {
+            paths.push(path);
+        }
+    }
+
+    for path in paths {
+        let parsed = parse_minebench_buildings_for_model(
+            &path,
+            output_names.get(&path).map(String::as_str),
+            &model,
+        );
+        let filtered = parsed
+            .into_iter()
+            .filter(|building| !covered_inline_names.contains(&building.name))
+            .collect();
+        extend_minebench_buildings(&mut buildings, filtered);
+    }
+    if buildings.is_empty() {
+        buildings.push(missing_minebench_building());
+    }
 
     MinebenchResult {
         model,
@@ -638,12 +1079,369 @@ struct ReportTemplate<'a> {
     atlas_data_uri: &'a str,
 }
 
-impl HtmlReport for HtmlReportGenerator {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::{Artifact, ScoreUnit};
     use std::collections::BTreeMap;
+
+    fn minebench_test_building(block_type: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": "1.0",
+            "boxes": [],
+            "lines": [],
+            "blocks": [{"x": 0, "y": 0, "z": 0, "type": block_type}],
+        })
+    }
+
+    #[test]
+    fn minebench_parser_accepts_direct_building_artifact() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("model-minebench-castle.json");
+        std::fs::write(&path, minebench_test_building("stone").to_string()).unwrap();
+
+        let buildings = parse_minebench_buildings(path.to_str().unwrap());
+        assert_eq!(buildings.len(), 1);
+        assert_eq!(buildings[0].name, "castle");
+        assert!(buildings[0].valid_json);
+        assert!(buildings[0].json_content.contains("stone"));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_aggregate_cache_refreshes_referenced_files() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let castle = temp.path().join("castle.json");
+        let aggregate = temp.path().join("aggregate.json");
+        std::fs::write(&castle, minebench_test_building("stone").to_string()).unwrap();
+        std::fs::write(
+            &aggregate,
+            serde_json::json!({"models": {"model-A": {"buildings": {
+                "castle": {"output_file": "castle.json"}
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let first = parse_minebench_buildings(aggregate.to_str().unwrap());
+        assert!(first[0].json_content.contains("stone"));
+        std::fs::write(&castle, minebench_test_building("glass").to_string()).unwrap();
+        let second = parse_minebench_buildings(aggregate.to_str().unwrap());
+        assert_eq!(second.len(), 1);
+        assert!(second[0].json_content.contains("glass"));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_parser_accepts_legacy_models_buildings_shape() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("aggregate.json");
+        let root = serde_json::json!({
+            "models": {"model-A": {"buildings": {
+                "castle": minebench_test_building("stone"),
+                "dragon": minebench_test_building("glass"),
+            }}}
+        });
+        std::fs::write(&path, root.to_string()).unwrap();
+
+        let buildings = parse_minebench_buildings(path.to_str().unwrap());
+        assert_eq!(buildings.len(), 2);
+        assert!(buildings.iter().all(|building| building.valid_json));
+        assert!(buildings.iter().any(|building| building.name == "castle"));
+        assert!(buildings.iter().any(|building| building.name == "dragon"));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_parser_reads_path_only_aggregate_entries() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let castle = temp.path().join("model-A-minebench-castle.json");
+        let dragon = temp.path().join("model-A-minebench-dragon.json");
+        std::fs::write(&castle, minebench_test_building("stone").to_string()).unwrap();
+        std::fs::write(&dragon, minebench_test_building("glass").to_string()).unwrap();
+        let aggregate = temp.path().join("aggregate.json");
+        let root = serde_json::json!({"models": {"model-A": {"buildings": {
+            "castle": {"output_file": castle},
+            "dragon": {"output_file": dragon},
+        }}}});
+        std::fs::write(&aggregate, root.to_string()).unwrap();
+
+        let buildings = parse_minebench_buildings(aggregate.to_str().unwrap());
+        assert_eq!(buildings.len(), 2);
+        assert!(buildings.iter().all(|building| building.valid_json));
+        assert!(buildings.iter().any(|building| building.name == "castle"));
+        assert!(buildings.iter().any(|building| building.name == "dragon"));
+
+        let relative_aggregate = temp.path().join("relative-aggregate.json");
+        std::fs::write(
+            &relative_aggregate,
+            serde_json::json!({"models": {"model-A": {"buildings": {
+                "castle": {"output_file": "model-A-minebench-castle.json"},
+                "dragon": {"output_file": "model-A-minebench-dragon.json"}
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let buildings = parse_minebench_buildings(relative_aggregate.to_str().unwrap());
+        assert_eq!(buildings.len(), 2);
+        assert!(buildings.iter().all(|building| building.valid_json));
+
+        let legacy_dir = temp.path().join("benchmark_results");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_castle = legacy_dir.join("model-A-minebench-castle.json");
+        std::fs::write(&legacy_castle, minebench_test_building("stone").to_string()).unwrap();
+        let legacy_aggregate = legacy_dir.join("legacy.json");
+        std::fs::write(
+            &legacy_aggregate,
+            serde_json::json!({"models": {"model-A": {"buildings": {
+                "castle": {"output_file": "benchmark_results/model-A-minebench-castle.json"}
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let buildings = parse_minebench_buildings(legacy_aggregate.to_str().unwrap());
+        assert_eq!(buildings.len(), 1);
+        assert!(buildings[0].valid_json);
+        assert_eq!(buildings[0].name, "castle");
+        assert!(buildings[0].json_content.contains("stone"));
+
+        let nested_normal = legacy_dir
+            .join("benchmark_results")
+            .join("model-A-minebench-castle.json");
+        std::fs::create_dir_all(nested_normal.parent().unwrap()).unwrap();
+        std::fs::write(nested_normal, minebench_test_building("glass").to_string()).unwrap();
+        let buildings = parse_minebench_buildings(legacy_aggregate.to_str().unwrap());
+        assert_eq!(buildings.len(), 1);
+        assert!(buildings[0].json_content.contains("glass"));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_result_preserves_shared_inline_output_paths() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared.json");
+        std::fs::write(&shared, minebench_test_building("stone").to_string()).unwrap();
+        let shared = shared.to_string_lossy().into_owned();
+        let raw = serde_json::json!({"per_task": [
+            {"passed": true, "categories": ["castle"], "output_file": shared,
+             "json_output": minebench_test_building("stone").to_string()},
+            {"passed": true, "categories": ["dragon"], "output_file": shared,
+             "json_output": minebench_test_building("glass").to_string()}
+        ]});
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+
+        let result = to_minebench_result("model-A".to_string(), &input);
+        assert_eq!(result.buildings.len(), 2);
+        assert!(
+            result
+                .buildings
+                .iter()
+                .any(|building| building.name == "castle")
+        );
+        assert!(
+            result
+                .buildings
+                .iter()
+                .any(|building| building.name == "dragon")
+        );
+        assert!(result.buildings.iter().all(|building| building.valid_json));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_outputs_model_container_is_parsed_before_missing_fallback() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let aggregate = temp.path().join("outputs.json");
+        std::fs::write(
+            &aggregate,
+            serde_json::json!({"minebench_outputs": {"M": {
+                "castle": minebench_test_building("stone")
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let buildings = parse_minebench_buildings_for_model(aggregate.to_str().unwrap(), None, "M");
+        assert_eq!(buildings.len(), 1);
+        assert_eq!(buildings[0].name, "castle");
+        assert!(buildings[0].valid_json);
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_shared_artifact_is_filtered_by_model() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let aggregate = temp.path().join("shared.json");
+        std::fs::write(
+            &aggregate,
+            serde_json::json!({"models": {
+                "model-A": {"buildings": {"a-one": minebench_test_building("stone")}},
+                "model-B": {"buildings": {"b-one": minebench_test_building("glass")}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![Artifact {
+                label: "Output".to_string(),
+                path: aggregate.to_string_lossy().into_owned(),
+                kind: "file".to_string(),
+            }],
+            diagnostics: vec![],
+            raw: serde_json::json!({}),
+        };
+        let result_b = to_minebench_result("model-B".to_string(), &input);
+        assert_eq!(result_b.buildings.len(), 1);
+        assert_eq!(result_b.buildings[0].name, "b-one");
+        assert!(result_b.buildings[0].json_content.contains("glass"));
+        let result_missing = to_minebench_result("model-C".to_string(), &input);
+        assert!(
+            result_missing
+                .buildings
+                .iter()
+                .all(|building| building.name != "a-one")
+        );
+        assert!(
+            result_missing
+                .buildings
+                .iter()
+                .all(|building| !building.json_content.contains("a-one"))
+        );
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_result_keeps_distinct_missing_artifact_rows() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let castle = temp.path().join("model-A-minebench-castle.json");
+        let dragon = temp.path().join("model-A-minebench-dragon.json");
+        let raw = serde_json::json!({"per_task": [
+            {"passed": false, "categories": ["castle"], "output_file": castle},
+            {"passed": false, "categories": ["dragon"], "output_file": dragon}
+        ]});
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+        let result = to_minebench_result("model-A".to_string(), &input);
+        assert_eq!(result.buildings.len(), 2);
+        assert!(
+            result
+                .buildings
+                .iter()
+                .any(|building| building.name == "castle")
+        );
+        assert!(
+            result
+                .buildings
+                .iter()
+                .any(|building| building.name == "dragon")
+        );
+        assert!(result.buildings.iter().all(|building| !building.valid_json));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_parser_rejects_zero_building_json() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty.json");
+        std::fs::write(
+            &path,
+            r#"{"version":"1.0","boxes":[],"lines":[],"blocks":[]}"#,
+        )
+        .unwrap();
+
+        let buildings = parse_minebench_buildings(path.to_str().unwrap());
+        assert_eq!(buildings.len(), 1);
+        assert!(!buildings[0].valid_json);
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_cache_invalidates_when_file_content_changes() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("model-minebench-castle.json");
+        std::fs::write(&path, minebench_test_building("stone").to_string()).unwrap();
+        let first = parse_minebench_buildings(path.to_str().unwrap());
+        assert!(first[0].json_content.contains("stone"));
+
+        // stone and glass have the same length. This guards against caches
+        // that only compare path, length, or coarse filesystem timestamps.
+        std::fs::write(&path, minebench_test_building("glass").to_string()).unwrap();
+        let second = parse_minebench_buildings(path.to_str().unwrap());
+        assert!(second[0].json_content.contains("glass"));
+        assert!(!second[0].json_content.contains("stone"));
+        clear_minebench_building_cache();
+    }
+
+    #[test]
+    fn minebench_result_reads_all_nested_metadata_artifacts() {
+        clear_minebench_building_cache();
+        let temp = tempfile::tempdir().unwrap();
+        let castle = temp.path().join("model-minebench-castle.json");
+        let dragon = temp.path().join("model-minebench-dragon.json");
+        std::fs::write(&castle, minebench_test_building("stone").to_string()).unwrap();
+        std::fs::write(&dragon, minebench_test_building("glass").to_string()).unwrap();
+        let castle = castle.to_string_lossy().into_owned();
+        let dragon = dragon.to_string_lossy().into_owned();
+        let raw = serde_json::json!({"per_task": [
+            {"passed": true, "categories": ["castle"], "metadata": {
+                "building": "castle", "output_file": castle,
+                "json_output": minebench_test_building("stone").to_string()
+            }},
+            {"passed": true, "categories": ["dragon"], "metadata": {
+                "building": "dragon", "output_file": dragon,
+                "json_output": minebench_test_building("glass").to_string()
+            }}
+        ]});
+        let input = BenchmarkResult {
+            scores: BTreeMap::new(),
+            breakdowns: BTreeMap::new(),
+            error_classification: BTreeMap::new(),
+            artifacts: vec![],
+            diagnostics: vec![],
+            raw,
+        };
+
+        let result = to_minebench_result("model-A".to_string(), &input);
+        assert_eq!(result.buildings.len(), 2);
+        assert!(result.buildings.iter().all(|building| building.valid_json));
+        assert!(
+            result
+                .buildings
+                .iter()
+                .any(|building| building.name == "castle")
+        );
+        assert!(
+            result
+                .buildings
+                .iter()
+                .any(|building| building.name == "dragon")
+        );
+        clear_minebench_building_cache();
+    }
 
     /// Renders the report template with a minebench `json_content` payload that tries to
     /// break out of the `<template>` element and inject a script. Askama's default `{{ }}`
@@ -1244,6 +2042,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn swebench_registry_name_uses_swe_bench_dispatch() {
+        for name in [
+            "swe_bench",
+            "swebench",
+            "swebench_verified",
+            "swebench_pro",
+            "swebench_multilingual",
+        ] {
+            assert!(
+                matches!(entry_type_for(name), BenchmarkEntryType::SweBench),
+                "{name} should use the SWE-Bench report path"
+            );
+        }
+
+        let input = make_test_report_input(
+            "swebench",
+            "SWE-Bench",
+            BenchmarkCategory::LongContextCoding,
+            vec![("model-A", 45.0)],
+        );
+        let category = build_category_data_for_cat(&BenchmarkCategory::LongContextCoding, &input);
+        let entry = category
+            .benchmarks
+            .iter()
+            .find(|entry| entry.name == "swebench")
+            .expect("swebench entry should be projected");
+        assert!(entry.entry_type == BenchmarkEntryType::SweBench);
+    }
+
     #[cfg(not(feature = "renderer-official"))]
     #[test]
     fn html_standard_with_breakdown_produces_breakdown_table() {
@@ -1265,13 +2093,20 @@ mod tests {
             }],
             breakdowns: vec![BreakdownTableEntry {
                 title: "By Subject".to_string(),
-                rows: vec![BreakdownTableRow {
-                    model: "model-A".into(),
-                    categories: vec![
-                        ("Physics".into(), "60.0%".into()),
-                        ("Mathematics".into(), "80.0%".into()),
-                    ],
-                }],
+                metric_columns: vec!["accuracy".into(), "instances".into()],
+                show_model: true,
+                rows: vec![
+                    BreakdownTableRow {
+                        model: "model-A".into(),
+                        row_key: "Physics".into(),
+                        values: vec!["60.0%".into(), "1/1".into()],
+                    },
+                    BreakdownTableRow {
+                        model: "model-A".into(),
+                        row_key: "Mathematics".into(),
+                        values: vec!["80.0%".into(), "2/2".into()],
+                    },
+                ],
             }],
             pairwise_rows: vec![],
         }];

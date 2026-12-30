@@ -1,6 +1,6 @@
 //! Centralised dataset provenance manifest.
 //!
-//! All hardcoded HuggingFace / CDN URLs and version pins live here so they can
+//! All hardcoded `HuggingFace` / CDN URLs and version pins live here so they can
 //! be audited, bumped, or overridden in one place. Benchmarks should reference
 //! `datasets::MATH500.url` etc. instead of spelling out the URL inline.
 
@@ -141,14 +141,14 @@ pub const CRUXEVAL: Dataset = Dataset::new(
     "main",
 );
 
-/// TruthfulQA multiple-choice split.
+/// `TruthfulQA` multiple-choice split.
 pub const TRUTHFUL_QA_MC: Dataset = Dataset::new(
     "truthful_qa_mc",
     "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/multiple_choice/validation-00000-of-00001.parquet",
     "main",
 );
 
-/// TruthfulQA generation split (shared by `true_false` and `truthful_qa_gen`).
+/// `TruthfulQA` generation split (shared by `true_false` and `truthful_qa_gen`).
 pub const TRUTHFUL_QA_GEN: Dataset = Dataset::new(
     "truthful_qa_gen",
     "https://huggingface.co/datasets/truthfulqa/truthful_qa/resolve/main/generation/validation-00000-of-00001.parquet",
@@ -168,7 +168,7 @@ pub const SWE_BENCH_MULTILINGUAL: &str = "princeton-nlp/SWE-bench_Multilingual";
 // Templated URLs (require format parameters)
 // ---------------------------------------------------------------------------
 
-/// GPQA: `{0}` = split name (e.g. "gpqa_main.csv" → split is "main").
+/// GPQA: `{0}` = split name (e.g. "`gpqa_main.csv`" → split is "main").
 pub const GPQA_URL_TEMPLATE: &str =
     "https://huggingface.co/datasets/idavidrein/gpqa/resolve/main/gpqa_{0}.csv";
 
@@ -187,6 +187,6 @@ pub const BBH_URL_TEMPLATE: &str =
 /// AIME: `{0}` = year (e.g. "2024").
 pub const AIME_URL_TEMPLATE: &str = "https://datasets-server.huggingface.co/rows?dataset=MathArena/aime_{0}&config=default&split=train&offset=0&length=100";
 
-/// MedQA: `{0}` = dataset name, `{1}` = split.
+/// `MedQA`: `{0}` = dataset name, `{1}` = split.
 pub const MEDQA_API_TEMPLATE: &str =
     "https://datasets-server.huggingface.co/rows?dataset={0}&config=default&split={1}";

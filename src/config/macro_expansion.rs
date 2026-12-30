@@ -399,24 +399,24 @@ result:
 
     #[test]
     fn circular_macro_detected() {
-        let content = r#"
+        let content = r"
 macros:
   a: !macro [b, {}]
   b: !macro [a, {}]
 result:
   !macro [a, {}]
-"#;
+";
         assert!(expand_config(content).is_err());
     }
 
     #[test]
     fn missing_macro_errors() {
-        let content = r#"
+        let content = r"
 macros:
   a: [1]
 result:
   !macro [nonexistent, {}]
-"#;
+";
         let err = expand_config(content).unwrap_err();
         assert!(err.to_string().contains("not found"));
     }

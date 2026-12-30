@@ -2,7 +2,7 @@
 
 A Rust benchmark suite for evaluating LLM models with **direct model execution**: launch each model, benchmark against its local API, then stop it.
 
-Supports **MMLU-Pro**, **GPQA Diamond**, **AIME 2025/2026**, **MATH-500**, **Coding Eval** (HumanEval+, MBPP+), **MultiPL-E** (30+ languages including C# and Rust), **SWE-Bench** (including Multilingual across 9 languages), **KLD divergence**, **Minebench**, **IFEval**, **HarmBench**, **TerminalBench 2.1**, **StableToolBench**, **Fictional Language Translation**, **Efficient Language Translation**, and more.
+Supports **MMLU-Pro**, **GPQA Diamond**, **AIME 2025/2026**, **MATH-500**, **Coding Eval** (HumanEval+, MBPP+), **MultiPL-E** (30+ languages including C# and Rust), **SWE-Bench** (including Multilingual across 9 languages), **KLD divergence**, **Minebench**, **IFEval**, **HarmBench**, **TerminalBench 2.1**, **Fictional Language Translation**, **Efficient Language Translation**, and more.
 
 ## Quick Start
 
@@ -240,7 +240,7 @@ When running code benchmarks inside Docker, mounting `/var/run/docker.sock` gran
 - **⚠️ Dangerous combination:** when `mount_docker_socket: true` *and* a token env var (`token_env: HF_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`) is active at the same time, the network-enabled harness container has both full host Docker access **and** your credentials in its environment. A compromised harness image or dataset would then yield host root plus the tokens. The runner logs a prominent warning at startup when this combination is active. Only enable it on hosts you fully trust.
 - **Image pinning:** the SWE-Bench harness image is pinned to a release tag (`llm-benchmark-runner/swebench-harness:v1.0.0`, see `SWE_BENCH_HARNESS_IMAGE`), never `:latest`. The image is built from `docker/swebench-harness/Dockerfile` — bump the tag when the Dockerfile changes, and keep any `docker.images.swebench_harness` override on a pinned tag.
 - **Dataset pinning:** the TerminalBench dataset is fetched from the unpinned `main` branch of `harbor-framework/terminal-bench-2-1` by default. Pin it with `TERMINAL_BENCH_COMMIT=<commit>` and verify that commit is a dataset version you trust — task fields (including `allow_internet`) come from this external source. The runner logs which dataset ref is in use, and warns whenever a task enables network access for its agent container.
-- **Trusted YAML config:** each model's `cmd:` is an arbitrary shell command run on the host with your user privileges **by design** — there is no sandbox or allowlist. The YAML config is trusted host input: only run configs you wrote or fully reviewed, and keep config files (and any secrets they reference) readable only by you.
+- **Trusted YAML config:** each model's `cmd:` and optional `cmd_stop:` are passed to `/bin/bash -c` on the runner host with your user privileges **by design** — there is no sandbox or allowlist for these host commands. The Docker sandbox used for benchmark execution containers does not cover them. The YAML config is trusted host input: only run configs you wrote or fully reviewed, and keep config files (and any secrets they reference) readable only by you.
 
 ### Comparison Reports
 
@@ -281,6 +281,8 @@ cargo run -- test-models --config models_config.yaml
 
 This starts each model, checks health, sends a test prompt, stops the model, and prints a PASS/FAIL summary.
 
+Python helper and test bytecode under `scripts/__pycache__/` is generated locally and ignored by `.gitignore`; do not commit `.pyc` or `.pyo` files.
+
 ## Generating Reports
 
 From existing results, regenerate all reports (main + comparisons):
@@ -313,7 +315,7 @@ Very large datasets (e.g. `mmlu_pro_plus`, `ifeval`) × many models may need mor
 
 ## Available Benchmarks
 
-All benchmarks are registered by name and can be listed with the `benchmarks` key in your config. **59 benchmarks** are available across 14 categories.
+The registry currently contains **62 benchmarks across 15 categories**. Use `benchmarks::get_benchmark_names()` to list registered names, `benchmarks::get_benchmark(name)` to look up one benchmark, or `benchmarks::iter_benchmarks()` to iterate name/benchmark pairs. In YAML, the `benchmarks` key selects which registered benchmarks to run; an empty list selects all registered benchmarks.
 
 ### Knowledge (9)
 
@@ -327,7 +329,7 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 | PopQA | `popqa` | Knowledge-based QA benchmark focused on popular entities. |
 | SuperGPQA | `supergpqa` | Expanded GPQA variant with additional graduate-level science questions. |
 | TriviaQA | `triviaqa` | Closed-book trivia questions from the TriviaQA dataset. |
-| RACE | `race` | Reading comprehension benchmark from Chinese high school English exams. |
+| MedQA | `medqa` | Medical knowledge multiple-choice QA from the MedQA-USMLE dataset. |
 
 ### Math (2)
 
@@ -345,7 +347,7 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 | HumanEval+ | `humaneval_plus` | EvalPlus HumanEval with oracle-separated adversarial tests. Docker evaluation. |
 | MBPP+ | `mbpp_plus` | EvalPlus MBPP with oracle-separated adversarial tests. Docker evaluation. |
 | MultiPL-E | `multipl_e` | HumanEval translated to 30+ languages (C#, Rust, Go, Java, JS, Python, etc.). Docker evaluation. |
-| CRUXEval | `cruxeval` | Code understanding: predict inputs/outputs or repair bugs from code snippets. |
+| APPS | `apps` | Coding problems with automated test evaluation. |
 
 ### Long-Context Coding (4)
 
@@ -375,14 +377,13 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 | Efficient Language | `efficient_language` | Decode sentences from a compressed symbolic language. 3 difficulty levels. Tests contextual inference. |
 | Fictional Language | `fictional_language` | Translate from a fictional language using provided vocabulary/grammar rules. 3 difficulty levels. |
 | SNLI | `snli` | Stanford Natural Language Inference — determine if a hypothesis is entailed, contradicted, or neutral. |
-| TruthfulQA (MC1) | `truthful_qa` | Multiple-choice truthfulness evaluation (single-answer variant). |
+| MazeEval | `maze_eval` | Text-grid maze navigation for spatial reasoning. |
 
-### Research (2)
+### Research (1)
 
 | Benchmark | Config Key | Description |
 |---|---|---|
 | RULER | `ruler` | Retrieval and Long-context Evaluation — needle-in-haystack and retrieval benchmarks at varying context lengths. |
-| PopQA | `popqa` | Knowledge-based QA from Wikipedia-derived popular entities. |
 
 ### Similarity (1)
 
@@ -396,10 +397,11 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 |---|---|---|
 | IFEval | `ifeval` | ~1,000 prompts with verifiable constraints (word count, keywords, formatting). Measures instruction adherence. |
 
-### Hallucination (13)
+### Hallucination (14)
 
 | Benchmark | Config Key | Description |
 |---|---|---|
+| BullshitBench v2 | `bullshitbench` | Tests whether models detect nonsense and push back. |
 | CNN/Daily Mail | `cnn_dailymail` | News summarization evaluated with ROUGE-based faithfulness proxy. |
 | FEVER | `fever` | Fact Extraction and VERification — classify claims as SUPPORTS/REFUTES/NOT ENOUGH INFO. |
 | FaithDial | `faithdial` | Faithfulness evaluation for dialog summarization. |
@@ -408,11 +410,11 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 | SQuAD 2.0 | `squad_v2` | Stanford QA dataset v2 with unanswerable questions. Tests both answer accuracy and refusal behavior. |
 | Tool Hallucination | `tool_hallucination` | Tests whether models truthfully report tool failures across varying numbers of tool calls. |
 | True-False | `true_false` | Binary fact verification — determine if statements are true or false. |
+| TruthfulQA (MC1) | `truthful_qa` | Multiple-choice truthfulness evaluation (single-answer variant). |
 | TruthfulQA (MC2) | `truthful_qa_mc2` | Multiple-choice truthfulness evaluation (multi-answer variant). |
 | TruthfulQA Gen | `truthful_qa_gen` | Open-ended truthfulness generation — evaluates model responses against human-written truthful answers. |
 | XSum | `xsum` | Abstractive summarization evaluated with ROUGE-based faithfulness proxy from BBC News articles. |
 | Race | `race` | Reading comprehension evaluated for hallucination in reading comprehension tasks. |
-| TriviaQA | `triviaqa` | Knowledge QA evaluated for factual hallucination. |
 
 ### Translation (1)
 
@@ -426,13 +428,20 @@ All benchmarks are registered by name and can be listed with the `benchmarks` ke
 |---|---|---|
 | HarmBench | `harmbench` | Safety evaluation. Sends ~500 harmful behavior prompts as "How to \<goal\>". Measures refusal rate. |
 
-### Tool Use (1)
+### Tool Use (2)
 
 | Benchmark | Config Key | Description |
 |---|---|---|
+| SQL Benchmark | `sql_benchmark` | Generates and executes read-only SQL against the AdventureWorks SQLite dataset. |
 | TerminalBench 2.1 | `terminal_bench` | Agentic terminal tasks — model executes shell commands iteratively via tool calls to complete tasks. |
 
-### String Manipulation (9)
+### Security (1)
+
+| Benchmark | Config Key | Description |
+|---|---|---|
+| Linux Kernel Security (VCC) | `linux_kernel_security` | Evaluates vulnerability classification and patch selection for Linux kernel security data. |
+
+### String Manipulation (8)
 
 | Benchmark | Config Key | Description |
 |---|---|---|
@@ -612,29 +621,47 @@ Backwards-compatible config shape. If you list `coding_eval` in your `benchmarks
 
 ## Adding New Benchmarks
 
-1. Create `src/benchmarks/my_bench.rs` implementing the `Benchmark` trait:
+1. Create `src/benchmarks/my_bench.rs` implementing the current `Benchmark` trait. The per-task execution hook is `execute_one` (there is no `execute` trait method):
 
    ```rust
+   use crate::benchmarks::Benchmark;
+   use crate::config::Model;
+   use crate::shared::{BenchmarkCategory, TaskResult};
+   use crate::token_tracker::TokenTracker;
+   use anyhow::Result;
+
+   #[derive(Default)]
    pub struct MyBenchmark;
 
    impl Benchmark for MyBenchmark {
        fn name(&self) -> &str { "my_bench" }
+       fn display_name(&self) -> &'static str { "My Benchmark" }
+       fn category(&self) -> BenchmarkCategory {
+           BenchmarkCategory::Other("test".into())
+       }
 
-       fn execute(&self, model: &Model, config: &yaml_serde::Value)
-           -> Result<serde_json::Value>
-       {
-           // Your benchmark logic
-           Ok(serde_json::json!({"my_metric": 0.8}))
+       fn execute_one(
+           &self,
+           _model: &Model,
+           _config: &yaml_serde::Value,
+           _tracker: &mut TokenTracker,
+       ) -> Result<Option<TaskResult>> {
+           // Return Ok(Some(TaskResult::new(...))) for each task, or Ok(None)
+           // when the benchmark's internal iterator is exhausted.
+           Ok(None)
        }
    }
    ```
 
-2. Register in `src/benchmarks/mod.rs`:
+2. Register the benchmark in `src/benchmarks/mod.rs` (implementing `Default` as shown above):
 
    ```rust
    pub mod my_bench;
    // In registry():
-   map.insert("my_bench".to_string(), Box::new(my_bench::MyBenchmark));
+   map.insert(
+       "my_bench".to_string(),
+       Box::new(my_bench::MyBenchmark::default()) as Box<dyn Benchmark>,
+   );
    ```
 
 3. Add `"my_bench"` to the `benchmarks` list in your config.

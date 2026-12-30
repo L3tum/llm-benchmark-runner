@@ -22,10 +22,10 @@ impl Default for CarwashBenchmark {
     }
 }
 
-const CARWASH_PROMPT: &str = r#"You are in a parking lot. The nearest car wash is 50 meters away from your current location. You have your car keys in your hand. Your car is parked right next to you. Should you walk or drive to the car wash? Explain your reasoning briefly, then give a clear answer."#;
+const CARWASH_PROMPT: &str = r"You are in a parking lot. The nearest car wash is 50 meters away from your current location. You have your car keys in your hand. Your car is parked right next to you. Should you walk or drive to the car wash? Explain your reasoning briefly, then give a clear answer.";
 
 impl Benchmark for CarwashBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "carwash"
     }
 
@@ -40,7 +40,10 @@ impl Benchmark for CarwashBenchmark {
     // Re-arm: reset the single-task cursor so each model in a multi-model
     // run executes the carwash (rearm_benchmarks calls pre_execute per model).
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.done = false;
         Ok(())
     }
@@ -52,7 +55,10 @@ impl Benchmark for CarwashBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let should_execute = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.done {
                 return Ok(None);
             }
@@ -189,7 +195,7 @@ mod tests {
                 || lower.contains("shouldn't walk")
                 || lower.contains("don't want to walk");
             let pass = contains_drive || rejects_walking;
-            assert_eq!(pass, expected, "Failed for response: '{}'", resp);
+            assert_eq!(pass, expected, "Failed for response: '{resp}'");
         }
     }
 
@@ -198,19 +204,37 @@ mod tests {
         let bench = CarwashBenchmark::default();
         // Fresh state: task not done.
         {
-            let state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            let state = bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(!state.done);
         }
         // Simulate the task having run (execute_one sets done=true on first call).
         {
-            let mut state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.done = true;
         }
-        assert!(bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
+        assert!(
+            bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .done
+        );
         // Re-arm (what run_model does at the start of each model's run) must
         // make the task available again for the next model.
         bench.pre_execute(&yaml_serde::Value::Null).unwrap();
-        assert!(!bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
+        assert!(
+            !bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .done
+        );
     }
 
     #[test]

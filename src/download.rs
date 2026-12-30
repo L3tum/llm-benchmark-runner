@@ -23,12 +23,12 @@ fn pooled_http_client() -> reqwest::blocking::Client {
                 {
                     return attempt.follow();
                 }
-                eprintln!("  Refusing redirect to unsafe target: {}", target);
+                eprintln!("  Refusing redirect to unsafe target: {target}");
                 attempt.error("Redirect target failed SSRF validation")
             },
         );
         reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_mins(2))
             .redirect(redirect_policy)
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -39,7 +39,7 @@ fn pooled_http_client() -> reqwest::blocking::Client {
 }
 
 /// Returns true when an IP is loopback, private (RFC1918), link-local,
-/// unique-local (fc00::/7), unspecified, or an IPv4-mapped-IPv6 form
+/// unique-local (`fc00::/7`), unspecified, or an IPv4-mapped-IPv6 form
 /// (`::ffff:a.b.c.d`) of any of those.
 fn is_unsafe_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -62,7 +62,7 @@ fn is_unsafe_ip(ip: std::net::IpAddr) -> bool {
 /// Returns true when a host is "localhost" or an unsafe IP literal.
 /// Used both for initial URL validation and per-hop redirect validation.
 /// (Resolved addresses are checked separately in `validate_url`.)
-/// Note: `url` serializes IPv6 hosts with brackets ("[::1]"), so strip
+/// Note: `url` serializes IPv6 hosts with brackets ("[`::1`]"), so strip
 /// them before parsing as an IP literal.
 fn is_unsafe_host(host_str: &str) -> bool {
     if host_str.eq_ignore_ascii_case("localhost") {
@@ -81,8 +81,8 @@ fn resolve_host_for_validation(host: &str, port: u16) -> Result<Vec<std::net::So
     use std::net::ToSocketAddrs;
     (host, port)
         .to_socket_addrs()
-        .map(|addrs| addrs.collect())
-        .map_err(|e| anyhow::anyhow!("Failed to resolve URL host '{}': {}", host, e))
+        .map(std::iter::Iterator::collect)
+        .map_err(|e| anyhow::anyhow!("Failed to resolve URL host '{host}': {e}"))
 }
 
 #[cfg(test)]
@@ -112,7 +112,7 @@ where
     R: FnOnce(&str, u16) -> Result<Vec<std::net::SocketAddr>>,
 {
     let parsed =
-        reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL '{}': {}", url, e))?;
+        reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
 
     // Only allow HTTPS
     if parsed.scheme() != "https" {
@@ -126,13 +126,11 @@ where
     // Validate the host is not a private/reserved address
     let host_str = parsed
         .host_str()
-        .ok_or_else(|| anyhow::anyhow!("URL has no host component: {}", url))?;
+        .ok_or_else(|| anyhow::anyhow!("URL has no host component: {url}"))?;
 
     if is_unsafe_host(host_str) {
         return Err(anyhow::anyhow!(
-            "URL host '{}' is a private/reserved address: {}",
-            host_str,
-            url
+            "URL host '{host_str}' is a private/reserved address: {url}"
         ));
     }
 
@@ -140,14 +138,12 @@ where
     // (DNS rebinding, hostname spellings of 127.0.0.1, ...): ANY resolved
     // address in the unsafe range is refused.
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Some(unsafe_addr) =
-        resolve(host_str, port)?.into_iter().find(|addr| is_unsafe_ip(addr.ip()))
+    if let Some(unsafe_addr) = resolve(host_str, port)?
+        .into_iter()
+        .find(|addr| is_unsafe_ip(addr.ip()))
     {
         return Err(anyhow::anyhow!(
-            "URL host '{}' resolved to a private/reserved address {}: {}",
-            host_str,
-            unsafe_addr,
-            url
+            "URL host '{host_str}' resolved to a private/reserved address {unsafe_addr}: {url}"
         ));
     }
 
@@ -204,15 +200,14 @@ fn download_with_retry_checked(
             Ok(resp) => {
                 // Reject non-success HTTP statuses (4xx/5xx) instead of
                 // treating the error page body as a successful download.
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    Err(anyhow::anyhow!("HTTP {status} while downloading {url}"))
-                } else {
+                if resp.status().is_success() {
                     match resp.bytes() {
                         Ok(bytes) => {
                             if let Some(expected) = &expected {
                                 let actual = sha256_hex(&bytes);
-                                if !actual.eq_ignore_ascii_case(expected) {
+                                if actual.eq_ignore_ascii_case(expected) {
+                                    Ok(bytes)
+                                } else {
                                     Err(anyhow::anyhow!(
                                         "Checksum mismatch for {}: expected {}, got {} ({} bytes downloaded)",
                                         url,
@@ -220,8 +215,6 @@ fn download_with_retry_checked(
                                         actual,
                                         bytes.len()
                                     ))
-                                } else {
-                                    Ok(bytes)
                                 }
                             } else {
                                 Ok(bytes)
@@ -229,6 +222,9 @@ fn download_with_retry_checked(
                         }
                         Err(e) => Err(anyhow::Error::from(e)),
                     }
+                } else {
+                    let status = resp.status();
+                    Err(anyhow::anyhow!("HTTP {status} while downloading {url}"))
                 }
             }
             Err(e) => Err(anyhow::Error::from(e)),
@@ -258,11 +254,7 @@ fn download_with_retry_checked(
     // the anyhow source chain.
     let last_err = last_err.unwrap();
     Err(anyhow::anyhow!(
-        "Failed to download {} after {} retries ({}s timeout): {}",
-        url,
-        max_retries,
-        timeout_secs,
-        last_err
+        "Failed to download {url} after {max_retries} retries ({timeout_secs}s timeout): {last_err}"
     ))
 }
 
@@ -275,7 +267,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
-        write!(hex, "{:02x}", byte).expect("write to String is infallible");
+        write!(hex, "{byte:02x}").expect("write to String is infallible");
     }
     hex
 }
@@ -353,8 +345,7 @@ pub fn checksum_registry() -> &'static HashMap<String, &'static str> {
         // --- BBH (default task subset) parquet shards (fetched 2026-08-04) ---
         let bbh = |task: &str| {
             format!(
-                "https://huggingface.co/datasets/lukaemon/bbh/resolve/main/{}/test-00000-of-00001.parquet",
-                task
+                "https://huggingface.co/datasets/lukaemon/bbh/resolve/main/{task}/test-00000-of-00001.parquet"
             )
         };
         let bbh_tasks: &[(&str, &str)] = &[
@@ -368,7 +359,7 @@ pub fn checksum_registry() -> &'static HashMap<String, &'static str> {
             ("tracking_shuffled_objects_three_objects", "b3d557e426ac57f4b2194b4be5d810eb4425ff5a2c776d9b0bb6572b246c4564"),
         ];
         for (task, sha) in bbh_tasks {
-            m.insert(bbh(task).to_string(), sha);
+            m.insert(bbh(task).clone(), sha);
         }
         // --- Corrected-source datasets (fetched 2026-08-04) ---
         m.insert(
@@ -410,8 +401,7 @@ pub fn checksum_registry() -> &'static HashMap<String, &'static str> {
         // --- AdventureWorks SQL benchmark CSVs (fetched 2026-08-09) ---
         let aw = |f: &str| {
             format!(
-                "https://raw.githubusercontent.com/nlothian/llm-sql-benchmark/main/packages/data-adventureworks/assets/tables/{}",
-                f
+                "https://raw.githubusercontent.com/nlothian/llm-sql-benchmark/main/packages/data-adventureworks/assets/tables/{f}"
             )
         };
         let aw_csvs: &[(&str, &str)] = &[
@@ -424,7 +414,7 @@ pub fn checksum_registry() -> &'static HashMap<String, &'static str> {
             ("Sales_Territory.csv", "beb2d08171cdd7bcae09cefee28a4d99092ae4e1de1604ea6bc98fc010f5cb1c"),
         ];
         for (fname, sha) in aw_csvs {
-            m.insert(aw(fname).to_string(), sha);
+            m.insert(aw(fname).clone(), sha);
         }
         // AdventureWorks SQL questions (fetched 2026-08-09)
         m.insert(
@@ -458,80 +448,67 @@ fn arrow_value_to_json(col: &dyn arrow::array::Array, row: usize) -> serde_json:
         DataType::Boolean => serde_json::json!(
             col.as_any()
                 .downcast_ref::<BooleanArray>()
-                .map(|a| a.value(row))
-                .unwrap_or(false)
+                .is_some_and(|a| a.value(row))
         ),
         DataType::Int8 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<Int8Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::Int16 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<Int16Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::Int32 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<Int32Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::Int64 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<Int64Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::UInt8 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<UInt8Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::UInt16 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<UInt16Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::UInt32 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<UInt32Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::UInt64 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<UInt64Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0)
+                .map_or(0, |a| a.value(row))
         ),
         DataType::Float32 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<Float32Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0.0)
+                .map_or(0.0, |a| a.value(row))
         ),
         DataType::Float64 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<Float64Array>()
-                .map(|a| a.value(row))
-                .unwrap_or(0.0)
+                .map_or(0.0, |a| a.value(row))
         ),
         DataType::Utf8 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<StringArray>()
-                .map(|a| a.value(row))
-                .unwrap_or("")
+                .map_or("", |a| a.value(row))
         ),
         DataType::LargeUtf8 => serde_json::json!(
             col.as_any()
                 .downcast_ref::<LargeStringArray>()
-                .map(|a| a.value(row))
-                .unwrap_or("")
+                .map_or("", |a| a.value(row))
         ),
         DataType::List(_) => {
             // Schema drift (arrow type not matching the declared DataType) must
@@ -618,8 +595,14 @@ pub fn download_with_retry_bytes_sha256(
 ) -> Result<(bytes::Bytes, String)> {
     // Enforce the explicit hash inside the download loop (with retries),
     // falling back to the pinned registry entry when none is given.
-    let bytes =
-        download_with_retry_checked(url, max_retries, timeout_secs, user_agent, None, expected_sha256)?;
+    let bytes = download_with_retry_checked(
+        url,
+        max_retries,
+        timeout_secs,
+        user_agent,
+        None,
+        expected_sha256,
+    )?;
     // Reuse a known hash when verification already succeeded, to avoid a
     // second O(n) SHA-256 pass (P4.5e): verification proved the bytes match.
     let expected = expected_sha256
@@ -816,11 +799,7 @@ mod tests {
         let url = format!("{}/data", server.url());
         let result = download_with_retry_bytes_sha256(&url, 0, 10, "test-agent", Some("deadbeef"));
         let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("Checksum mismatch"),
-            "unexpected error: {}",
-            err
-        );
+        assert!(err.contains("Checksum mismatch"), "unexpected error: {err}");
         mock.assert();
     }
 
@@ -876,7 +855,7 @@ mod tests {
     }
 
     /// Live-network regression test proving the pinned MMLU-Pro checksum matches
-    /// the bytes HuggingFace actually serves (the original bug: the client did
+    /// the bytes `HuggingFace` actually serves (the original bug: the client did
     /// not follow the 302 redirect to the CDN, so it hashed the tiny redirect
     /// body instead of the parquet and reported a spurious mismatch).
     #[test]
@@ -884,8 +863,13 @@ mod tests {
     fn test_mmlu_pro_live_download_matches_pinned_checksum() {
         let url = datasets::MMLU_PRO.url;
         let expected = lookup_checksum(url).expect("MMLU-Pro URL should have a pinned checksum");
-        let bytes = download_with_retry_bytes(url, 2, 120, "llm-benchmark-runner (checksum-regression-test)")
-            .expect("live MMLU-Pro download should succeed after redirect-following fix");
+        let bytes = download_with_retry_bytes(
+            url,
+            2,
+            120,
+            "llm-benchmark-runner (checksum-regression-test)",
+        )
+        .expect("live MMLU-Pro download should succeed after redirect-following fix");
         assert_eq!(sha256_hex(&bytes), expected.to_lowercase());
         assert_eq!(bytes.len(), 4_144_185);
     }
@@ -918,7 +902,7 @@ mod tests {
         ];
         for url in bad {
             let result = validate_url(url);
-            assert!(result.is_err(), "{} must be rejected", url);
+            assert!(result.is_err(), "{url} must be rejected");
         }
     }
 
@@ -932,30 +916,26 @@ mod tests {
     // (no live DNS).
     #[test]
     fn validate_url_rejects_hostname_resolving_to_loopback() {
-        let result = validate_url_with_resolver(
-            "https://rebinding.example.com/data",
-            |_host, port| {
+        let result =
+            validate_url_with_resolver("https://rebinding.example.com/data", |_host, port| {
                 Ok(vec![std::net::SocketAddr::new(
                     "127.0.0.1".parse().unwrap(),
                     port,
                 )])
-            },
-        );
+            });
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("resolved"), "unexpected error: {}", err);
+        assert!(err.contains("resolved"), "unexpected error: {err}");
     }
 
     #[test]
     fn validate_url_allows_hostname_resolving_to_public_ip() {
-        let result = validate_url_with_resolver(
-            "https://public.example.com/data",
-            |_host, port| {
+        let result =
+            validate_url_with_resolver("https://public.example.com/data", |_host, port| {
                 Ok(vec![std::net::SocketAddr::new(
                     "93.184.216.34".parse().unwrap(),
                     port,
                 )])
-            },
-        );
+            });
         assert!(result.is_ok());
     }
 }

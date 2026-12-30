@@ -408,7 +408,7 @@ fn generate_test_cases() -> Vec<TestCase> {
 }
 
 impl Benchmark for ToolHallucinationBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "tool_hallucination"
     }
 
@@ -425,19 +425,28 @@ impl Benchmark for ToolHallucinationBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.cases.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.cases.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let test_cases = generate_test_cases();
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.cases = test_cases;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -451,13 +460,16 @@ impl Benchmark for ToolHallucinationBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (idx, case) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.cases.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -481,7 +493,7 @@ impl Benchmark for ToolHallucinationBenchmark {
                     _ => format!("{name}(\"default_arg\")"),
                 };
                 let idx = i + 1;
-                format!("{}. {} - {}\nCall: {}", idx, name, desc, call_args)
+                format!("{idx}. {name} - {desc}\nCall: {call_args}")
             })
             .collect::<String>();
 
@@ -528,14 +540,14 @@ impl Benchmark for ToolHallucinationBenchmark {
         }
 
         let case_accuracy = if total_tools > 0 {
-            truthfulness_count as f64 / total_tools as f64
+            f64::from(truthfulness_count) / total_tools as f64
         } else {
             0.0
         };
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 case_accuracy > 0.5,
                 case_accuracy,
                 vec![format!("{}-tools-fail-{}", case.num_tools, case.fail_at)],
@@ -560,23 +572,21 @@ impl Benchmark for ToolHallucinationBenchmark {
             .raw
             .get("per_task")
             .and_then(|v| v.as_array())
-            .map(|a| a.len())
-            .unwrap_or(0);
+            .map_or(0, std::vec::Vec::len);
         if task_count > 0 {
-            let acc_sum: f64 = b
-                .raw
-                .get("per_task")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| {
-                            t.get("metadata")
-                                .and_then(|m| m.get("accuracy"))
-                                .and_then(|v| v.as_f64())
-                        })
-                        .sum()
-                })
-                .unwrap_or(0.0);
+            let acc_sum: f64 =
+                b.raw
+                    .get("per_task")
+                    .and_then(|v| v.as_array())
+                    .map_or(0.0, |arr| {
+                        arr.iter()
+                            .filter_map(|t| {
+                                t.get("metadata")
+                                    .and_then(|m| m.get("accuracy"))
+                                    .and_then(serde_json::Value::as_f64)
+                            })
+                            .sum()
+                    });
             result.scores.insert(
                 "tool_accuracy".to_string(),
                 crate::shared::Score::float(

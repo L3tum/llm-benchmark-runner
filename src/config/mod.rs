@@ -36,6 +36,7 @@ pub struct Comparison {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DockerConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -135,20 +136,33 @@ pub fn load_config(path: &str) -> Result<Config> {
     let content = fs::read_to_string(path).context("Failed to read config")?;
     let value = macro_expansion::expand_config(&content)
         .context("Failed to expand config macros/variables")?;
-    yaml_serde::from_value(value).context("Failed to parse config")
+    let config: Config = yaml_serde::from_value(value).context("Failed to parse config")?;
+
+    // Benchmark-level Docker values use the same internal key as the injected
+    // typed value. Validate them here so a malformed value cannot be hidden by
+    // the compatibility extractor and replaced with defaults later.
+    for (bench_name, benchmark_config) in &config.benchmark {
+        try_extract_docker_config(benchmark_config).with_context(|| {
+            format!("invalid Docker configuration for benchmark '{bench_name}'")
+        })?;
+    }
+    Ok(config)
 }
 
 /// Internal key under which `attach_docker_config` stores the serialised
 /// `DockerConfig` inside a per-benchmark YAML mapping. Benchmarks that need
 /// Docker access retrieve it via `extract_docker_config` (typed) rather than
-/// reading this key directly.
+/// reading this key directly; new validated callers should use
+/// `try_extract_docker_config`.
 pub const DOCKER_KEY: &str = "docker";
 
+#[must_use]
 pub fn attach_docker_config(
     benchmark_config: yaml_serde::Value,
     docker: &DockerConfig,
 ) -> yaml_serde::Value {
-    let docker_value = yaml_serde::to_value(docker).unwrap_or(yaml_serde::Value::Null);
+    let docker_value = yaml_serde::to_value(docker)
+        .unwrap_or_else(|error| panic!("failed to serialize Docker configuration: {error}"));
     match benchmark_config {
         yaml_serde::Value::Mapping(mut map) => {
             map.insert(
@@ -170,6 +184,7 @@ pub fn attach_docker_config(
 }
 
 // Helper functions for extracting values from benchmark config
+#[must_use]
 pub fn extract_usize(config: &yaml_serde::Value, key: &str) -> Option<usize> {
     if let yaml_serde::Value::Mapping(map) = config
         && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
@@ -179,6 +194,7 @@ pub fn extract_usize(config: &yaml_serde::Value, key: &str) -> Option<usize> {
     None
 }
 
+#[must_use]
 pub fn extract_u64(config: &yaml_serde::Value, key: &str) -> Option<u64> {
     if let yaml_serde::Value::Mapping(map) = config
         && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
@@ -188,6 +204,7 @@ pub fn extract_u64(config: &yaml_serde::Value, key: &str) -> Option<u64> {
     None
 }
 
+#[must_use]
 pub fn extract_string(config: &yaml_serde::Value, key: &str) -> Option<String> {
     if let yaml_serde::Value::Mapping(map) = config
         && let Some(yaml_serde::Value::String(s)) =
@@ -198,6 +215,7 @@ pub fn extract_string(config: &yaml_serde::Value, key: &str) -> Option<String> {
     None
 }
 
+#[must_use]
 pub fn extract_string_vec(config: &yaml_serde::Value, key: &str) -> Option<Vec<String>> {
     if let yaml_serde::Value::Mapping(map) = config
         && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
@@ -227,6 +245,7 @@ pub fn extract_string_vec(config: &yaml_serde::Value, key: &str) -> Option<Vec<S
     None
 }
 
+#[must_use]
 pub fn extract_bool(config: &yaml_serde::Value, key: &str) -> Option<bool> {
     if let yaml_serde::Value::Mapping(map) = config
         && let Some(val) = map.get(yaml_serde::Value::String(key.to_string()))
@@ -247,23 +266,53 @@ pub fn extract_bool(config: &yaml_serde::Value, key: &str) -> Option<bool> {
     None
 }
 
-/// Extract the typed `DockerConfig` that was injected by
-/// [`attach_docker_config`] under the [`DOCKER_KEY`] key.
-/// Falls back to `DockerConfig::default()` when the key is absent or the
-/// value cannot be deserialised.
-pub fn extract_docker_config(config: &yaml_serde::Value) -> DockerConfig {
-    if let yaml_serde::Value::Mapping(map) = config
-        && let Some(docker_val) = map.get(yaml_serde::Value::String(DOCKER_KEY.to_string()))
-        && let Ok(dc) = yaml_serde::from_value(docker_val.clone())
-    {
-        return dc;
+/// Extract and validate the typed `DockerConfig` injected under [`DOCKER_KEY`].
+///
+/// A missing benchmark config (or a missing `docker` key) deliberately uses
+/// `DockerConfig::default()`. If the key is present but malformed, the
+/// deserialization error is returned instead of being hidden by a default.
+pub fn try_extract_docker_config(config: &yaml_serde::Value) -> Result<DockerConfig> {
+    let docker_val = match config {
+        yaml_serde::Value::Mapping(map) => {
+            map.get(yaml_serde::Value::String(DOCKER_KEY.to_string()))
+        }
+        // `Null` is how callers represent an absent benchmark config.
+        yaml_serde::Value::Null => None,
+        other => {
+            return Err(anyhow::anyhow!(
+                "invalid benchmark configuration for Docker extraction: expected a mapping or null, got {other:?}"
+            ));
+        }
+    };
+
+    match docker_val {
+        Some(value) => {
+            if matches!(value, yaml_serde::Value::Null) {
+                return Err(anyhow::anyhow!(
+                    "invalid Docker configuration: docker must be a mapping when present"
+                ));
+            }
+            yaml_serde::from_value(value.clone())
+                .context("invalid Docker configuration: could not deserialize docker settings")
+        }
+        None => Ok(DockerConfig::default()),
     }
-    DockerConfig::default()
+}
+
+/// Compatibility wrapper for benchmark modules that still use the original
+/// infallible extractor. New callers should use [`try_extract_docker_config`]
+/// so malformed configuration is returned as an error. Invalid input is loud
+/// here rather than silently becoming `DockerConfig::default()`.
+#[must_use]
+pub fn extract_docker_config(config: &yaml_serde::Value) -> DockerConfig {
+    try_extract_docker_config(config)
+        .unwrap_or_else(|error| panic!("invalid Docker configuration: {error:#}"))
 }
 
 /// Deserialize a YAML value into a typed struct.
 /// Returns `Some(T)` if deserialization succeeds, `None` otherwise.
 /// Prefer this over manual `extract_*` helpers to avoid typos silently producing `None`.
+#[must_use]
 pub fn extract_typed<T: serde::de::DeserializeOwned>(value: &yaml_serde::Value) -> Option<T> {
     yaml_serde::from_value(value.clone()).ok()
 }
@@ -349,8 +398,7 @@ mod tests {
             assert_eq!(
                 extract_bool(&cfg, "on"),
                 Some(true),
-                "expected true for {:?}",
-                s
+                "expected true for {s:?}"
             );
         }
         for s in ["False", "FALSE", "No", "NO", "0", "Off"] {
@@ -358,8 +406,7 @@ mod tests {
             assert_eq!(
                 extract_bool(&cfg, "off"),
                 Some(false),
-                "expected false for {:?}",
-                s
+                "expected false for {s:?}"
             );
         }
     }
@@ -373,8 +420,78 @@ mod tests {
     #[test]
     fn extract_docker_config_defaults() {
         let cfg = yaml_serde::Value::Null;
-        let dc = extract_docker_config(&cfg);
+        let dc = try_extract_docker_config(&cfg).unwrap();
         assert!(dc.enabled);
+        let empty = make_config(vec![]);
+        assert!(try_extract_docker_config(&empty).unwrap().enabled);
+    }
+
+    #[test]
+    fn try_extract_docker_config_preserves_valid_overrides() {
+        let cfg = make_config(vec![(
+            "docker",
+            serde_json::json!({"enabled": false, "max_workers": 3}),
+        )]);
+        let dc = try_extract_docker_config(&cfg).unwrap();
+        assert!(!dc.enabled);
+        assert_eq!(dc.max_workers, 3);
+    }
+
+    #[test]
+    fn try_extract_docker_config_rejects_invalid_present_values() {
+        let invalid = make_config(vec![(
+            "docker",
+            serde_json::json!({"default_timeout_secs": "eight"}),
+        )]);
+        let error = try_extract_docker_config(&invalid).unwrap_err();
+        assert!(format!("{error:#}").contains("could not deserialize"));
+
+        let null = make_config(vec![("docker", serde_json::Value::Null)]);
+        assert!(try_extract_docker_config(&null).is_err());
+        let unknown = make_config(vec![(
+            "docker",
+            serde_json::json!({"default_timeout_sec": 10}),
+        )]);
+        assert!(try_extract_docker_config(&unknown).is_err());
+        let scalar = yaml_serde::to_value("not-a-mapping").unwrap();
+        assert!(try_extract_docker_config(&scalar).is_err());
+    }
+
+    #[test]
+    fn load_config_rejects_invalid_benchmark_docker_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("invalid.yaml");
+        std::fs::write(
+            &path,
+            "models: []\nbenchmarks: []\nbenchmark:\n  bad:\n    docker:\n      default_timeout_secs: eight\n",
+        )
+        .unwrap();
+        let error = load_config(path.to_str().unwrap()).unwrap_err();
+        assert!(format!("{error:#}").contains("bad"));
+    }
+
+    #[test]
+    fn load_config_defaults_only_absent_docker_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("defaults.yaml");
+        std::fs::write(&path, "models: []\nbenchmarks: []\nbenchmark: {}\n").unwrap();
+        let config = load_config(path.to_str().unwrap()).unwrap();
+        assert!(config.docker.enabled);
+    }
+
+    #[test]
+    fn load_config_rejects_null_top_level_docker_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("invalid-top-level.yaml");
+        std::fs::write(&path, "models: []\nbenchmarks: []\ndocker: null\n").unwrap();
+        assert!(load_config(path.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Docker configuration")]
+    fn legacy_extractor_rejects_invalid_config_instead_of_defaulting() {
+        let invalid = make_config(vec![("docker", serde_json::json!("bad"))]);
+        let _ = extract_docker_config(&invalid);
     }
 
     #[test]

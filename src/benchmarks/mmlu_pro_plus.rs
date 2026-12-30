@@ -5,10 +5,12 @@ use crate::config::Model;
 use crate::download::download_parquet_records;
 use crate::shared::{BenchmarkCategory, BenchmarkResult, TaskResult};
 use anyhow::Result;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 pub struct MmluProPlusBenchmark {
     state: Mutex<MmluProPlusState>,
@@ -41,6 +43,246 @@ struct MmluProPlusItem {
     subject: String,
 }
 
+/// Locate explicit answer phrases. The suffix is parsed separately so invalid
+/// option letters and parenthesized lists do not truncate valid selections.
+static RE_ANSWER_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:answers?|options?)\s*(?:is|are|:)\s*")
+        .expect("valid MMLU-Pro+ answer regex")
+});
+
+fn option_letters_from_text(text: &str, valid_labels: &HashSet<char>) -> HashSet<char> {
+    text.chars()
+        .filter(|c| ('A'..='J').contains(c) && valid_labels.contains(c))
+        .collect()
+}
+
+/// Parse a response consisting only of an option list. Compact forms such as
+/// `ABD` and separated forms such as `A, B, and D` are supported. Invalid
+/// single-letter options (for example K) are ignored, while ordinary prose is
+/// rejected rather than mined for A-J characters.
+fn parse_bare_option_list(text: &str, valid_labels: &HashSet<char>) -> HashSet<char> {
+    let normalized: String = text
+        .trim()
+        .chars()
+        .map(|c| match c {
+            ',' | ';' | '/' | '&' | '(' | ')' | '[' | ']' | '.' | '!' | '?' => ' ',
+            other => other,
+        })
+        .collect();
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut selected = HashSet::new();
+    let mut previous_was_option = false;
+    for (index, token) in tokens.iter().enumerate() {
+        if token.eq_ignore_ascii_case("and") || token.eq_ignore_ascii_case("or") {
+            if !previous_was_option || index + 1 == tokens.len() {
+                return HashSet::new();
+            }
+            previous_was_option = false;
+            continue;
+        }
+
+        let mut chars = token.chars();
+        let first = chars.next().unwrap();
+        if chars.next().is_none() && first.is_ascii_uppercase() {
+            // A single K (or another out-of-range letter) is simply not a
+            // valid option; it does not make the other list entries prose.
+            if valid_labels.contains(&first) {
+                selected.insert(first);
+            }
+            previous_was_option = true;
+            continue;
+        }
+
+        // Compact option runs may contain invalid letters (for example AK or
+        // KJ); filter them to valid labels. Longer all-A-J runs are also valid,
+        // while longer prose such as THINK is rejected rather than mined.
+        if token.chars().all(|c| c.is_ascii_uppercase())
+            && (token.len() <= 2 || token.chars().all(|c| ('A'..='J').contains(&c)))
+        {
+            selected.extend(option_letters_from_text(token, valid_labels));
+            previous_was_option = true;
+            continue;
+        }
+        return HashSet::new();
+    }
+
+    selected
+}
+
+fn skip_option_whitespace(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn consume_option_conjunction(input: &str, mut i: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if start == i {
+        return None;
+    }
+    let word = &input[start..i];
+    if !word.eq_ignore_ascii_case("and") && !word.eq_ignore_ascii_case("or") {
+        return None;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return None;
+    }
+    Some(skip_option_whitespace(bytes, i))
+}
+
+/// Parse one compact or parenthesized option token. Single out-of-range
+/// letters are accepted and filtered later; multi-letter tokens must consist
+/// solely of A-J so prose such as THINK is not mined for letters.
+fn parse_option_token(
+    input: &str,
+    mut i: usize,
+    valid_labels: &HashSet<char>,
+    selected: &mut HashSet<char>,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    i = skip_option_whitespace(bytes, i);
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'(' || bytes[i] == b'[' {
+        i = skip_option_whitespace(bytes, i + 1);
+    }
+
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_uppercase() {
+        i += 1;
+    }
+    if start == i {
+        return None;
+    }
+    let token = &input[start..i];
+    if token.len() > 2 && !token.bytes().all(|b| (b'A'..=b'J').contains(&b)) {
+        return None;
+    }
+    for c in token.chars() {
+        if ('A'..='J').contains(&c) && valid_labels.contains(&c) {
+            selected.insert(c);
+        }
+    }
+
+    let mut closing = i;
+    while closing < bytes.len() && (bytes[closing] == b' ' || bytes[closing] == b'\t') {
+        closing += 1;
+    }
+    if closing < bytes.len() && (bytes[closing] == b')' || bytes[closing] == b']') {
+        i = closing + 1;
+    }
+    Some(i)
+}
+
+fn option_token_is_standalone(input: &str, next: usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = next;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return true;
+    }
+    if matches!(
+        bytes[i],
+        b'\n' | b'\r' | b',' | b';' | b'/' | b'&' | b'.' | b'!' | b'?' | b')' | b']' | b'(' | b'['
+    ) {
+        return true;
+    }
+    consume_option_conjunction(input, i).is_some()
+}
+
+/// Parse the option prefix of an explicit answer suffix. Commas, slashes,
+/// conjunctions, newlines, and adjacent parenthesized options are separators;
+/// an arbitrary same-line whitespace word is left as prose.
+fn parse_option_prefix(input: &str, valid_labels: &HashSet<char>) -> HashSet<char> {
+    let mut selected = HashSet::new();
+    let bytes = input.as_bytes();
+    let Some(mut i) = parse_option_token(input, 0, valid_labels, &mut selected) else {
+        return selected;
+    };
+
+    loop {
+        let mut j = i;
+        let mut had_whitespace = false;
+        let mut had_newline = false;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            had_whitespace = true;
+            had_newline |= bytes[j] == b'\n' || bytes[j] == b'\r';
+            j += 1;
+        }
+        if j >= bytes.len() || matches!(bytes[j], b'.' | b'!' | b'?') {
+            break;
+        }
+
+        if matches!(bytes[j], b',' | b';' | b'/' | b'&') {
+            j = skip_option_whitespace(bytes, j + 1);
+            if let Some(after) = consume_option_conjunction(input, j) {
+                j = after;
+            }
+            if let Some(next) = parse_option_token(input, j, valid_labels, &mut selected) {
+                i = next;
+                continue;
+            }
+            break;
+        }
+
+        if had_whitespace {
+            if let Some(after) = consume_option_conjunction(input, j)
+                && let Some(next) = parse_option_token(input, after, valid_labels, &mut selected)
+            {
+                i = next;
+                continue;
+            }
+            if had_newline {
+                let mut candidate = selected.clone();
+                if let Some(next) = parse_option_token(input, j, valid_labels, &mut candidate)
+                    && option_token_is_standalone(input, next)
+                {
+                    selected = candidate;
+                    i = next;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Also accept adjacent forms such as `(A)(B)`.
+        if matches!(bytes[j], b'(' | b'[')
+            && let Some(next) = parse_option_token(input, j, valid_labels, &mut selected)
+        {
+            i = next;
+            continue;
+        }
+        break;
+    }
+    selected
+}
+
+/// Extract only the model's option selections. Explicit answer phrases take
+/// precedence; otherwise a bare option list is accepted. Prose is ignored.
+fn extract_option_letters(response: &str, valid_labels: &HashSet<char>) -> HashSet<char> {
+    if let Some(prefix) = RE_ANSWER_PREFIX.find_iter(response).last() {
+        let suffix = &response[prefix.end()..];
+        let bare = parse_bare_option_list(suffix, valid_labels);
+        if !bare.is_empty() {
+            return bare;
+        }
+        return parse_option_prefix(suffix, valid_labels);
+    }
+    parse_bare_option_list(response, valid_labels)
+}
+
 fn load_mmlu_pro_plus() -> Result<Vec<MmluProPlusItem>> {
     let cache_dir = dirs::cache_dir()
         .unwrap_or_default()
@@ -65,11 +307,11 @@ fn load_mmlu_pro_plus_data(cache_dir: &Path, url: &str) -> Result<Vec<MmluProPlu
         match fs::read_to_string(&path)
             .with_context(|| format!("read cached MMLU-Pro+ {}", path.display()))
             .and_then(|content| {
-                serde_json::from_str(&content)
+                serde_json::from_str::<Vec<MmluProPlusItem>>(&content)
                     .with_context(|| format!("parse cached MMLU-Pro+ {}", path.display()))
-            })
-        {
-            Ok(items) => return Ok(items),
+            }) {
+            Ok(items) if validate_mmlu_pro_plus_items(&items).is_ok() => return Ok(items),
+            Ok(_) => eprintln!("  Warning: MMLU-Pro+ cache is empty or invalid, redownloading"),
             Err(e) => eprintln!(
                 "  Warning: MMLU-Pro+ cache corrupt, redownloading ({}: {})",
                 path.display(),
@@ -82,48 +324,85 @@ fn load_mmlu_pro_plus_data(cache_dir: &Path, url: &str) -> Result<Vec<MmluProPlu
         .with_context(|| format!("create MMLU-Pro+ cache dir {}", cache_dir.display()))?;
     println!("  Downloading MMLU-Pro+ dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .with_context(|| format!("download MMLU-Pro+ from {}", url))?;
+        .with_context(|| format!("download MMLU-Pro+ from {url}"))?;
     let items: Vec<MmluProPlusItem> = rows
         .iter()
-        .map(|r| {
-            let choices: Vec<String> = r
+        .map(|row| {
+            let options = row
                 .get("options")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
+                .and_then(|value| value.as_array())
+                .ok_or_else(|| anyhow::anyhow!("MMLU-Pro+ row has no options array"))?;
+            let choices = options
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(String::from)
+                        .ok_or_else(|| anyhow::anyhow!("MMLU-Pro+ option is not a string"))
                 })
-                .unwrap_or_default();
-            let answer_index =
-                r.get("answer_index").and_then(|v| v.as_i64()).unwrap_or(-1) as usize;
-            let mask = (0..choices.len()).map(|i| i == answer_index).collect();
-            MmluProPlusItem {
-                question: r
+                .collect::<Result<Vec<_>>>()?;
+            let answer_index = row
+                .get("answer_index")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("MMLU-Pro+ row has no answer_index"))?;
+            if answer_index < 0 || answer_index as usize >= choices.len() {
+                anyhow::bail!("MMLU-Pro+ answer_index is out of range");
+            }
+            let answer_index = answer_index as usize;
+            let mask = (0..choices.len())
+                .map(|index| index == answer_index)
+                .collect();
+            Ok(MmluProPlusItem {
+                question: row
                     .get("question")
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .unwrap_or("")
                     .to_string(),
                 choices,
                 choices_correct_mask: mask,
-                subject: r
+                subject: row
                     .get("src")
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .unwrap_or("")
                     .to_string(),
-            }
+            })
         })
-        .collect();
-    fs::write(
-        &path,
-        serde_json::to_vec(&items).context("serialize MMLU-Pro+")?,
-    )
-    .with_context(|| format!("save MMLU-Pro+ cache {}", path.display()))?;
+        .collect::<Result<Vec<_>>>()?;
+    validate_mmlu_pro_plus_items(&items)?;
+    let bytes = serde_json::to_vec(&items).context("serialize MMLU-Pro+")?;
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(&tmp_path, &path)
+            .with_context(|| format!("save MMLU-Pro+ cache {}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result?;
     Ok(items)
 }
 
+fn validate_mmlu_pro_plus_items(items: &[MmluProPlusItem]) -> Result<()> {
+    if items.is_empty() {
+        anyhow::bail!("MMLU-Pro+ dataset contains no questions");
+    }
+    for (index, item) in items.iter().enumerate() {
+        if item.question.trim().is_empty() || item.choices.is_empty() {
+            anyhow::bail!("MMLU-Pro+ question {index} is incomplete");
+        }
+        if item.choices_correct_mask.len() != item.choices.len()
+            || !item.choices_correct_mask.iter().any(|correct| *correct)
+        {
+            anyhow::bail!("MMLU-Pro+ question {index} has an invalid answer mask");
+        }
+    }
+    Ok(())
+}
+
 impl Benchmark for MmluProPlusBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "mmlu_pro_plus"
     }
 
@@ -140,12 +419,18 @@ impl Benchmark for MmluProPlusBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -157,7 +442,10 @@ impl Benchmark for MmluProPlusBenchmark {
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_mmlu_pro_plus()?;
         println!("MMLU-Pro+: {} total questions", items.len());
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -170,16 +458,17 @@ impl Benchmark for MmluProPlusBenchmark {
         _config: &yaml_serde::Value,
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
-        use std::collections::HashSet;
-
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -191,7 +480,7 @@ impl Benchmark for MmluProPlusBenchmark {
 
         let system_prompt = "You are a multiple-choice question expert. For each question, select ALL correct answers from the 10 options. List the letter(s) of each correct answer (e.g., 'ABD').";
 
-        let user_prompt = r#"Question: What is 2+2?
+        let user_prompt = r"Question: What is 2+2?
 A. 3
 B. 4
 C. 5
@@ -219,11 +508,11 @@ Answer: ABDF
 
 Question: {question}
 {choices}
-Answer:"#;
+Answer:";
 
         let mut choices_str = String::new();
-        let labels: Vec<char> = ('A'..='J').collect();
-        for (i, choice) in item.choices.iter().enumerate() {
+        let labels: Vec<char> = ('A'..='J').take(item.choices.len()).collect();
+        for (i, choice) in item.choices.iter().take(labels.len()).enumerate() {
             choices_str.push_str(&format!(
                 "{}. {}
 ",
@@ -237,24 +526,22 @@ Answer:"#;
 
         let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
 
-        let model_selected: HashSet<char> = response
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
+        let valid_labels: HashSet<char> = labels.iter().copied().collect();
+        let model_selected = extract_option_letters(&response, &valid_labels);
 
         let expected_set: HashSet<char> = item
             .choices_correct_mask
             .iter()
             .enumerate()
+            .take(labels.len())
             .filter_map(|(i, &correct)| if correct { Some(labels[i]) } else { None })
             .collect();
 
-        let is_correct = model_selected == expected_set;
+        let is_correct = !expected_set.is_empty() && model_selected == expected_set;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![item.subject.clone()],
@@ -286,56 +573,87 @@ mod tests {
 
     // --- answer extraction helpers ---
 
+    fn test_valid_labels() -> HashSet<char> {
+        ('A'..='J').collect()
+    }
+
     #[test]
     fn answer_extraction_single_letter() {
-        let labels: Vec<char> = ('A'..='J').collect();
-        let response = "B";
-        let model_selected: HashSet<char> = response
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        let expected_set: HashSet<char> = [true, true, false]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &correct)| if correct { Some(labels[i]) } else { None })
-            .collect();
-        // model said "B", expected A,B → not equal
-        assert_ne!(model_selected, expected_set);
+        let selected = extract_option_letters("B", &test_valid_labels());
+        assert_eq!(selected, HashSet::from(['B']));
+        assert_ne!(selected, HashSet::from(['A', 'B']));
     }
 
     #[test]
     fn answer_extraction_multiselect_match() {
-        let labels: Vec<char> = ('A'..='J').collect();
-        let response = "ABD";
-        let model_selected: HashSet<char> = response
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        let mask = vec![
-            true, true, false, true, false, false, false, false, false, false,
-        ];
-        let expected_set: HashSet<char> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &correct)| if correct { Some(labels[i]) } else { None })
-            .collect();
-        assert_eq!(model_selected, expected_set);
+        let selected = extract_option_letters("ABD", &test_valid_labels());
+        assert_eq!(selected, HashSet::from(['A', 'B', 'D']));
+        assert_eq!(
+            extract_option_letters("A, B, and D", &test_valid_labels()),
+            selected
+        );
     }
 
     #[test]
     fn answer_extraction_extraneous_text_ignored() {
-        let response = "I think the answer is AB and D";
-        let model_selected: HashSet<char> = response
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic() && *c >= 'A' && *c <= 'J')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        // Contains A, B, D, I, I, T, H, K, E, A, N, D → after dedup: A,B,D,E,H,I,K,N,T
-        assert!(model_selected.contains(&'A'));
-        assert!(model_selected.contains(&'B'));
-        assert!(model_selected.contains(&'D'));
+        let selected =
+            extract_option_letters("I think the answer is AB and D", &test_valid_labels());
+        assert_eq!(selected, HashSet::from(['A', 'B', 'D']));
+        for prose_letter in ['I', 'T', 'H', 'K', 'E', 'N'] {
+            assert!(!selected.contains(&prose_letter));
+        }
+        assert_eq!(
+            extract_option_letters("Answer: A Because D", &test_valid_labels()),
+            HashSet::from(['A'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: A I think", &test_valid_labels()),
+            HashSet::from(['A'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: A, K, B", &test_valid_labels()),
+            HashSet::from(['A', 'B'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: (A), (B)", &test_valid_labels()),
+            HashSet::from(['A', 'B'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: A\nB\nD", &test_valid_labels()),
+            HashSet::from(['A', 'B', 'D'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: A\nI think this is correct", &test_valid_labels()),
+            HashSet::from(['A'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: AK", &test_valid_labels()),
+            HashSet::from(['A'])
+        );
+        assert_eq!(
+            extract_option_letters("Answer: A, KJ, B", &HashSet::from(['A', 'B', 'D'])),
+            HashSet::from(['A', 'B'])
+        );
+    }
+
+    #[test]
+    fn answer_extraction_rejects_prose_and_invalid_options() {
+        assert!(extract_option_letters("I THINK THIS IS PROSE", &test_valid_labels()).is_empty());
+        assert!(extract_option_letters("no options here", &test_valid_labels()).is_empty());
+        assert_eq!(
+            extract_option_letters("A, K, B", &test_valid_labels()),
+            HashSet::from(['A', 'B'])
+        );
+        assert!(extract_option_letters("K", &test_valid_labels()).is_empty());
+    }
+
+    #[test]
+    fn answer_extraction_respects_available_choices() {
+        let valid = HashSet::from(['A', 'B']);
+        assert_eq!(
+            extract_option_letters("Answer: A, B, C, J", &valid),
+            HashSet::from(['A', 'B'])
+        );
     }
 
     // --- to_report_result ---
@@ -436,6 +754,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_or_incomplete_cached_dataset_is_not_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.json");
+        fs::write(&path, "[]").unwrap();
+        assert!(load_mmlu_pro_plus_data(tmp.path(), "https://example.invalid/unused").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
+
+        assert!(validate_mmlu_pro_plus_items(&[]).is_err());
+    }
+
+    #[test]
     fn valid_cache_is_loaded_without_download_mmlu_pro_plus() {
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().to_path_buf();
@@ -451,8 +780,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = load_mmlu_pro_plus_data(&cache_dir, "https://example.invalid/unused")
-            .unwrap();
+        let loaded = load_mmlu_pro_plus_data(&cache_dir, "https://example.invalid/unused").unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].question, "q");
     }

@@ -111,12 +111,12 @@ impl MmluProBenchmark {
             .take(max_items)
             .map(serde_json::from_value::<MmluItem>)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!("Failed to parse MMLU-Pro item: {}", e))
+            .map_err(|e| anyhow::anyhow!("Failed to parse MMLU-Pro item: {e}"))
     }
 }
 
 impl Benchmark for MmluProBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "mmlu_pro"
     }
 
@@ -129,7 +129,10 @@ impl Benchmark for MmluProBenchmark {
     }
 
     fn progress(&self) -> Option<(usize, usize)> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some((state.current_idx, state.items.len()))
     }
 
@@ -138,12 +141,18 @@ impl Benchmark for MmluProBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -156,7 +165,10 @@ impl Benchmark for MmluProBenchmark {
         let data_path = self.download_dataset("test")?;
         let all_items = self.load_dataset(&data_path)?;
         println!("MMLU-Pro: {} total questions", all_items.len());
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = all_items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -170,13 +182,16 @@ impl Benchmark for MmluProBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -206,7 +221,7 @@ impl Benchmark for MmluProBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![q.category.clone()],
@@ -237,18 +252,17 @@ impl Benchmark for MmluProBenchmark {
 /// Build the MMLU-Pro zero-shot-CoT prompt.
 ///
 /// Options are labeled A.. by index — MMLU-Pro has up to 10 options (A–J).
-/// A fixed 8-char choice_map would silently drop options I and J, making
+/// A fixed 8-char `choice_map` would silently drop options I and J, making
 /// ~17% of the benchmark (all I/J answers) unsolvable; the regression test
 /// `build_prompt_labels_ten_options` guards this.
 fn build_prompt(category: &str, question: &str, options: &[String]) -> String {
     let mut prompt = format!(
-        "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
-        category
+        "The following are multiple choice questions (with answers) about {category}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n"
     );
-    prompt.push_str(&format!("Question: {}\nOptions: ", question));
+    prompt.push_str(&format!("Question: {question}\nOptions: "));
     for (i, opt) in options.iter().enumerate() {
         let label = (b'A' + i.min(25) as u8) as char;
-        prompt.push_str(&format!("{}: {}\n", label, opt));
+        prompt.push_str(&format!("{label}: {opt}\n"));
     }
     prompt.push_str("Answer: ");
     prompt
@@ -311,14 +325,12 @@ mod tests {
     fn build_prompt_labels_ten_options() {
         // Regression: MMLU-Pro questions have up to 10 options (A–J). A fixed
         // 8-char choice_map would drop I and J, making those answers unsolvable.
-        let options: Vec<String> = (0..10).map(|i| format!("opt {}", i)).collect();
+        let options: Vec<String> = (0..10).map(|i| format!("opt {i}")).collect();
         let prompt = build_prompt("math", "Pick one?", &options);
         for (i, expected) in "ABCDEFGHIJ".chars().enumerate() {
             assert!(
-                prompt.contains(&format!("{}: opt {}", expected, i)),
-                "missing option label {}:\n{}",
-                expected,
-                prompt
+                prompt.contains(&format!("{expected}: opt {i}")),
+                "missing option label {expected}:\n{prompt}"
             );
         }
         // And it must not invent a 9th/10th label beyond J.
@@ -380,7 +392,7 @@ mod tests {
                 .map(|i| {
                     let passed = i < passed_count;
                     TaskResult::new(
-                        format!("task-{}", i),
+                        format!("task-{i}"),
                         passed,
                         if passed { 1.0 } else { 0.0 },
                         vec!["test-category".to_string()],
@@ -397,8 +409,8 @@ mod tests {
 
             // Verify pass_rate is 75.0
             match &b.scores.get("pass_rate").unwrap().value {
-                ScoreValue::Float(f) => assert!((f - 75.0).abs() < 1e-6, "pass_rate = {}", f),
-                v => panic!("expected float pass_rate, got {:?}", v),
+                ScoreValue::Float(f) => assert!((f - 75.0).abs() < 1e-6, "pass_rate = {f}"),
+                v => panic!("expected float pass_rate, got {v:?}"),
             }
 
             // Run through to_report_result and check accuracy is also 75.0 (NOT 7500.0)
@@ -409,13 +421,12 @@ mod tests {
 
             let accuracy = match &report_result.scores.get("accuracy").unwrap().value {
                 ScoreValue::Float(f) => *f,
-                v => panic!("expected float accuracy, got {:?}", v),
+                v => panic!("expected float accuracy, got {v:?}"),
             };
 
             assert!(
                 (accuracy - 75.0).abs() < 1e-6,
-                "accuracy should be 75.0 (percent), got {} — possible double multiplication",
-                accuracy
+                "accuracy should be 75.0 (percent), got {accuracy} — possible double multiplication"
             );
             // Explicitly assert it is NOT 7500.0 (the bug we're guarding against)
             assert!(
@@ -436,12 +447,11 @@ mod tests {
 
             let accuracy = match &report_result.scores.get("accuracy").unwrap().value {
                 ScoreValue::Float(f) => *f,
-                v => panic!("expected float accuracy, got {:?}", v),
+                v => panic!("expected float accuracy, got {v:?}"),
             };
             assert!(
                 (accuracy - 100.0).abs() < 1e-6,
-                "expected 100.0 accuracy, got {}",
-                accuracy
+                "expected 100.0 accuracy, got {accuracy}"
             );
         }
 
@@ -457,12 +467,11 @@ mod tests {
 
             let accuracy = match &report_result.scores.get("accuracy").unwrap().value {
                 ScoreValue::Float(f) => *f,
-                v => panic!("expected float accuracy, got {:?}", v),
+                v => panic!("expected float accuracy, got {v:?}"),
             };
             assert!(
                 (accuracy - 0.0).abs() < 1e-6,
-                "expected 0.0 accuracy, got {}",
-                accuracy
+                "expected 0.0 accuracy, got {accuracy}"
             );
         }
     }
@@ -479,7 +488,7 @@ mod tests {
 
         fn make_item(i: usize) -> MmluItem {
             MmluItem {
-                question: format!("Q{}?", i),
+                question: format!("Q{i}?"),
                 options: vec!["a".into(), "b".into()],
                 cot_content: None,
                 answer: "A".into(),
@@ -513,7 +522,7 @@ mod tests {
             let ids: std::collections::HashSet<String> =
                 ["task-0", "task-1", "task-2", "task-9", "bogus"]
                     .iter()
-                    .map(|s| s.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect();
             assert_eq!(bench.load_completed_ids(&ids), 3);
         }
@@ -523,16 +532,18 @@ mod tests {
             let bench = MmluProBenchmark::default();
             fill_items(&bench, 5);
             let ids: std::collections::HashSet<String> =
-                (0..5).map(|i| format!("task-{}", i)).collect();
+                (0..5).map(|i| format!("task-{i}")).collect();
             bench.load_completed_ids(&ids);
             let client = Client::new("http://127.0.0.1:1").unwrap();
             let mut tracker = TokenTracker::new(client);
             let model = dummy_model();
             // Must not attempt any network call — every task is skipped.
-            assert!(bench
-                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
-                .unwrap()
-                .is_none());
+            assert!(
+                bench
+                    .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         #[test]
@@ -547,8 +558,10 @@ mod tests {
             let bench = MmluProBenchmark::default();
             fill_items(&bench, 4);
             // tasks 0 and 2 were completed in an earlier run
-            let ids: std::collections::HashSet<String> =
-                ["task-0", "task-2"].iter().map(|s| s.to_string()).collect();
+            let ids: std::collections::HashSet<String> = ["task-0", "task-2"]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect();
             bench.load_completed_ids(&ids);
 
             let base = format!("{}/v1", server.url());
@@ -566,10 +579,12 @@ mod tests {
                 .unwrap()
                 .expect("task-3 should run");
             assert_eq!(r2.task_id, "task-3");
-            assert!(bench
-                .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
-                .unwrap()
-                .is_none());
+            assert!(
+                bench
+                    .execute_one(&model, &yaml_serde::Value::Null, &mut tracker)
+                    .unwrap()
+                    .is_none()
+            );
             mock.expect(2).assert(); // only tasks 1 and 3 hit the API
         }
     }

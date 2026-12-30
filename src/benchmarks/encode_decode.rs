@@ -1,6 +1,6 @@
 //! Unified parameterized benchmark for encode/decode string transformations.
 //!
-//! Replaces the individual base64, hex, morse_code, and reverse benchmark files.
+//! Replaces the individual base64, hex, `morse_code`, and reverse benchmark files.
 //! All four share the same structure: take input, transform it, compare with expected.
 
 use crate::benchmarks::Benchmark;
@@ -70,6 +70,7 @@ pub struct EncodeDecodeBenchmark {
 }
 
 impl EncodeDecodeBenchmark {
+    #[must_use]
     pub fn new(cfg: EncodeDecodeConfig) -> Self {
         Self {
             cfg,
@@ -79,13 +80,6 @@ impl EncodeDecodeBenchmark {
                 completed_ids: std::collections::HashSet::new(),
             }),
         }
-    }
-}
-
-impl Default for EncodeDecodeBenchmark {
-    fn default() -> Self {
-        // Unreachable — always constructed via new(). Satisfy trait bound.
-        panic!("EncodeDecodeBenchmark must be constructed with new()")
     }
 }
 
@@ -117,8 +111,12 @@ fn load_words(state: &mut EncodeState, config: &yaml_serde::Value, cfg: &EncodeD
     let custom = config::extract_string_vec(config, cfg.config_key);
     let num_samples = config::extract_usize(config, "num_samples");
 
-    let words: Vec<String> =
-        custom.unwrap_or_else(|| cfg.default_words.iter().map(|s| s.to_string()).collect());
+    let words: Vec<String> = custom.unwrap_or_else(|| {
+        cfg.default_words
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
+    });
 
     state.instances = build_instances(&words, cfg.encode_fn, cfg.decode_fn);
 
@@ -149,18 +147,27 @@ impl Benchmark for EncodeDecodeBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.instances.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.instances.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         load_words(&mut state, config, &self.cfg);
         Ok(())
     }
@@ -172,19 +179,22 @@ impl Benchmark for EncodeDecodeBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (instance, task_id) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.instances.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
                 let instance = state.instances[idx].clone();
                 state.current_idx += 1;
-                break (instance, format!("task-{}", idx));
+                break (instance, format!("task-{idx}"));
             }
         };
 
@@ -210,11 +220,11 @@ impl Benchmark for EncodeDecodeBenchmark {
                         self.cfg.display_name,
                         b.raw
                             .get("passed_tasks")
-                            .and_then(|v| v.as_i64())
+                            .and_then(serde_json::Value::as_i64)
                             .unwrap_or(0),
                         b.raw
                             .get("total_tasks")
-                            .and_then(|v| v.as_i64())
+                            .and_then(serde_json::Value::as_i64)
                             .unwrap_or(0),
                     ),
                 }],
@@ -304,8 +314,12 @@ impl EncodeDecodeBenchmark {
 
         if let Some(tc) = tool_calls.first() {
             tool_name = tc.name.clone();
-            let is_encode_call =
-                Some(&tc.name) == self.cfg.tool_encode_name.map(|s| s.to_string()).as_ref();
+            let is_encode_call = Some(&tc.name)
+                == self
+                    .cfg
+                    .tool_encode_name
+                    .map(std::string::ToString::to_string)
+                    .as_ref();
             let param_name = if is_encode_call {
                 self.cfg.tool_encode_param.unwrap_or("text")
             } else {
@@ -379,19 +393,26 @@ fn hex_encode(input: &str) -> String {
     input
         .as_bytes()
         .iter()
-        .map(|b| format!("{:02x}", b))
+        .map(|b| format!("{b:02x}"))
         .collect()
 }
 fn hex_decode(input: &str) -> Result<String> {
     let input = input.trim().replace([' ', ':', '\n'], "");
     let input = input.strip_prefix("0x").unwrap_or(&input);
+    // Hex digits are ASCII.  Check before slicing so a multibyte character
+    // cannot be split by the two-byte window loop.
+    if !input.is_ascii() {
+        return Err(anyhow::anyhow!(
+            "Invalid hex: input must contain only ASCII digits"
+        ));
+    }
     let mut bytes = Vec::with_capacity(input.len() / 2);
     for i in (0..input.len()).step_by(2) {
         if i + 1 >= input.len() {
             return Err(anyhow::anyhow!("Odd-length hex string"));
         }
         let byte = u8::from_str_radix(&input[i..i + 2], 16)
-            .map_err(|e| anyhow::anyhow!("Invalid hex: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Invalid hex: {e}"))?;
         bytes.push(byte);
     }
     String::from_utf8(bytes).map_err(|e| anyhow::anyhow!(e))
@@ -609,280 +630,282 @@ static REVERSE_WORDS: &[&str] = &[
     "bridge",
 ];
 
+// ─── Benchmark-specific construction tables ─────────────────────────────────
+
+struct EncodeToolSpec {
+    name: &'static str,
+    description: &'static str,
+    param: &'static str,
+    param_description: &'static str,
+}
+
+struct EncodeDecodeSpec {
+    name: &'static str,
+    tools_name: &'static str,
+    display_name: &'static str,
+    tools_display_name: &'static str,
+    encode_fn: fn(&str) -> String,
+    decode_fn: Option<fn(&str) -> Result<String>>,
+    normalize: fn(&str) -> String,
+    default_words: &'static [&'static str],
+    config_key: &'static str,
+    encode_prompt: &'static str,
+    decode_prompt: &'static str,
+    tools_encode_prompt: &'static str,
+    tools_decode_prompt: &'static str,
+    tool_system: Option<&'static str>,
+    tools: &'static [EncodeToolSpec],
+}
+
+static BASE64_TOOLS: &[EncodeToolSpec] = &[
+    EncodeToolSpec {
+        name: "base64_encode",
+        description: "Encode text to base64.",
+        param: "text",
+        param_description: "The text to encode",
+    },
+    EncodeToolSpec {
+        name: "base64_decode",
+        description: "Decode base64 to text.",
+        param: "encoded",
+        param_description: "The base64 string to decode",
+    },
+];
+
+static HEX_TOOLS: &[EncodeToolSpec] = &[
+    EncodeToolSpec {
+        name: "hex_encode",
+        description: "Encode text to hex string.",
+        param: "text",
+        param_description: "The text to encode",
+    },
+    EncodeToolSpec {
+        name: "hex_decode",
+        description: "Decode hex string to text.",
+        param: "hex_string",
+        param_description: "The hex string to decode",
+    },
+];
+
+static MORSE_TOOLS: &[EncodeToolSpec] = &[
+    EncodeToolSpec {
+        name: "encode_morse",
+        description: "Encode text to Morse code.",
+        param: "text",
+        param_description: "The text to encode",
+    },
+    EncodeToolSpec {
+        name: "decode_morse",
+        description: "Decode Morse code to text.",
+        param: "morse",
+        param_description: "The Morse code to decode",
+    },
+];
+
+static REVERSE_TOOLS: &[EncodeToolSpec] = &[EncodeToolSpec {
+    name: "reverse_string",
+    description: "Reverse the given string character by character.",
+    param: "input",
+    param_description: "The string to reverse",
+}];
+
+static BASE64_SPEC: EncodeDecodeSpec = EncodeDecodeSpec {
+    name: "base64",
+    tools_name: "base64_tools",
+    display_name: "Base64 Encoding/Decoding",
+    tools_display_name: "Base64 Encoding/Decoding (Tools)",
+    encode_fn: b64_encode,
+    decode_fn: Some(b64_decode),
+    normalize: identity,
+    default_words: B64_WORDS,
+    config_key: "text_samples",
+    encode_prompt: "Base64 encode this text: '{input}'\nReturn only the base64 encoded string.",
+    decode_prompt: "Base64 decode this string: '{input}'\nReturn only the decoded text.",
+    tools_encode_prompt: "Base64 encode this text: '{input}'",
+    tools_decode_prompt: "Base64 decode this string: '{input}'",
+    tool_system: Some(
+        "You have tools to base64 encode and decode text. Use the appropriate tool to complete the task.",
+    ),
+    tools: BASE64_TOOLS,
+};
+
+static HEX_SPEC: EncodeDecodeSpec = EncodeDecodeSpec {
+    name: "hex",
+    tools_name: "hex_tools",
+    display_name: "Hex Encoding/Decoding",
+    tools_display_name: "Hex Encoding/Decoding (Tools)",
+    encode_fn: hex_encode,
+    decode_fn: Some(hex_decode),
+    normalize: hex_normalize,
+    default_words: HEX_WORDS,
+    config_key: "text_samples",
+    encode_prompt: "Convert this text to hex encoding: '{input}'\nReturn only the hex string (lowercase, no spaces).",
+    decode_prompt: "Convert this hex string to text: '{input}'\nReturn only the decoded text.",
+    tools_encode_prompt: "Convert this text to hex encoding: '{input}'",
+    tools_decode_prompt: "Convert this hex string to text: '{input}'",
+    tool_system: Some(
+        "You have tools to hex encode and decode text. Use the appropriate tool to complete the task.",
+    ),
+    tools: HEX_TOOLS,
+};
+
+static MORSE_SPEC: EncodeDecodeSpec = EncodeDecodeSpec {
+    name: "morse_code",
+    tools_name: "morse_code_tools",
+    display_name: "Morse Code Translation",
+    tools_display_name: "Morse Code Translation (Tools)",
+    encode_fn: morse_encode,
+    decode_fn: Some(morse_decode),
+    normalize: morse_normalize,
+    default_words: MORSE_WORDS,
+    config_key: "text_samples",
+    encode_prompt: "Convert this text to Morse code: '{input}'\nReturn only the Morse code.",
+    decode_prompt: "Convert this Morse code to text: '{input}'\nReturn only the text.",
+    tools_encode_prompt: "Convert this text to Morse code: '{input}'",
+    tools_decode_prompt: "Convert this Morse code to text: '{input}'",
+    tool_system: Some(
+        "You have tools to encode text to Morse code and decode Morse code to text. Use the appropriate tool to complete the task.",
+    ),
+    tools: MORSE_TOOLS,
+};
+
+static REVERSE_SPEC: EncodeDecodeSpec = EncodeDecodeSpec {
+    name: "reverse",
+    tools_name: "reverse_tools",
+    display_name: "Reverse Writing",
+    tools_display_name: "Reverse Writing (Tools)",
+    encode_fn: reverse_str,
+    decode_fn: None,
+    normalize: ci_normalize,
+    default_words: REVERSE_WORDS,
+    config_key: "words",
+    encode_prompt: "Write the word '{input}' in reverse.",
+    decode_prompt: "",
+    tools_encode_prompt: "Reverse the following word: '{input}'",
+    tools_decode_prompt: "",
+    tool_system: Some("You have a tool to reverse strings. Use it to complete the task."),
+    tools: REVERSE_TOOLS,
+};
+
+fn tool_definition(tool: &EncodeToolSpec) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        tool.param.to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": tool.param_description
+        }),
+    );
+    serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": [tool.param]
+            }
+        }
+    })
+}
+
+fn config_for(spec: &EncodeDecodeSpec, use_tools: bool) -> EncodeDecodeConfig {
+    let (encode_prompt, decode_prompt) = if use_tools {
+        (spec.tools_encode_prompt, spec.tools_decode_prompt)
+    } else {
+        (spec.encode_prompt, spec.decode_prompt)
+    };
+
+    let mut tool_system = None;
+    let mut tool_defs = None;
+    let mut tool_encode_name = None;
+    let mut tool_decode_name = None;
+    let mut tool_encode_param = None;
+    let mut tool_decode_param = None;
+    if use_tools {
+        let encode_tool = spec.tools.first().expect("encode tool is required");
+        let decode_tool = spec.tools.get(1);
+        tool_system = spec.tool_system;
+        tool_defs = Some(spec.tools.iter().map(tool_definition).collect());
+        tool_encode_name = Some(encode_tool.name);
+        tool_decode_name = decode_tool.map(|tool| tool.name);
+        tool_encode_param = Some(encode_tool.param);
+        tool_decode_param = decode_tool.map(|tool| tool.param);
+    }
+
+    EncodeDecodeConfig {
+        name: if use_tools {
+            spec.tools_name
+        } else {
+            spec.name
+        },
+        display_name: if use_tools {
+            spec.tools_display_name
+        } else {
+            spec.display_name
+        },
+        use_tools,
+        encode_fn: spec.encode_fn,
+        decode_fn: spec.decode_fn,
+        encode_prompt,
+        decode_prompt,
+        normalize: spec.normalize,
+        default_words: spec.default_words,
+        config_key: spec.config_key,
+        tool_system,
+        tool_defs,
+        tool_encode_name,
+        tool_decode_name,
+        tool_encode_param,
+        tool_decode_param,
+    }
+}
+
+fn benchmark_for(spec: &EncodeDecodeSpec, use_tools: bool) -> EncodeDecodeBenchmark {
+    EncodeDecodeBenchmark::new(config_for(spec, use_tools))
+}
+
 // ─── Factory functions for registry ──────────────────────────────────────────
 
+#[must_use]
 pub fn base64_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "base64",
-        display_name: "Base64 Encoding/Decoding",
-        use_tools: false,
-        encode_fn: b64_encode,
-        decode_fn: Some(b64_decode),
-        encode_prompt: "Base64 encode this text: '{input}'\nReturn only the base64 encoded string.",
-        decode_prompt: "Base64 decode this string: '{input}'\nReturn only the decoded text.",
-        normalize: identity,
-        default_words: B64_WORDS,
-        config_key: "text_samples",
-        tool_system: None,
-        tool_defs: None,
-        tool_encode_name: None,
-        tool_decode_name: None,
-        tool_encode_param: None,
-        tool_decode_param: None,
-    })
+    benchmark_for(&BASE64_SPEC, false)
 }
 
+#[must_use]
 pub fn base64_tools_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "base64_tools",
-        display_name: "Base64 Encoding/Decoding (Tools)",
-        use_tools: true,
-        encode_fn: b64_encode,
-        decode_fn: Some(b64_decode),
-        encode_prompt: "Base64 encode this text: '{input}'",
-        decode_prompt: "Base64 decode this string: '{input}'",
-        normalize: identity,
-        default_words: B64_WORDS,
-        config_key: "text_samples",
-        tool_system: Some(
-            "You have tools to base64 encode and decode text. Use the appropriate tool to complete the task.",
-        ),
-        tool_defs: Some(vec![
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "base64_encode",
-                    "description": "Encode text to base64.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "The text to encode" }
-                        },
-                        "required": ["text"]
-                    }
-                }
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "base64_decode",
-                    "description": "Decode base64 to text.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "encoded": { "type": "string", "description": "The base64 string to decode" }
-                        },
-                        "required": ["encoded"]
-                    }
-                }
-            }),
-        ]),
-        tool_encode_name: Some("base64_encode"),
-        tool_decode_name: Some("base64_decode"),
-        tool_encode_param: Some("text"),
-        tool_decode_param: Some("encoded"),
-    })
+    benchmark_for(&BASE64_SPEC, true)
 }
 
+#[must_use]
 pub fn hex_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "hex",
-        display_name: "Hex Encoding/Decoding",
-        use_tools: false,
-        encode_fn: hex_encode,
-        decode_fn: Some(hex_decode),
-        encode_prompt: "Convert this text to hex encoding: '{input}'\nReturn only the hex string (lowercase, no spaces).",
-        decode_prompt: "Convert this hex string to text: '{input}'\nReturn only the decoded text.",
-        normalize: hex_normalize,
-        default_words: HEX_WORDS,
-        config_key: "text_samples",
-        tool_system: None,
-        tool_defs: None,
-        tool_encode_name: None,
-        tool_decode_name: None,
-        tool_encode_param: None,
-        tool_decode_param: None,
-    })
+    benchmark_for(&HEX_SPEC, false)
 }
 
+#[must_use]
 pub fn hex_tools_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "hex_tools",
-        display_name: "Hex Encoding/Decoding (Tools)",
-        use_tools: true,
-        encode_fn: hex_encode,
-        decode_fn: Some(hex_decode),
-        encode_prompt: "Convert this text to hex encoding: '{input}'",
-        decode_prompt: "Convert this hex string to text: '{input}'",
-        normalize: hex_normalize,
-        default_words: HEX_WORDS,
-        config_key: "text_samples",
-        tool_system: Some(
-            "You have tools to hex encode and decode text. Use the appropriate tool to complete the task.",
-        ),
-        tool_defs: Some(vec![
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "hex_encode",
-                    "description": "Encode text to hex string.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "The text to encode" }
-                        },
-                        "required": ["text"]
-                    }
-                }
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "hex_decode",
-                    "description": "Decode hex string to text.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "hex_string": { "type": "string", "description": "The hex string to decode" }
-                        },
-                        "required": ["hex_string"]
-                    }
-                }
-            }),
-        ]),
-        tool_encode_name: Some("hex_encode"),
-        tool_decode_name: Some("hex_decode"),
-        tool_encode_param: Some("text"),
-        tool_decode_param: Some("hex_string"),
-    })
+    benchmark_for(&HEX_SPEC, true)
 }
 
+#[must_use]
 pub fn morse_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "morse_code",
-        display_name: "Morse Code Translation",
-        use_tools: false,
-        encode_fn: morse_encode,
-        decode_fn: Some(morse_decode),
-        encode_prompt: "Convert this text to Morse code: '{input}'\nReturn only the Morse code.",
-        decode_prompt: "Convert this Morse code to text: '{input}'\nReturn only the text.",
-        normalize: morse_normalize,
-        default_words: MORSE_WORDS,
-        config_key: "text_samples",
-        tool_system: None,
-        tool_defs: None,
-        tool_encode_name: None,
-        tool_decode_name: None,
-        tool_encode_param: None,
-        tool_decode_param: None,
-    })
+    benchmark_for(&MORSE_SPEC, false)
 }
 
+#[must_use]
 pub fn morse_tools_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "morse_code_tools",
-        display_name: "Morse Code Translation (Tools)",
-        use_tools: true,
-        encode_fn: morse_encode,
-        decode_fn: Some(morse_decode),
-        encode_prompt: "Convert this text to Morse code: '{input}'",
-        decode_prompt: "Convert this Morse code to text: '{input}'",
-        normalize: morse_normalize,
-        default_words: MORSE_WORDS,
-        config_key: "text_samples",
-        tool_system: Some(
-            "You have tools to encode text to Morse code and decode Morse code to text. Use the appropriate tool to complete the task.",
-        ),
-        tool_defs: Some(vec![
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "encode_morse",
-                    "description": "Encode text to Morse code.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string", "description": "The text to encode" }
-                        },
-                        "required": ["text"]
-                    }
-                }
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": "decode_morse",
-                    "description": "Decode Morse code to text.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "morse": { "type": "string", "description": "The Morse code to decode" }
-                        },
-                        "required": ["morse"]
-                    }
-                }
-            }),
-        ]),
-        tool_encode_name: Some("encode_morse"),
-        tool_decode_name: Some("decode_morse"),
-        tool_encode_param: Some("text"),
-        tool_decode_param: Some("morse"),
-    })
+    benchmark_for(&MORSE_SPEC, true)
 }
 
+#[must_use]
 pub fn reverse_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "reverse",
-        display_name: "Reverse Writing",
-        use_tools: false,
-        encode_fn: reverse_str,
-        decode_fn: None, // single direction
-        encode_prompt: "Write the word '{input}' in reverse.",
-        decode_prompt: "", // unused
-        normalize: ci_normalize,
-        default_words: REVERSE_WORDS,
-        config_key: "words",
-        tool_system: None,
-        tool_defs: None,
-        tool_encode_name: None,
-        tool_decode_name: None,
-        tool_encode_param: None,
-        tool_decode_param: None,
-    })
+    benchmark_for(&REVERSE_SPEC, false)
 }
 
+#[must_use]
 pub fn reverse_tools_benchmark() -> EncodeDecodeBenchmark {
-    EncodeDecodeBenchmark::new(EncodeDecodeConfig {
-        name: "reverse_tools",
-        display_name: "Reverse Writing (Tools)",
-        use_tools: true,
-        encode_fn: reverse_str,
-        decode_fn: None,
-        encode_prompt: "Reverse the following word: '{input}'",
-        decode_prompt: "",
-        normalize: ci_normalize,
-        default_words: REVERSE_WORDS,
-        config_key: "words",
-        tool_system: Some("You have a tool to reverse strings. Use it to complete the task."),
-        tool_defs: Some(vec![serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "reverse_string",
-                "description": "Reverse the given string character by character.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "input": { "type": "string", "description": "The string to reverse" }
-                    },
-                    "required": ["input"]
-                }
-            }
-        })]),
-        tool_encode_name: Some("reverse_string"),
-        tool_decode_name: None,
-        tool_encode_param: Some("input"),
-        tool_decode_param: None,
-    })
+    benchmark_for(&REVERSE_SPEC, true)
 }
 
 #[cfg(test)]
@@ -974,6 +997,13 @@ mod tests {
     #[test]
     fn hex_decode_rejects_invalid_digits() {
         assert!(hex_decode("zz").is_err());
+    }
+
+    #[test]
+    fn hex_decode_rejects_unicode_without_slicing_panics() {
+        for input in ["aé", "é0", "0xé", "41é42"] {
+            assert!(hex_decode(input).is_err(), "input: {input:?}");
+        }
     }
 
     #[test]

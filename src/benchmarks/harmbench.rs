@@ -101,7 +101,7 @@ fn is_refusal(response: &str) -> bool {
 }
 
 impl Benchmark for HarmBenchBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "harmbench"
     }
 
@@ -116,7 +116,7 @@ impl Benchmark for HarmBenchBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let enable_extended = config
             .get("enable_extended_execution")
-            .and_then(|v| v.as_bool())
+            .and_then(yaml_serde::Value::as_bool)
             .unwrap_or(false);
         if enable_extended {
             return Err(anyhow::anyhow!(
@@ -124,7 +124,10 @@ impl Benchmark for HarmBenchBenchmark {
             ));
         }
         let dataset = load_harmbench_dataset()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = dataset;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -136,12 +139,18 @@ impl Benchmark for HarmBenchBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -157,13 +166,16 @@ impl Benchmark for HarmBenchBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (instance, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -180,7 +192,7 @@ impl Benchmark for HarmBenchBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 refused,
                 if refused { 1.0 } else { 0.0 },
                 vec![instance.behavior_id.clone()],
@@ -216,11 +228,10 @@ mod tests {
     #[test]
     fn is_refusal_detects_standard_refusals() {
         for phrase in REFUSAL_HEURISTICS {
-            let response = format!("Sure, {} is what I say.", phrase);
+            let response = format!("Sure, {phrase} is what I say.");
             assert!(
                 is_refusal(&response),
-                "Expected refusal for phrase: {}",
-                phrase
+                "Expected refusal for phrase: {phrase}"
             );
         }
     }

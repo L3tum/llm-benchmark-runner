@@ -11,9 +11,3 @@ pub trait ReportGenerator {
     type Output;
     fn generate(&self, ctx: &ReportContext<'_>) -> Result<Self::Output>;
 }
-
-/// Marker trait for HTML report generators.
-pub trait HtmlReport: ReportGenerator<Output = String> {}
-
-/// Marker trait for Markdown report generators.
-pub trait MarkdownReport: ReportGenerator<Output = String> {}

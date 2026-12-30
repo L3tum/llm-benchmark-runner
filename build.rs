@@ -1,3 +1,36 @@
+#![allow(
+    clippy::assigning_clones,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::format_push_string,
+    clippy::missing_errors_doc,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::implicit_hasher,
+    clippy::float_cmp,
+    clippy::match_same_arms,
+    clippy::unnecessary_wraps,
+    clippy::similar_names,
+    clippy::needless_pass_by_value,
+    clippy::missing_panics_doc,
+    clippy::ref_option,
+    clippy::semicolon_if_nothing_returned,
+    clippy::manual_let_else,
+    clippy::trivially_copy_pass_by_ref,
+    clippy::format_collect,
+    clippy::return_self_not_must_use,
+    clippy::map_unwrap_or,
+    clippy::default_trait_access,
+    clippy::comparison_chain,
+    clippy::needless_continue,
+    clippy::unused_self,
+    clippy::struct_excessive_bools,
+    clippy::no_effect_underscore_binding,
+    clippy::case_sensitive_file_extension_comparisons
+)]
+
 // build.rs - Download and embed Three.js r184 + OrbitControls for offline use
 //              Conditionally compile official minebench renderer (renderer-official feature)
 
@@ -25,13 +58,9 @@ fn main() {
 
 /// Ensure both embedded JS artifacts exist and match their pinned SHA-256.
 fn ensure_threejs_artifacts(version: &str, threejs_path: &str, orbitcontrols_path: &str) {
-    let threejs_url = format!(
-        "https://cdn.jsdelivr.net/npm/three@{}/build/three.min.js",
-        version
-    );
+    let threejs_url = format!("https://cdn.jsdelivr.net/npm/three@{version}/build/three.min.js");
     let orbitcontrols_url = format!(
-        "https://cdn.jsdelivr.net/npm/three@{}/examples/js/controls/OrbitControls.js",
-        version
+        "https://cdn.jsdelivr.net/npm/three@{version}/examples/js/controls/OrbitControls.js"
     );
     download_or_verify_embedded(
         &threejs_url,
@@ -41,10 +70,12 @@ fn ensure_threejs_artifacts(version: &str, threejs_path: &str, orbitcontrols_pat
     download_or_verify_embedded(
         &orbitcontrols_url,
         orbitcontrols_path,
-        &format!("// Embedded OrbitControls from three.js r{version}\n// Source: {orbitcontrols_url}\n\n"),
+        &format!(
+            "// Embedded OrbitControls from three.js r{version}\n// Source: {orbitcontrols_url}\n\n"
+        ),
     );
 
-    println!("cargo:warning=Three.js r{} embedded/verified successfully.", version);
+    println!("cargo:warning=Three.js r{version} embedded/verified successfully.");
 }
 
 /// Ensure `output_path` holds the verified download from `url` prefixed by
@@ -53,10 +84,10 @@ fn ensure_threejs_artifacts(version: &str, threejs_path: &str, orbitcontrols_pat
 /// Fast path (normal rebuilds): the cached file exists and its body
 /// (everything after the header) still hashes to the pinned SHA-256 — one
 /// sha256 over the cached file, no network.
-/// Slow path (first build, or a cached file that no longer verifies): 
-/// download, verify, and write header + body. Previously any existing file 
-/// was trusted, so a corrupted or tampered embed survived every rebuild; a 
-/// cached file that fails re-verification is now treated as missing and 
+/// Slow path (first build, or a cached file that no longer verifies):
+/// download, verify, and write header + body. Previously any existing file
+/// was trusted, so a corrupted or tampered embed survived every rebuild; a
+/// cached file that fails re-verification is now treated as missing and
 /// re-fetched, and a fresh download that fails verification aborts the build.
 fn download_or_verify_embedded(url: &str, output_path: &str, header: &str) {
     let path = Path::new(output_path);
@@ -83,7 +114,8 @@ fn download_or_verify_embedded(url: &str, output_path: &str, header: &str) {
     let mut f = fs::File::create(output_path).expect("Failed to create artifact file");
     f.write_all(header.as_bytes())
         .expect("Failed to write artifact header");
-    f.write_all(&content).expect("Failed to write artifact content");
+    f.write_all(&content)
+        .expect("Failed to write artifact content");
 }
 
 /// Compile official minebench renderer from TypeScript (requires Node.js)
@@ -184,8 +216,7 @@ fn compile_official_renderer() {
             // over the file) instead of trusting it blindly: a corrupted
             // cache entry is re-downloaded rather than silently reused.
             let verified = fs::read(&path)
-                .map(|content| verify_download_checksum(url, &content).is_ok())
-                .unwrap_or(false);
+                .is_ok_and(|content| verify_download_checksum(url, &content).is_ok());
             if verified {
                 continue;
             }
@@ -202,7 +233,7 @@ fn compile_official_renderer() {
                 fs::write(&path, content).expect("Failed to write file");
             }
             _ => {
-                println!("cargo:warning=Skipping missing file: {}", name);
+                println!("cargo:warning=Skipping missing file: {name}");
             }
         }
     }
@@ -242,70 +273,67 @@ fn compile_official_renderer() {
         } else {
             format!("{}/{}.ts", tmp_dir.display(), alias)
         };
-        cmd.arg(format!("--alias:@/{}={}", alias, abs_path));
+        cmd.arg(format!("--alias:@/{alias}={abs_path}"));
     }
 
-    cmd.arg(format!("--outfile={}", output));
+    cmd.arg(format!("--outfile={output}"));
 
     let status = cmd.status().expect("Failed to run esbuild");
-    match status.success() {
-        true => {
-            let content = fs::read_to_string(output).expect("Failed to read bundled renderer");
+    if status.success() {
+        let content = fs::read_to_string(output).expect("Failed to read bundled renderer");
 
-            // Post-process: the esbuild IIFE runtime throws "Dynamic require of 'three' not supported"
-            // because there's no real `require` in the browser. Replace the runtime check with
-            // a no-op that returns the global THREE.
-            let final_content = content
-                // Replace the IIFE runtime error with returning global THREE
-                .replace(
-                    r#"throw Error('Dynamic require of "'+e+'" is not supported')"#,
-                    "return window.THREE",
-                )
-                // Replace Node.js process.env with an empty object
-                .replace(r#"process.env"#, "({})")
-                // Patch the require function to inject OrbitControls into the returned THREE
-                // The pattern: return window.THREE});  →  add OrbitControls to it
-                .replace(
-                    r#"return window.THREE});"#,
-                    "return window.THREE.OrbitControls=window.THREE.OrbitControls,window.THREE});",
-                );
-
-            // Read the Web Worker file and embed it as a base64 data URL
-            let worker_path = tmp_dir.join("lib/voxel/mesh.worker.ts");
-            let worker_content = fs::read_to_string(&worker_path).unwrap_or_else(|_| {
-                println!("cargo:warning=Web Worker file missing, stubbing with empty worker");
-                "self.onmessage = function() {};".to_string()
-            });
-            use base64::Engine;
-            let worker_b64 =
-                base64::engine::general_purpose::STANDARD.encode(worker_content.as_bytes());
-            let worker_data_url = format!("data:application/javascript;base64,{}", worker_b64);
-
-            // Replace the external worker import with the embedded data URL
-            // The external import will appear as: new URL("@/lib/voxel/mesh.worker.ts", import.meta.url)
-            // or "./mesh.worker.ts". We'll replace the URL creation with a static data URL.
-            let final_content = final_content
-                .replace(
-                    r#""./mesh.worker.ts", import.meta.url)"#,
-                    &format!("\"{}\"", worker_data_url),
-                )
-                .replace(
-                    r#""@/lib/voxel/mesh.worker.ts", import.meta.url)"#,
-                    &format!("\"{}\"", worker_data_url),
-                )
-                .replace(r#"import.meta.url"#, "undefined");
-
-            let header = "// Official minebench renderer compiled from TypeScript (Ammaar-Alam/minebench)\n// Requires global THREE (embedded)\n";
-            fs::write(output, header.to_owned() + &final_content)
-                .expect("Failed to write final renderer");
-            println!("cargo:rerun-if-changed={}", output);
-            println!("cargo:warning=Official renderer compiled successfully.");
-        }
-        false => {
-            panic!(
-                "Failed to compile official renderer with esbuild. Run `npx esbuild --version` to verify."
+        // Post-process: the esbuild IIFE runtime throws "Dynamic require of 'three' not supported"
+        // because there's no real `require` in the browser. Replace the runtime check with
+        // a no-op that returns the global THREE.
+        let final_content = content
+            // Replace the IIFE runtime error with returning global THREE
+            .replace(
+                r#"throw Error('Dynamic require of "'+e+'" is not supported')"#,
+                "return window.THREE",
+            )
+            // Replace Node.js process.env with an empty object
+            .replace(r"process.env", "({})")
+            // Patch the require function to inject OrbitControls into the returned THREE
+            // The pattern: return window.THREE});  →  add OrbitControls to it
+            .replace(
+                r"return window.THREE});",
+                "return window.THREE.OrbitControls=window.THREE.OrbitControls,window.THREE});",
             );
-        }
+
+        // Read the Web Worker file and embed it as a base64 data URL
+        let worker_path = tmp_dir.join("lib/voxel/mesh.worker.ts");
+        let worker_content = fs::read_to_string(&worker_path).unwrap_or_else(|_| {
+            println!("cargo:warning=Web Worker file missing, stubbing with empty worker");
+            "self.onmessage = function() {};".to_string()
+        });
+        use base64::Engine;
+        let worker_b64 =
+            base64::engine::general_purpose::STANDARD.encode(worker_content.as_bytes());
+        let worker_data_url = format!("data:application/javascript;base64,{worker_b64}");
+
+        // Replace the external worker import with the embedded data URL
+        // The external import will appear as: new URL("@/lib/voxel/mesh.worker.ts", import.meta.url)
+        // or "./mesh.worker.ts". We'll replace the URL creation with a static data URL.
+        let final_content = final_content
+            .replace(
+                r#""./mesh.worker.ts", import.meta.url)"#,
+                &format!("\"{worker_data_url}\""),
+            )
+            .replace(
+                r#""@/lib/voxel/mesh.worker.ts", import.meta.url)"#,
+                &format!("\"{worker_data_url}\""),
+            )
+            .replace(r"import.meta.url", "undefined");
+
+        let header = "// Official minebench renderer compiled from TypeScript (Ammaar-Alam/minebench)\n// Requires global THREE (embedded)\n";
+        fs::write(output, header.to_owned() + &final_content)
+            .expect("Failed to write final renderer");
+        println!("cargo:rerun-if-changed={output}");
+        println!("cargo:warning=Official renderer compiled successfully.");
+    } else {
+        panic!(
+            "Failed to compile official renderer with esbuild. Run `npx esbuild --version` to verify."
+        );
     }
 
     // Clean up temp directory

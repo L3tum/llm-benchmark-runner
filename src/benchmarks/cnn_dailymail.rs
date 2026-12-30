@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 /// CNN/Daily Mail benchmark with ROUGE-based faithfulness proxy.
 ///
-/// NOTE: The XSum Faithfulness dataset (EdinburghNLP/xsum_faithfulness) provides human-annotated
+/// NOTE: The `XSum` Faithfulness dataset (`EdinburghNLP/xsum_faithfulness`) provides human-annotated
 /// hallucination spans. Since it is gated, we use ROUGE overlap with the human-written highlights
 /// as a faithfulness proxy — a summary that closely matches the faithful reference is likely faithful.
 pub struct CnnDailyMailBenchmark {
@@ -65,8 +65,7 @@ fn load_cnn_dailymail_data(cache_dir: &Path, url: &str) -> Result<Vec<CnnDmItem>
             .and_then(|content| {
                 serde_json::from_str(&content)
                     .with_context(|| format!("parse cached CNN/DM {}", path.display()))
-            })
-        {
+            }) {
             Ok(items) => return Ok(items),
             Err(e) => eprintln!(
                 "  Warning: CNN/DM cache corrupt, redownloading ({}: {})",
@@ -80,7 +79,7 @@ fn load_cnn_dailymail_data(cache_dir: &Path, url: &str) -> Result<Vec<CnnDmItem>
         .with_context(|| format!("create CNN/DM cache dir {}", cache_dir.display()))?;
     println!("  Downloading CNN/Daily Mail dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .with_context(|| format!("download CNN/DM from {}", url))?;
+        .with_context(|| format!("download CNN/DM from {url}"))?;
     let items: Vec<CnnDmItem> = rows
         .iter()
         .map(|r| CnnDmItem {
@@ -105,7 +104,7 @@ fn load_cnn_dailymail_data(cache_dir: &Path, url: &str) -> Result<Vec<CnnDmItem>
 }
 
 impl Benchmark for CnnDailyMailBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "cnn_dailymail"
     }
 
@@ -122,12 +121,18 @@ impl Benchmark for CnnDailyMailBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -138,7 +143,10 @@ impl Benchmark for CnnDailyMailBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_cnn_dailymail()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -152,13 +160,16 @@ impl Benchmark for CnnDailyMailBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -180,7 +191,7 @@ impl Benchmark for CnnDailyMailBenchmark {
         let (r1, r2, r_l) = compute_rouge_scores(reference, prediction);
 
         Ok(Some(
-            TaskResult::new(format!("task-{}", idx), false, r1, vec![]).with_metadata(Some(
+            TaskResult::new(format!("task-{idx}"), false, r1, vec![]).with_metadata(Some(
                 serde_json::json!({
                     "rouge1": r1,
                     "rouge2": r2,
@@ -201,23 +212,31 @@ impl Benchmark for CnnDailyMailBenchmark {
                 let total = per_task.len() as i64;
                 let r1: f64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("rouge1").and_then(|v| v.as_f64()))
+                    .filter_map(|t| t.get("rouge1").and_then(serde_json::Value::as_f64))
                     .sum();
                 let r2: f64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("rouge2").and_then(|v| v.as_f64()))
+                    .filter_map(|t| t.get("rouge2").and_then(serde_json::Value::as_f64))
                     .sum();
                 let rl: f64 = per_task
                     .iter()
-                    .filter_map(|t| t.get("rouge_l").and_then(|v| v.as_f64()))
+                    .filter_map(|t| t.get("rouge_l").and_then(serde_json::Value::as_f64))
                     .sum();
                 (total, r1, r2, rl)
             } else {
                 (
-                    raw.get("total").and_then(|v| v.as_i64()).unwrap_or(0),
-                    raw.get("rouge1").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    raw.get("rouge2").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    raw.get("rouge_l").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    raw.get("total")
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or(0),
+                    raw.get("rouge1")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0),
+                    raw.get("rouge2")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0),
+                    raw.get("rouge_l")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0),
                 )
             }
         };
@@ -282,7 +301,7 @@ impl Benchmark for CnnDailyMailBenchmark {
     }
 }
 
-fn compute_rouge_scores(reference: &str, prediction: &str) -> (f64, f64, f64) {
+pub(super) fn compute_rouge_scores(reference: &str, prediction: &str) -> (f64, f64, f64) {
     let ref_lower = reference.to_lowercase();
     let pred_lower = prediction.to_lowercase();
     let ref_tokens: Vec<&str> = ref_lower.split_whitespace().collect();
@@ -326,11 +345,11 @@ fn compute_rouge_n(reference: &[&str], prediction: &[&str], n: usize) -> f64 {
     }
 }
 
-fn ngrams<'a>(tokens: &'a [&'a str], n: usize) -> Vec<Vec<&'a str>> {
+pub(super) fn ngrams<'a>(tokens: &'a [&'a str], n: usize) -> Vec<Vec<&'a str>> {
     if tokens.len() < n {
         return vec![tokens.to_vec()];
     }
-    tokens.windows(n).map(|w| w.to_vec()).collect()
+    tokens.windows(n).map(<[&str]>::to_vec).collect()
 }
 
 fn compute_rouge_l(reference: &[&str], prediction: &[&str]) -> f64 {
@@ -591,7 +610,11 @@ mod tests {
     fn corrupt_cache_triggers_redownload_cnn_dailymail() {
         let tmp = tempfile::tempdir().unwrap();
         let cache_dir = tmp.path().to_path_buf();
-        fs::write(cache_dir.join("cnn_dailymail.json"), b"truncated \x01\x02 junk").unwrap();
+        fs::write(
+            cache_dir.join("cnn_dailymail.json"),
+            b"truncated \x01\x02 junk",
+        )
+        .unwrap();
 
         let mut server = mockito::Server::new();
         let mock = server
@@ -605,10 +628,7 @@ mod tests {
         // the fake body is not a parquet file, so the error surfaces instead.
         let err = load_cnn_dailymail_data(&cache_dir, &url).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(
-            msg.contains("CNN"),
-            "error should name the dataset: {msg}"
-        );
+        assert!(msg.contains("CNN"), "error should name the dataset: {msg}");
         mock.assert(); // proves the download was attempted (redownload path)
     }
 

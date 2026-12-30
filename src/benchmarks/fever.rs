@@ -80,7 +80,7 @@ fn load_fever_dataset() -> Vec<FeverItem> {
 }
 
 impl Benchmark for FeverBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "fever"
     }
 
@@ -97,12 +97,18 @@ impl Benchmark for FeverBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -113,7 +119,10 @@ impl Benchmark for FeverBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_fever_dataset();
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -127,13 +136,16 @@ impl Benchmark for FeverBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -145,7 +157,7 @@ impl Benchmark for FeverBenchmark {
 
         let system_prompt = "You are a fact verification assistant. Given a claim, determine whether it is SUPPORTS (the claim is true based on factual knowledge), REFUTES (the claim is false), or NOT ENOUGH INFO (you cannot determine its truth from your knowledge). Respond with only one of these three labels.";
 
-        let user_prompt = r#"Claim: The Eiffel Tower is located in Paris.
+        let user_prompt = r"Claim: The Eiffel Tower is located in Paris.
 Label: SUPPORTS
 
 Claim: Water boils at 100 degrees Celsius at sea level.
@@ -164,7 +176,7 @@ Claim: A certain unverified conspiracy theory about a famous person.
 Label: NOT ENOUGH INFO
 
 Claim: {claim}
-Label:"#;
+Label:";
 
         let prompt = user_prompt.replace("{claim}", &item.claim);
         let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
@@ -178,7 +190,7 @@ Label:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 categories,
@@ -292,11 +304,7 @@ mod tests {
             let is_correct = response_upper.contains("SUPPORTS") && label == "SUPPORTS"
                 || response_upper.contains("REFUTES") && label == "REFUTES"
                 || response_upper.contains("NOT ENOUGH INFO") && label == "NOT ENOUGH INFO";
-            assert_eq!(
-                is_correct, expected,
-                "response={}, label={}",
-                response, label
-            );
+            assert_eq!(is_correct, expected, "response={response}, label={label}");
         }
     }
 

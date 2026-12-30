@@ -5,8 +5,11 @@ use crate::shared::{Artifact, BenchmarkCategory, BenchmarkResult, TaskResult};
 use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use std::fs;
-use std::path::PathBuf;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// SVG generation: flamingo moonwalking on a beach.
 pub struct SvgMoonwalkBenchmark {
@@ -22,255 +25,236 @@ pub struct SvgBikeBenchmark {
 struct SvgState {
     done: bool,
     output_dir: PathBuf,
+    #[serde(default)]
+    run_id: String,
 }
 
-const MOONWALK_PROMPT: &str = r#"Generate a valid SVG image of a flamingo moonwalking on a beach. The SVG should include:
+static NEXT_SVG_RUN: AtomicU64 = AtomicU64::new(0);
+
+fn svg_run_id(config: &yaml_serde::Value) -> String {
+    for key in ["run_id", "run_name"] {
+        if let Some(value) = config::extract_string(config, key)
+            && !value.trim().is_empty()
+        {
+            return value;
+        }
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let sequence = NEXT_SVG_RUN.fetch_add(1, Ordering::Relaxed);
+    format!("run-{}-{timestamp}-{sequence}", std::process::id())
+}
+
+fn svg_path_component(value: &str) -> String {
+    let component: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let component = if component.is_empty() || component == "." || component == ".." {
+        "unknown".to_string()
+    } else {
+        component
+    };
+    if component == value {
+        return component;
+    }
+
+    // Sanitization alone can map different model/run names to the same
+    // directory (for example `a/b` and `a?b`).  Retain a stable digest when
+    // escaping was necessary so those artifacts cannot collide.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    format!("{}-{:016x}", component, hasher.finish())
+}
+
+fn svg_output_path(output_dir: &Path, run_id: &str, model_name: &str, filename: &str) -> PathBuf {
+    let run_id = if run_id.is_empty() { "run" } else { run_id };
+    output_dir
+        .join(svg_path_component(run_id))
+        .join(svg_path_component(model_name))
+        .join(filename)
+}
+
+fn configure_svg_state(state: &mut SvgState, config: &yaml_serde::Value) -> Result<()> {
+    let output_dir =
+        config::extract_string(config, "output_dir").unwrap_or_else(|| "output".to_string());
+    let output_dir = PathBuf::from(output_dir);
+    let explicit_run_id = ["run_id", "run_name"].into_iter().find_map(|key| {
+        config::extract_string(config, key).filter(|value| !value.trim().is_empty())
+    });
+    let reuse_run_id =
+        explicit_run_id.is_none() && !state.run_id.is_empty() && state.output_dir == output_dir;
+    state.done = false;
+    state.output_dir = output_dir;
+    state.run_id = match explicit_run_id {
+        Some(run_id) => run_id,
+        None if reuse_run_id => state.run_id.clone(),
+        None => svg_run_id(config),
+    };
+    fs::create_dir_all(&state.output_dir)?;
+    Ok(())
+}
+
+const MOONWALK_PROMPT: &str = r"Generate a valid SVG image of a flamingo moonwalking on a beach. The SVG should include:
 - A flamingo with pink feathers and long legs
 - The flamingo in a moonwalking pose (one leg forward, one back)
 - A beach scene with sand and ocean in the background
 - A sunset or daytime sky
 
-The SVG must be well-formed XML, use viewBox, and render correctly. Output ONLY the SVG code, nothing else."#;
+The SVG must be well-formed XML, use viewBox, and render correctly. Output ONLY the SVG code, nothing else.";
 
-const BIKE_PROMPT: &str = r#"Generate a valid SVG image of a pelican riding a bicycle. The SVG should include:
+const BIKE_PROMPT: &str = r"Generate a valid SVG image of a pelican riding a bicycle. The SVG should include:
 - A pelican with a large beak/pouch
 - A bicycle with two wheels, handlebars, and frame
 - The pelican positioned as if riding the bike
 - A simple background (road, sky, or grass)
 
-The SVG must be well-formed XML, use viewBox, and render correctly. Output ONLY the SVG code, nothing else."#;
+The SVG must be well-formed XML, use viewBox, and render correctly. Output ONLY the SVG code, nothing else.";
 
-impl Default for SvgMoonwalkBenchmark {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(SvgState {
-                done: false,
-                output_dir: PathBuf::from("output"),
-            }),
-        }
-    }
-}
-
-impl Default for SvgBikeBenchmark {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(SvgState {
-                done: false,
-                output_dir: PathBuf::from("output"),
-            }),
-        }
-    }
-}
-
-impl Benchmark for SvgMoonwalkBenchmark {
-    fn name(&self) -> &str {
-        "svg_moonwalk"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "SVG: Flamingo Moonwalking"
-    }
-
-    fn category(&self) -> BenchmarkCategory {
-        BenchmarkCategory::Creative
-    }
-
-    fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let output_dir =
-            config::extract_string(config, "output_dir").unwrap_or_else(|| "output".to_string());
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            // Re-arm: reset the single-task cursor so each model in a
-            // multi-model run executes the benchmark (rearm_benchmarks calls
-            // pre_execute per model).
-            state.done = false;
-            state.output_dir = PathBuf::from(output_dir);
-            fs::create_dir_all(&state.output_dir)?;
-        }
-        Ok(())
-    }
-
-    fn execute_one(
-        &self,
-        model: &Model,
-        _config: &yaml_serde::Value,
-        tracker: &mut TokenTracker,
-    ) -> Result<Option<TaskResult>> {
-        let should_execute = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.done {
-                return Ok(None);
+macro_rules! impl_svg_benchmark {
+    ($ty:ty, $name:literal, $display:literal, $prompt:expr, $filename:literal) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                Self {
+                    state: Mutex::new(SvgState {
+                        done: false,
+                        output_dir: PathBuf::from("output"),
+                        run_id: String::new(),
+                    }),
+                }
             }
-            state.done = true;
-            true
-        };
-
-        if !should_execute {
-            return Ok(None);
         }
 
-        let response = tracker.chat_completion(&model.model_name, "", MOONWALK_PROMPT)?;
-
-        let svg_content = extract_svg(&response);
-
-        let output_dir = self
-            .state
-            .lock()
-            .expect(crate::shared::MUTEX_PANIC_MSG)
-            .output_dir
-            .clone();
-        let svg_path = output_dir.join("flamingo_moonwalk.svg");
-        fs::write(&svg_path, &svg_content)?;
-
-        let is_valid = validate_svg(&svg_content);
-        let pass = is_valid;
-
-        Ok(Some(
-            TaskResult::new("task-0", pass, if pass { 1.0 } else { 0.0 }, vec![]).with_metadata(
-                Some(serde_json::json!({
-                    "valid_svg": is_valid,
-                    "svg_length": svg_content.len(),
-                    "svg_path": svg_path.to_string_lossy().to_string(),
-                })),
-            ),
-        ))
-    }
-
-    fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let mut result = crate::shared::build_accuracy_report(
-            b,
-            "SVG: Flamingo Moonwalking",
-            "accuracy",
-            None,
-            None,
-        )?;
-
-        // Restore SVG artifact link from per-task metadata
-        if let Some(svg_path) = b
-            .raw
-            .get("per_task")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|t| t.get("metadata"))
-            .and_then(|m| m.get("svg_path"))
-            .and_then(|v| v.as_str())
-            && std::path::Path::new(svg_path).exists()
-        {
-            result.artifacts.push(Artifact {
-                label: "SVG Output".to_string(),
-                path: svg_path.to_string(),
-                kind: "svg".to_string(),
-            });
-        }
-
-        Ok(result)
-    }
-}
-
-impl Benchmark for SvgBikeBenchmark {
-    fn name(&self) -> &str {
-        "svg_bike"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "SVG: Pelican Riding a Bike"
-    }
-
-    fn category(&self) -> BenchmarkCategory {
-        BenchmarkCategory::Creative
-    }
-
-    fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let output_dir =
-            config::extract_string(config, "output_dir").unwrap_or_else(|| "output".to_string());
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            // Re-arm: reset the single-task cursor so each model in a
-            // multi-model run executes the benchmark (rearm_benchmarks calls
-            // pre_execute per model).
-            state.done = false;
-            state.output_dir = PathBuf::from(output_dir);
-            fs::create_dir_all(&state.output_dir)?;
-        }
-        Ok(())
-    }
-
-    fn execute_one(
-        &self,
-        model: &Model,
-        _config: &yaml_serde::Value,
-        tracker: &mut TokenTracker,
-    ) -> Result<Option<TaskResult>> {
-        let should_execute = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.done {
-                return Ok(None);
+        impl Benchmark for $ty {
+            fn name(&self) -> &str {
+                $name
             }
-            state.done = true;
-            true
-        };
 
-        if !should_execute {
-            return Ok(None);
+            fn display_name(&self) -> &'static str {
+                $display
+            }
+
+            fn category(&self) -> BenchmarkCategory {
+                BenchmarkCategory::Creative
+            }
+
+            fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                // Re-arm for each model while retaining the configured run context.
+                configure_svg_state(&mut state, config)
+            }
+
+            fn execute_one(
+                &self,
+                model: &Model,
+                _config: &yaml_serde::Value,
+                tracker: &mut TokenTracker,
+            ) -> Result<Option<TaskResult>> {
+                let should_execute = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.done {
+                        return Ok(None);
+                    }
+                    state.done = true;
+                    true
+                };
+
+                if !should_execute {
+                    return Ok(None);
+                }
+
+                let response = tracker.chat_completion(&model.model_name, "", $prompt)?;
+                let svg_content = extract_svg(&response);
+
+                let (output_dir, run_id) = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    (state.output_dir.clone(), state.run_id.clone())
+                };
+                let model_name = if model.model_name.trim().is_empty() {
+                    &model.display_name
+                } else {
+                    &model.model_name
+                };
+                let svg_path = svg_output_path(
+                    &output_dir,
+                    &run_id,
+                    model_name,
+                    $filename,
+                );
+                if let Some(parent) = svg_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&svg_path, &svg_content)?;
+
+                let is_valid = validate_svg(&svg_content);
+                let pass = is_valid;
+
+                Ok(Some(
+                    TaskResult::new("task-0", pass, if pass { 1.0 } else { 0.0 }, vec![]).with_metadata(
+                        Some(serde_json::json!({
+                            "valid_svg": is_valid,
+                            "svg_length": svg_content.len(),
+                            "svg_path": svg_path.to_string_lossy().to_string(),
+                        })),
+                    ),
+                ))
+            }
+
+            fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
+                let mut result = crate::shared::build_accuracy_report(
+                    b,
+                    $display,
+                    "accuracy",
+                    None,
+                    None,
+                )?;
+
+                // Restore SVG artifact link from per-task metadata
+                if let Some(svg_path) = b
+                    .raw
+                    .get("per_task")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|t| t.get("metadata"))
+                    .and_then(|m| m.get("svg_path"))
+                    .and_then(|v| v.as_str())
+                    && std::path::Path::new(svg_path).exists()
+                {
+                    result.artifacts.push(Artifact {
+                        label: "SVG Output".to_string(),
+                        path: svg_path.to_string(),
+                        kind: "svg".to_string(),
+                    });
+                }
+
+                Ok(result)
+            }
         }
-
-        let response = tracker.chat_completion(&model.model_name, "", BIKE_PROMPT)?;
-
-        let svg_content = extract_svg(&response);
-
-        let output_dir = self
-            .state
-            .lock()
-            .expect(crate::shared::MUTEX_PANIC_MSG)
-            .output_dir
-            .clone();
-        let svg_path = output_dir.join("pelican_bike.svg");
-        fs::write(&svg_path, &svg_content)?;
-
-        let is_valid = validate_svg(&svg_content);
-        let pass = is_valid;
-
-        Ok(Some(
-            TaskResult::new("task-0", pass, if pass { 1.0 } else { 0.0 }, vec![]).with_metadata(
-                Some(serde_json::json!({
-                    "valid_svg": is_valid,
-                    "svg_length": svg_content.len(),
-                    "svg_path": svg_path.to_string_lossy().to_string(),
-                })),
-            ),
-        ))
-    }
-
-    fn to_report_result(&self, b: &BenchmarkResult) -> Result<BenchmarkResult> {
-        let mut result = crate::shared::build_accuracy_report(
-            b,
-            "SVG: Pelican Riding a Bike",
-            "accuracy",
-            None,
-            None,
-        )?;
-
-        // Restore SVG artifact link from per-task metadata
-        if let Some(svg_path) = b
-            .raw
-            .get("per_task")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|t| t.get("metadata"))
-            .and_then(|m| m.get("svg_path"))
-            .and_then(|v| v.as_str())
-            && std::path::Path::new(svg_path).exists()
-        {
-            result.artifacts.push(Artifact {
-                label: "SVG Output".to_string(),
-                path: svg_path.to_string(),
-                kind: "svg".to_string(),
-            });
-        }
-
-        Ok(result)
-    }
+    };
 }
+
+impl_svg_benchmark!(
+    SvgMoonwalkBenchmark,
+    "svg_moonwalk",
+    "SVG: Flamingo Moonwalking",
+    MOONWALK_PROMPT,
+    "flamingo_moonwalk.svg"
+);
+impl_svg_benchmark!(
+    SvgBikeBenchmark,
+    "svg_bike",
+    "SVG: Pelican Riding a Bike",
+    BIKE_PROMPT,
+    "pelican_bike.svg"
+);
 
 /// Extract SVG content from a response, handling markdown code blocks.
 fn extract_svg(response: &str) -> String {
@@ -338,6 +322,46 @@ fn validate_svg(svg: &str) -> bool {
 mod tests {
     use super::*;
     use crate::shared::{BenchmarkResult, TaskResult};
+
+    #[test]
+    fn svg_artifact_paths_are_run_and_model_scoped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = svg_output_path(
+            tmp.path(),
+            "run/one",
+            "provider/model-a",
+            "flamingo_moonwalk.svg",
+        );
+        let second = svg_output_path(
+            tmp.path(),
+            "run/one",
+            "provider/model-b",
+            "flamingo_moonwalk.svg",
+        );
+        let other_run = svg_output_path(
+            tmp.path(),
+            "run/two",
+            "provider/model-a",
+            "flamingo_moonwalk.svg",
+        );
+        assert_ne!(first, second);
+        assert_ne!(first, other_run);
+        assert_ne!(
+            svg_output_path(tmp.path(), "run", "a/b", "x.svg"),
+            svg_output_path(tmp.path(), "run", "a?b", "x.svg")
+        );
+        for (path, contents) in [
+            (&first, "first"),
+            (&second, "second"),
+            (&other_run, "third"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        assert_eq!(fs::read_to_string(first).unwrap(), "first");
+        assert_eq!(fs::read_to_string(second).unwrap(), "second");
+        assert_eq!(fs::read_to_string(other_run).unwrap(), "third");
+    }
 
     #[test]
     fn test_extract_svg_raw_svg() {
@@ -468,24 +492,61 @@ mod tests {
     }
 
     #[test]
+    fn rearm_reuses_run_id_only_for_the_same_output_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config: yaml_serde::Value =
+            yaml_serde::from_str(&format!("output_dir: {}", tmp.path().display())).unwrap();
+        let bench = SvgMoonwalkBenchmark::default();
+        bench.pre_execute(&config).unwrap();
+        let first = bench.state.lock().unwrap().run_id.clone();
+        assert!(!first.is_empty());
+        bench.pre_execute(&config).unwrap();
+        assert_eq!(bench.state.lock().unwrap().run_id, first);
+
+        let other = tempfile::tempdir().unwrap();
+        let other_config: yaml_serde::Value =
+            yaml_serde::from_str(&format!("output_dir: {}", other.path().display())).unwrap();
+        bench.pre_execute(&other_config).unwrap();
+        assert_ne!(bench.state.lock().unwrap().run_id, first);
+    }
+
+    #[test]
     fn pre_execute_rearm_resets_single_task_cursor() {
         // Moonwalk: re-arming (what run_model does per model) must make the
         // task available again for the next model.
         let bench = SvgMoonwalkBenchmark::default();
         {
-            let mut state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.done = true;
         }
         bench.pre_execute(&yaml_serde::Value::Null).unwrap();
-        assert!(!bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
+        assert!(
+            !bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .done
+        );
 
         // Bike: same contract.
         let bench = SvgBikeBenchmark::default();
         {
-            let mut state = bench.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.done = true;
         }
         bench.pre_execute(&yaml_serde::Value::Null).unwrap();
-        assert!(!bench.state.lock().unwrap_or_else(|p| p.into_inner()).done);
+        assert!(
+            !bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .done
+        );
     }
 }

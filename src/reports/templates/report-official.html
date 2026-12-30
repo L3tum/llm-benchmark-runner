@@ -112,34 +112,17 @@
                             {% endfor %}
                         </tbody>
                     </table>
-                    {% for bd in bench.breakdowns %}
-                    <div class="breakdown-table">
-                        <h4>{{ bd.title }}</h4>
-                        <table>
-                            <thead>
-                                <tr><th>Model</th>
-                                {% if !bd.rows.is_empty() %}
-                                    {% for (cname, _) in bd.rows[0].categories %}<th>{{ cname }}</th>{% endfor %}
-                                {% endif %}
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {% for row in bd.rows %}
-                                <tr><td>{{ row.model }}</td>{% for (_, cv) in row.categories %}<td>{{ cv }}</td>{% endfor %}</tr>
-                                {% endfor %}
-                            </tbody>
-                        </table>
-                    </div>
-                    {% endfor %}
                 </div>
 
                 {% when BenchmarkEntryType::KldPairwise %}
                 <div class="section">
                     <h3>{{ bench.display_name }}</h3>
+                    {% if !bench.pairwise_rows.is_empty() %}
                     <table>
                         <thead><tr><th>Pair</th><th>Avg KLD</th></tr></thead>
                         <tbody>{% for row in bench.pairwise_rows %}<tr><td>{{ row.pair_name }}</td><td>{{ row.avg_kld_str }}</td></tr>{% endfor %}</tbody>
                     </table>
+                    {% endif %}
                 </div>
 
                 {% when BenchmarkEntryType::KldAvg %}
@@ -556,6 +539,9 @@
                 </div>
 
                 {% endmatch %}
+                {% for bd in bench.breakdowns %}
+                {% include "report-table.html" %}
+                {% endfor %}
                 {% endfor %}
             {% else %}
                 <p class="empty">No benchmarks in this category yet.</p>

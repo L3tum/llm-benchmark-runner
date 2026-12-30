@@ -73,7 +73,7 @@ impl From<RawEAItem> for EAItem {
     }
 }
 
-/// EA-MT test languages available in the HuggingFace repo (data/test/<locale>.jsonl).
+/// EA-MT test languages available in the `HuggingFace` repo (data/test/<locale>.jsonl).
 const EA_MT_TEST_LOCALES: &[&str] = &[
     "ar_AE", "de_DE", "es_ES", "fr_FR", "it_IT", "ja_JP", "ko_KR", "th_TH", "tr_TR", "zh_TW",
 ];
@@ -87,9 +87,9 @@ fn load_eamt_dataset() -> Vec<EAItem> {
 
     let mut items = Vec::new();
     for locale in EA_MT_TEST_LOCALES {
-        let path = cache_dir.join(format!("test-{}.jsonl", locale));
+        let path = cache_dir.join(format!("test-{locale}.jsonl"));
         if !path.exists() {
-            println!("  Downloading EA-MT test ({})...", locale);
+            println!("  Downloading EA-MT test ({locale})...");
             let url = crate::datasets::EA_MT_URL_TEMPLATE.replace("{0}", locale);
             let bytes = download_with_retry_bytes(&url, 3, 60, "llm-benchmark-runner")
                 .expect("Failed to download EA-MT");
@@ -108,7 +108,7 @@ fn load_eamt_dataset() -> Vec<EAItem> {
 }
 
 impl Benchmark for EAMTBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "ea_mt"
     }
 
@@ -125,12 +125,18 @@ impl Benchmark for EAMTBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -141,7 +147,10 @@ impl Benchmark for EAMTBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_eamt_dataset();
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -155,13 +164,16 @@ impl Benchmark for EAMTBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -190,7 +202,7 @@ impl Benchmark for EAMTBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 categories,

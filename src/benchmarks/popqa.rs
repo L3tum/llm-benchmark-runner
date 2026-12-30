@@ -58,10 +58,7 @@ fn load_popqa_dataset(max_items: usize) -> Result<Vec<PopQAItem>> {
     }
 
     fs::create_dir_all(&cache_dir)?;
-    println!(
-        "  Downloading PopQA dataset (up to {} instances)...",
-        max_items
-    );
+    println!("  Downloading PopQA dataset (up to {max_items} instances)...");
 
     // akariasai/PopQA ships a tab-separated test.tsv (header + rows).
     let bytes = download_with_retry_bytes(url, 3, 120, "llm-benchmark-runner")?;
@@ -128,7 +125,7 @@ fn contains_entity(response: &str, entity: &str) -> bool {
 }
 
 impl Benchmark for PopQABenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "popqa"
     }
 
@@ -145,12 +142,18 @@ impl Benchmark for PopQABenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -162,7 +165,7 @@ impl Benchmark for PopQABenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let max_items = config
             .get("max_items")
-            .and_then(|v| v.as_u64())
+            .and_then(yaml_serde::Value::as_u64)
             .unwrap_or(500) as usize;
         let items = load_popqa_dataset(max_items)?;
         println!(
@@ -170,7 +173,10 @@ impl Benchmark for PopQABenchmark {
             items.len(),
             max_items
         );
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -184,13 +190,16 @@ impl Benchmark for PopQABenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -211,7 +220,7 @@ impl Benchmark for PopQABenchmark {
             // Skip items without answers
             return Ok(Some(
                 TaskResult::new(
-                    format!("task-{}", idx),
+                    format!("task-{idx}"),
                     false,
                     0.0,
                     vec!["skipped".to_string()],
@@ -225,7 +234,7 @@ impl Benchmark for PopQABenchmark {
 
         let system_prompt = "You are a knowledgeable assistant. Answer each question with a single entity (person, place, organization, thing, etc.) or a short factual phrase. Be concise.";
 
-        let user_prompt = r#"Question: Who directed the movie The Matrix?
+        let user_prompt = r"Question: Who directed the movie The Matrix?
 Answer: The Wachowskis
 
 Question: What is the capital of Japan?
@@ -238,7 +247,7 @@ Question: What planet is known as the Red Planet?
 Answer: Mars
 
 Question: {question}
-Answer:"#;
+Answer:";
 
         let prompt = user_prompt.replace("{question}", &fence_prompt_value(&item.question));
         let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
@@ -248,7 +257,7 @@ Answer:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],

@@ -86,8 +86,8 @@ pub fn generate() -> Result<()> {
         }
     });
 
-    let path_a = format!("{}/mock_model_a_output.json", output_dir);
-    let path_b = format!("{}/mock_model_b_output.json", output_dir);
+    let path_a = format!("{output_dir}/mock_model_a_output.json");
+    let path_b = format!("{output_dir}/mock_model_b_output.json");
     std::fs::write(&path_a, serde_json::to_string_pretty(&mock_model_a_output)?)?;
     std::fs::write(&path_b, serde_json::to_string_pretty(&mock_model_b_output)?)?;
 
@@ -221,18 +221,18 @@ pub fn generate() -> Result<()> {
         input: &report_input,
     };
     let html = html_generator.generate(&ctx)?;
-    let output_path = format!("{}/mock_report.html", output_dir);
+    let output_path = format!("{output_dir}/mock_report.html");
     std::fs::write(&output_path, html)?;
-    println!("Mock HTML report generated: {}", output_path);
+    println!("Mock HTML report generated: {output_path}");
 
     let md_generator = llm_benchmark_runner::reports::markdown::MarkdownReportGenerator;
     let md = md_generator.generate(&ctx)?;
-    let md_path = format!("{}/mock_report.md", output_dir);
+    let md_path = format!("{output_dir}/mock_report.md");
     std::fs::write(&md_path, md)?;
 
     // Also save the raw results
     let raw_results = serde_json::to_string_pretty(&report_input.raw_results)?;
-    let raw_path = format!("{}/mock_raw_results.json", output_dir);
+    let raw_path = format!("{output_dir}/mock_raw_results.json");
     std::fs::write(&raw_path, raw_results)?;
 
     Ok(())

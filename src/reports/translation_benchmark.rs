@@ -1,6 +1,3 @@
-// Re-export shared types — these are defined in `crate::shared`
-pub use crate::shared::{Difficulty, TranslationState};
-
 /// Fuzzy match for translation benchmark scoring.
 ///
 /// Normalizes both strings to lowercase and checks:
@@ -12,6 +9,7 @@ pub use crate::shared::{Difficulty, TranslationState};
 /// matching any response that contains those words.
 /// The word boundary check prevents partial word matches (e.g., "cat" in "category").
 /// The length ratio ensures the response isn't bloated (expected covers ≥40% of response).
+#[must_use]
 pub fn fuzzy_match(response: &str, expected: &str) -> bool {
     // All current test data is ASCII, but using Unicode-aware lowering for future-proofing.
     let r = response.trim().to_lowercase();
@@ -68,7 +66,20 @@ pub fn fuzzy_match(response: &str, expected: &str) -> bool {
 /// Uses Unicode-aware character classes (`char::is_alphanumeric` + `_`).
 /// Supports CJK, Arabic, and other non-ASCII scripts.
 fn at_word_boundary(haystack: &str, needle: &str) -> bool {
-    if let Some(idx) = haystack.find(needle) {
+    if needle.is_empty() {
+        return false;
+    }
+
+    // `find` only examines the first occurrence.  Advance by one character
+    // after each candidate rather than by the whole needle so overlapping
+    // occurrences are checked too.  All offsets returned by `find` are UTF-8
+    // boundaries, and the one-character advance preserves that invariant.
+    let mut search_from = 0;
+    while search_from < haystack.len() {
+        let Some(relative_idx) = haystack[search_from..].find(needle) else {
+            return false;
+        };
+        let idx = search_from + relative_idx;
         let before_char = if idx == 0 {
             None
         } else {
@@ -84,15 +95,20 @@ fn at_word_boundary(haystack: &str, needle: &str) -> bool {
         };
         let after_ok = after_char.is_none_or(|c| !c.is_alphanumeric() && c != '_');
 
-        before_ok && after_ok
-    } else {
-        false
+        if before_ok && after_ok {
+            return true;
+        }
+
+        let next_char_len = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        search_from = idx + next_char_len;
     }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::Difficulty;
 
     #[test]
     fn difficulty_labels() {
@@ -196,5 +212,22 @@ mod tests {
     fn fuzzy_match_rejects_word_boundary_violation() {
         // "cat" embedded in "category" should not match
         assert!(!fuzzy_match("category", "cat"));
+    }
+
+    #[test]
+    fn fuzzy_match_checks_every_substring_occurrence() {
+        assert!(fuzzy_match("together the", "the"));
+        assert!(fuzzy_match("scat sat cat sat", "cat sat"));
+        assert!(fuzzy_match("cat", "scat cat"));
+        assert!(!fuzzy_match("scat", "cat"));
+        assert!(!fuzzy_match("category", "cat"));
+    }
+
+    #[test]
+    fn word_boundary_checks_overlapping_occurrences() {
+        // The first overlapping occurrence is preceded by an alphanumeric;
+        // the later one is bounded by the hyphen and the end of the string.
+        assert!(at_word_boundary("xa-a-a", "a-a"));
+        assert!(!at_word_boundary("xa-a-aa", "a-a"));
     }
 }

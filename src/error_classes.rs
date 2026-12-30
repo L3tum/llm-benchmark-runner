@@ -100,7 +100,7 @@ mod tests {
         ];
         for v in variants {
             let d = v.display();
-            assert!(!d.is_empty(), "display for {:?} must not be empty", v);
+            assert!(!d.is_empty(), "display for {v:?} must not be empty");
         }
     }
 }

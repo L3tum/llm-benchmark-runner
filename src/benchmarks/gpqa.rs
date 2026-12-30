@@ -83,7 +83,7 @@ fn group_by_category(items: Vec<GpqaItem>) -> HashMap<String, Vec<GpqaItem>> {
 }
 
 impl Benchmark for GpqaBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "gpqa"
     }
 
@@ -96,7 +96,10 @@ impl Benchmark for GpqaBenchmark {
     }
 
     fn progress(&self) -> Option<(usize, usize)> {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Some((state.current_idx, state.items.len()))
     }
 
@@ -105,12 +108,18 @@ impl Benchmark for GpqaBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -120,7 +129,9 @@ impl Benchmark for GpqaBenchmark {
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
-        let num_samples: Option<i64> = config.get("num_samples").and_then(|v| v.as_i64());
+        let num_samples: Option<i64> = config
+            .get("num_samples")
+            .and_then(yaml_serde::Value::as_i64);
         let subjects_filter = config.get("subjects");
         let subjects: Option<Vec<String>> = match subjects_filter {
             Some(s) if s.is_string() => Some(
@@ -151,8 +162,7 @@ impl Benchmark for GpqaBenchmark {
                     result.push(s.clone());
                 } else {
                     eprintln!(
-                        "  WARNING: GPQA category '{}' not found, skipping. Available: {:?}",
-                        s, available_categories
+                        "  WARNING: GPQA category '{s}' not found, skipping. Available: {available_categories:?}"
                     );
                 }
             }
@@ -178,7 +188,10 @@ impl Benchmark for GpqaBenchmark {
             items.len()
         );
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.wrong_classes = BTreeMap::new();
@@ -193,13 +206,16 @@ impl Benchmark for GpqaBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (q, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -213,12 +229,11 @@ impl Benchmark for GpqaBenchmark {
         let choice_map = "ABCD";
         let question_text = q.question.clone();
         let mut prompt = format!(
-            "The following are multiple choice questions (with answers) about {}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n",
-            category
+            "The following are multiple choice questions (with answers) about {category}. Think step by step and then output the answer in the format of \"The answer is (X)\" at the end.\n\n"
         );
-        prompt.push_str(&format!("Question: {}\nOptions: ", question_text));
+        prompt.push_str(&format!("Question: {question_text}\nOptions: "));
         for (i, opt) in q.options.iter().enumerate() {
-            prompt.push_str(&format!("{}: {}\n", &choice_map[i..i + 1], opt));
+            prompt.push_str(&format!("{}: {}\n", &choice_map[i..=i], opt));
         }
         prompt.push_str("Answer: ");
 
@@ -236,14 +251,17 @@ impl Benchmark for GpqaBenchmark {
         if !is_correct {
             let wrong_class =
                 classify_wrong_answer(&response, &question_text, expected.unwrap_or('?'), pred);
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let counter = state.wrong_classes.entry(wrong_class).or_insert(0);
             *counter += 1;
         }
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![category.clone()],
@@ -278,17 +296,14 @@ impl GpqaBenchmark {
             .join("llm-benchmark-runner")
             .join("gpqa");
         fs::create_dir_all(&cache_dir)?;
-        let path = cache_dir.join(format!("{}.csv", split));
+        let path = cache_dir.join(format!("{split}.csv"));
         if path.exists() {
             return Ok(path);
         }
 
         let hf_token = std::env::var("HF_TOKEN").ok();
         let url = crate::datasets::GPQA_URL_TEMPLATE.replace("{0}", split);
-        println!(
-            "  Downloading GPQA {} data... (requires HF_TOKEN env variable if gated)",
-            split
-        );
+        println!("  Downloading GPQA {split} data... (requires HF_TOKEN env variable if gated)");
 
         let request = reqwest::blocking::get(&url)?;
 
@@ -300,7 +315,7 @@ impl GpqaBenchmark {
                     let client = reqwest::blocking::Client::new();
                     let resp = client
                         .get(&url)
-                        .header("Authorization", format!("Bearer {}", token))
+                        .header("Authorization", format!("Bearer {token}"))
                         .header("Accept", "text/csv")
                         .send()?;
                     if resp.status().is_success() {
@@ -308,10 +323,9 @@ impl GpqaBenchmark {
                     } else {
                         let status = resp.status();
                         return Err(anyhow::anyhow!(
-                            "GPQA download failed: HTTP {} with HF_TOKEN. The dataset is gated — \
+                            "GPQA download failed: HTTP {status} with HF_TOKEN. The dataset is gated — \
                              accept the license at https://huggingface.co/datasets/idavidrein/gpqa \
-                             with the same Hugging Face account.",
-                            status
+                             with the same Hugging Face account."
                         ));
                     }
                 }
@@ -325,9 +339,8 @@ impl GpqaBenchmark {
         } else if !request.status().is_success() {
             let status = request.status();
             return Err(anyhow::anyhow!(
-                "GPQA download failed: HTTP {} for {}. If the dataset is gated, accept the \
-                 license at https://huggingface.co/datasets/idavidrein/gpqa and set HF_TOKEN.",
-                status, url
+                "GPQA download failed: HTTP {status} for {url}. If the dataset is gated, accept the \
+                 license at https://huggingface.co/datasets/idavidrein/gpqa and set HF_TOKEN."
             ));
         } else {
             request
@@ -350,7 +363,7 @@ static RE_LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-D])\b").
 static RE_SEQUENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b[A-D]\b\s*[,;]\s*\b[A-D]\b").unwrap());
 
-fn extract_answer(text: &str) -> Option<char> {
+pub(super) fn extract_answer(text: &str) -> Option<char> {
     // Scan entire text for answer patterns, use the last match
     if let Some(caps) = RE_ANSWER_IS.captures_iter(text).last()
         && let Some(m) = caps.get(1)

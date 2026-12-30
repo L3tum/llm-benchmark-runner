@@ -1,4 +1,4 @@
-//! MazeEval Benchmark
+//! `MazeEval` Benchmark
 //!
 //! Maze navigation benchmark for spatial reasoning.
 //! Generates mazes algorithmically (DFS recursive backtracking) and presents
@@ -78,7 +78,7 @@ impl Default for MazeEvalBenchmark {
     }
 }
 
-/// Maze generation result: (grid, start_pos, goal_pos).
+/// Maze generation result: (grid, `start_pos`, `goal_pos`).
 type MazeGenResult = (Vec<Vec<char>>, (usize, usize), (usize, usize));
 
 /// Generate a maze using DFS recursive backtracking.
@@ -116,7 +116,7 @@ fn generate_maze(rows: usize, cols: usize, rng: &mut StdRng) -> MazeGenResult {
         for (nr, nc) in neighbors {
             if nr > 0 && nr < rows - 1 && nc > 0 && nc < cols - 1 && maze[nr][nc] == '#' {
                 // Carve passage
-                maze[(r + nr) / 2][(c + nc) / 2] = ' ';
+                maze[usize::midpoint(r, nr)][usize::midpoint(c, nc)] = ' ';
                 maze[nr][nc] = ' ';
                 stack.push((nr, nc));
             }
@@ -200,7 +200,7 @@ fn render_maze(maze: &[Vec<char>], player_pos: (usize, usize)) -> String {
     lines.join("\n")
 }
 
-/// Process a move command. Returns (new_position, moved, hit_wall, at_goal).
+/// Process a move command. Returns (`new_position`, moved, `hit_wall`, `at_goal`).
 /// For unknown directions, returns (pos, false, true, false) — treated as a wall hit
 /// so the model gets feedback that the move was invalid.
 fn process_move(
@@ -238,7 +238,7 @@ fn process_move(
 }
 
 impl Benchmark for MazeEvalBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "maze_eval"
     }
 
@@ -255,12 +255,18 @@ impl Benchmark for MazeEvalBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.instances.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.instances.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -268,18 +274,16 @@ impl Benchmark for MazeEvalBenchmark {
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let num_samples: Option<usize> = config
             .get("num_samples")
-            .and_then(|v| v.as_f64())
+            .and_then(yaml_serde::Value::as_f64)
             .map(|v| v as usize);
         let seed = config
             .get("seed")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as u64)
-            .unwrap_or(42);
+            .and_then(yaml_serde::Value::as_f64)
+            .map_or(42, |v| v as u64);
         let max_moves = config
             .get("max_moves")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as usize)
-            .unwrap_or(100);
+            .and_then(yaml_serde::Value::as_f64)
+            .map_or(100, |v| v as usize);
         let difficulties_filter = config
             .get("difficulties")
             .and_then(|v| v.as_str())
@@ -290,9 +294,8 @@ impl Benchmark for MazeEvalBenchmark {
             });
         let repeats_per_size = config
             .get("repeats_per_size")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as usize)
-            .unwrap_or(5);
+            .and_then(yaml_serde::Value::as_f64)
+            .map_or(5, |v| v as usize);
 
         let all_difficulties = vec![
             MazeDifficulty::Easy,
@@ -350,7 +353,10 @@ impl Benchmark for MazeEvalBenchmark {
             seed
         );
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.instances = instances;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -366,13 +372,16 @@ impl Benchmark for MazeEvalBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (instance, idx, max_moves) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.instances.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -483,7 +492,7 @@ impl Benchmark for MazeEvalBenchmark {
 
         // Calculate efficiency ratio
         let efficiency = if instance.optimal_path_len > 0 {
-            instance.optimal_path_len as f64 / steps.max(1) as f64
+            instance.optimal_path_len as f64 / f64::from(steps.max(1))
         } else {
             0.0
         };
@@ -492,7 +501,7 @@ impl Benchmark for MazeEvalBenchmark {
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![difficulty.to_string()],
@@ -567,7 +576,7 @@ mod tests {
             vec!['#', '#', '#', '#', '#'],
         ];
         let rendered = render_maze(&maze, (1, 1));
-        assert!(rendered.contains("P"));
+        assert!(rendered.contains('P'));
     }
 
     #[test]

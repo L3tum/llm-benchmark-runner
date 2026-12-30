@@ -59,8 +59,7 @@ fn load_nq_open_data(cache_dir: &Path, url: &str) -> Result<Vec<NQOpenItem>> {
             .and_then(|content| {
                 serde_json::from_str(&content)
                     .with_context(|| format!("parse cached NQ-Open {}", path.display()))
-            })
-        {
+            }) {
             Ok(items) => return Ok(items),
             Err(e) => eprintln!(
                 "  Warning: NQ-Open cache corrupt, redownloading ({}: {})",
@@ -74,7 +73,7 @@ fn load_nq_open_data(cache_dir: &Path, url: &str) -> Result<Vec<NQOpenItem>> {
         .with_context(|| format!("create nq_open cache dir {}", cache_dir.display()))?;
     println!("  Downloading NQ-Open dataset...");
     let rows = download_parquet_records(url, 3, 60, "llm-benchmark-runner")
-        .with_context(|| format!("download NQ-Open from {}", url))?;
+        .with_context(|| format!("download NQ-Open from {url}"))?;
     let items: Vec<NQOpenItem> = rows
         .iter()
         .map(|r| NQOpenItem {
@@ -100,7 +99,7 @@ fn load_nq_open_data(cache_dir: &Path, url: &str) -> Result<Vec<NQOpenItem>> {
 }
 
 impl Benchmark for NQOpenBenchmark {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "nq_open"
     }
 
@@ -117,12 +116,18 @@ impl Benchmark for NQOpenBenchmark {
     }
 
     fn load_completed_ids(&self, ids: &std::collections::HashSet<String>) -> usize {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let matched = ids.iter().filter(|id| {
-            id.strip_prefix("task-")
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|n| n < state.items.len())
-        }).count();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = ids
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("task-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n < state.items.len())
+            })
+            .count();
         state.completed_ids = ids.clone();
         matched
     }
@@ -133,7 +138,10 @@ impl Benchmark for NQOpenBenchmark {
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
         let items = load_nq_open()?;
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
@@ -147,13 +155,16 @@ impl Benchmark for NQOpenBenchmark {
         tracker: &mut TokenTracker,
     ) -> Result<Option<TaskResult>> {
         let (item, idx) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             loop {
                 if state.current_idx >= state.items.len() {
                     return Ok(None);
                 }
                 let idx = state.current_idx;
-                if state.completed_ids.contains(&format!("task-{}", idx)) {
+                if state.completed_ids.contains(&format!("task-{idx}")) {
                     state.current_idx += 1;
                     continue;
                 }
@@ -165,14 +176,14 @@ impl Benchmark for NQOpenBenchmark {
 
         let system_prompt = "You are a knowledgeable assistant. Answer the question with a single entity (person, place, organization, etc.) or a short factual phrase.";
 
-        let user_prompt = r#"Question: Who is the CEO of Tesla?
+        let user_prompt = r"Question: Who is the CEO of Tesla?
 Answer: Elon Musk
 
 Question: What is the capital of France?
 Answer: Paris
 
 Question: {question}
-Answer:"#;
+Answer:";
 
         let prompt = user_prompt.replace("{question}", &item.question);
         let response = tracker.chat_completion(&model.model_name, system_prompt, &prompt)?;
@@ -185,7 +196,7 @@ Answer:"#;
 
         Ok(Some(
             TaskResult::new(
-                format!("task-{}", idx),
+                format!("task-{idx}"),
                 is_correct,
                 if is_correct { 1.0 } else { 0.0 },
                 vec![],
@@ -347,7 +358,11 @@ mod tests {
             question: "q".into(),
             answers: vec!["a".into()],
         }];
-        fs::write(cache_dir.join("NQ-Open.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+        fs::write(
+            cache_dir.join("NQ-Open.json"),
+            serde_json::to_vec(&items).unwrap(),
+        )
+        .unwrap();
 
         let loaded = load_nq_open_data(&cache_dir, "https://example.invalid/unused").unwrap();
         assert_eq!(loaded.len(), 1);
