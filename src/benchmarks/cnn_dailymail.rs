@@ -104,6 +104,10 @@ fn load_cnn_dailymail_data(cache_dir: &Path, url: &str) -> Result<Vec<CnnDmItem>
 }
 
 impl Benchmark for CnnDailyMailBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "cnn_dailymail"
     }
@@ -151,6 +155,14 @@ impl Benchmark for CnnDailyMailBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn execute_one(

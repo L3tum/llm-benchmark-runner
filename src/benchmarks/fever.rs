@@ -80,6 +80,10 @@ fn load_fever_dataset() -> Vec<FeverItem> {
 }
 
 impl Benchmark for FeverBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "fever"
     }
@@ -115,6 +119,14 @@ impl Benchmark for FeverBenchmark {
 
     fn max_parallel(&self) -> usize {
         usize::MAX
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {

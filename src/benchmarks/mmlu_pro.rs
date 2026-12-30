@@ -6,6 +6,7 @@ use crate::token_tracker::TokenTracker;
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -41,6 +42,50 @@ impl Default for MmluProBenchmark {
             }),
         }
     }
+}
+
+fn select_mmlu_items(
+    items: Vec<MmluItem>,
+    subjects: Option<Vec<String>>,
+    num_samples: Option<usize>,
+) -> Vec<MmluItem> {
+    let mut groups = BTreeMap::new();
+    for item in items {
+        groups
+            .entry(item.category.clone())
+            .or_insert_with(Vec::new)
+            .push(item);
+    }
+
+    let categories = match subjects {
+        Some(subjects) => subjects
+            .into_iter()
+            .filter(|subject| {
+                if groups.contains_key(subject) {
+                    true
+                } else {
+                    eprintln!(
+                        "  WARNING: MMLU-Pro subject '{subject}' not found. Available: {:?}",
+                        groups.keys().collect::<Vec<_>>()
+                    );
+                    false
+                }
+            })
+            .collect::<Vec<_>>(),
+        None => groups.keys().cloned().collect(),
+    };
+
+    let mut selected = Vec::new();
+    for category in categories {
+        let Some(mut category_items) = groups.remove(&category) else {
+            continue;
+        };
+        if let Some(limit) = num_samples {
+            category_items.truncate(limit);
+        }
+        selected.extend(category_items);
+    }
+    selected
 }
 
 impl MmluProBenchmark {
@@ -116,6 +161,10 @@ impl MmluProBenchmark {
 }
 
 impl Benchmark for MmluProBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "mmlu_pro"
     }
@@ -161,15 +210,22 @@ impl Benchmark for MmluProBenchmark {
         usize::MAX
     }
 
-    fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
+    fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
         let data_path = self.download_dataset("test")?;
-        let all_items = self.load_dataset(&data_path)?;
-        println!("MMLU-Pro: {} total questions", all_items.len());
+        let items = self.load_dataset(&data_path)?;
+        let subjects = crate::config::extract_string_vec(config, "subjects")
+            .filter(|subjects| !subjects.is_empty());
+        let num_samples = config
+            .get("num_samples")
+            .and_then(yaml_serde::Value::as_i64)
+            .and_then(|value| usize::try_from(value).ok());
+        let items = select_mmlu_items(items, subjects, num_samples);
+        println!("MMLU-Pro: {} total questions", items.len());
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.items = all_items;
+        state.items = items;
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
@@ -320,6 +376,34 @@ fn floor_char_boundary(s: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_applies_sample_limit_per_subject() {
+        let item = |category: &str, question: &str| MmluItem {
+            question: question.to_string(),
+            options: vec!["a".into(), "b".into()],
+            cot_content: None,
+            answer: "A".into(),
+            category: category.to_string(),
+        };
+        let items = vec![
+            item("business", "b1"),
+            item("business", "b2"),
+            item("biology", "bio1"),
+            item("biology", "bio2"),
+            item("chemistry", "chem1"),
+        ];
+        let selected = select_mmlu_items(
+            items,
+            Some(vec!["business".into(), "biology".into()]),
+            Some(1),
+        );
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].category, "business");
+        assert_eq!(selected[0].question, "b1");
+        assert_eq!(selected[1].category, "biology");
+        assert_eq!(selected[1].question, "bio1");
+    }
 
     #[test]
     fn build_prompt_labels_ten_options() {

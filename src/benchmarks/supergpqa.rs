@@ -128,6 +128,10 @@ fn build_prompt(question_text: &str, options: &[String], discipline: &str) -> St
 }
 
 impl Benchmark for SuperGpqaBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "supergpqa"
     }
@@ -193,7 +197,8 @@ impl Benchmark for SuperGpqaBenchmark {
         };
 
         let all_data = group_all(all_items);
-        let available_disciplines: Vec<String> = all_data.0.keys().cloned().collect();
+        let mut available_disciplines: Vec<String> = all_data.0.keys().cloned().collect();
+        available_disciplines.sort();
         let disciplines_to_eval: Vec<String> = if let Some(subj) = &subjects {
             let mut result = Vec::new();
             for s in subj {

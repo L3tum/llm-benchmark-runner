@@ -804,6 +804,10 @@ fn aggregate_from_raw(raw: &serde_json::Value) -> Option<TestAggregate> {
 }
 
 impl Benchmark for KldBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, prompts, limit)
+    }
+
     fn name(&self) -> &str {
         super::BENCHMARK_KLD
     }
@@ -879,6 +883,14 @@ impl Benchmark for KldBenchmark {
 
     fn to_report_aggregate(&self, b: &BenchmarkResult) -> Result<Option<TestAggregate>> {
         Ok(aggregate_from_raw(&b.raw))
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.prompts.len())
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {

@@ -37,6 +37,10 @@ impl Benchmark for CarwashBenchmark {
         crate::reports::model::BenchmarkCategory::Reasoning
     }
 
+    fn task_count(&self) -> Option<usize> {
+        Some(1)
+    }
+
     // Re-arm: reset the single-task cursor so each model in a multi-model
     // run executes the carwash (rearm_benchmarks calls pre_execute per model).
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {
@@ -45,6 +49,17 @@ impl Benchmark for CarwashBenchmark {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.done = false;
+        Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        if limit == 0 {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.done = true;
+        }
         Ok(())
     }
 

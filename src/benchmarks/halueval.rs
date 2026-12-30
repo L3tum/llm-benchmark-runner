@@ -92,6 +92,10 @@ fn load_halueval_dataset() -> Vec<HaluEvalItem> {
 }
 
 impl Benchmark for HaluEvalBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "halueval"
     }
@@ -102,6 +106,14 @@ impl Benchmark for HaluEvalBenchmark {
 
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::Hallucination
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {

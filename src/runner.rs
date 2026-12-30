@@ -885,6 +885,29 @@ fn checkpoint_path(
     ))
 }
 
+/// Normalize numeric task positions so `task-01` and `task-1` cannot represent
+/// two different logical tasks during checkpoint resume.
+fn canonical_positional_task_id(id: &str) -> Option<String> {
+    if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return id.parse::<usize>().ok().map(|index| index.to_string());
+    }
+    let (prefix, suffix) = if let Some(suffix) = id.strip_prefix("task-") {
+        ("task", suffix)
+    } else if let Some(suffix) = id.strip_prefix("test-") {
+        ("test", suffix)
+    } else {
+        return None;
+    };
+    let parts = suffix
+        .split('-')
+        .map(|part| part.parse::<usize>().ok().map(|index| index.to_string()))
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}-{}", parts.join("-")))
+}
+
 /// Load previously completed tasks from a JSONL checkpoint.
 ///
 /// A malformed line invalidates the whole checkpoint rather than silently
@@ -907,7 +930,7 @@ fn load_checkpoint(path: &Path) -> Result<Vec<TaskResult>> {
     let mut seen_ids = HashSet::new();
     for (line_index, line) in content.lines().enumerate() {
         let line_number = line_index + 1;
-        let task = serde_json::from_str::<TaskResult>(line).map_err(|error| {
+        let mut task = serde_json::from_str::<TaskResult>(line).map_err(|error| {
             anyhow::anyhow!(
                 "invalid checkpoint JSON at '{}:{}' (line {}): {}",
                 path.display(),
@@ -916,6 +939,9 @@ fn load_checkpoint(path: &Path) -> Result<Vec<TaskResult>> {
                 error
             )
         })?;
+        if let Some(canonical_id) = canonical_positional_task_id(&task.task_id) {
+            task.task_id = canonical_id;
+        }
         if !seen_ids.insert(task.task_id.clone()) {
             return Err(anyhow::anyhow!(
                 "duplicate task id '{}' in checkpoint '{}' at line {}",
@@ -993,6 +1019,52 @@ fn checkpoint_write_failed(path: &Path, err: &anyhow::Error) {
 /// it must not disable or shrink a benchmark's declared parallelism.
 fn parallel_worker_count(max_concurrency: usize, benchmark: &dyn benchmarks::Benchmark) -> usize {
     max_concurrency.max(1).min(benchmark.max_parallel().max(1))
+}
+
+/// Resolve the optional per-benchmark execution budget from the internal
+/// sampling configuration. Full runs do not need a task count and retain their
+/// original execution path.
+fn sampling_task_limit(
+    bench_name: &str,
+    benchmark: Option<&dyn benchmarks::Benchmark>,
+    bench_cfg: &yaml_serde::Value,
+) -> Result<Option<usize>> {
+    let percent_value = match bench_cfg {
+        yaml_serde::Value::Mapping(map) => map.get(yaml_serde::Value::String(
+            config::SAMPLE_PERCENT_KEY.to_string(),
+        )),
+        _ => None,
+    };
+    let Some(percent_value) = percent_value else {
+        return Ok(None);
+    };
+    let percent = percent_value
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "benchmark '{bench_name}' has a non-numeric {} value",
+                config::SAMPLE_PERCENT_KEY
+            )
+        })?;
+    config::validate_sample_percent(percent)?;
+    if percent == 100 {
+        return Ok(None);
+    }
+    let benchmark = benchmark
+        .ok_or_else(|| anyhow::anyhow!("cannot sample unknown benchmark '{bench_name}'"))?;
+    let total = benchmark.task_count().ok_or_else(|| {
+        anyhow::anyhow!(
+            "benchmark '{bench_name}' does not expose its armed task count; \
+             sampling requires Benchmark::task_count()"
+        )
+    })?;
+    let limit = config::sample_limit(total, percent)?;
+    println!(
+        "    {bench_name}: sampling {limit}/{} tasks ({percent}%)",
+        total
+    );
+    Ok(Some(limit))
 }
 
 /// Extract a stable numeric task position when a benchmark exposes one.
@@ -1111,6 +1183,14 @@ fn run_benchmark(
     context: &CheckpointContext,
 ) -> Result<BenchmarkResult> {
     let bench_ref: Option<&dyn benchmarks::Benchmark> = benchmarks::get_benchmark(bench_name).ok();
+    let task_limit = sampling_task_limit(bench_name, bench_ref, bench_cfg)?;
+    if let Some(limit) = task_limit
+        && let Some(benchmark) = bench_ref
+    {
+        // Truncate before checkpoint filtering so saved IDs outside the
+        // sampled prefix are discarded rather than counted as completed work.
+        benchmark.sample_tasks(limit)?;
+    }
 
     let mut task_results: Vec<TaskResult> = Vec::new();
     let mut passed_count: usize = 0;
@@ -1148,8 +1228,24 @@ fn run_benchmark(
                 println!(
                     "    {bench_name}: resuming — {matched} of {checkpoint_len} checkpointed tasks recognized"
                 );
-                passed_count = saved.iter().filter(|t| t.passed).count();
                 task_results = saved;
+                if let Some(limit) = task_limit
+                    && task_results.len() > limit
+                {
+                    // A checkpoint from a larger sample must not inflate the
+                    // quick result. Restore dataset order before truncating,
+                    // then make the benchmark skip only the retained IDs.
+                    restore_task_order(&mut task_results);
+                    task_results.truncate(limit);
+                    let retained_ids = task_results
+                        .iter()
+                        .map(|task| task.task_id.clone())
+                        .collect::<HashSet<_>>();
+                    if let Some(benchmark) = bench_ref {
+                        benchmark.load_completed_ids(&retained_ids);
+                    }
+                }
+                passed_count = task_results.iter().filter(|t| t.passed).count();
                 checkpoint_restored = true;
             } else {
                 eprintln!(
@@ -1189,6 +1285,7 @@ fn run_benchmark(
             &cp_path,
             live,
             &pacing,
+            task_limit,
         )?;
     } else {
         // --- Sequential path ---
@@ -1199,6 +1296,10 @@ fn run_benchmark(
         let mut tracker = TokenTracker::new(session);
 
         loop {
+            if task_limit.is_some_and(|limit| task_results.len() >= limit) {
+                break;
+            }
+
             // Snapshot before the task
             let (prev_output, prev_thinking) = tracker.snapshot();
             let (prev_tc_total, prev_tc_valid, prev_tc_invalid) = tracker.tool_call_snapshot();
@@ -1270,6 +1371,11 @@ fn run_benchmark(
     // stable order before BenchmarkResult::from_task_results aggregates it.
     if parallel_n > 1 || checkpoint_restored {
         restore_task_order(&mut task_results);
+    }
+    if let Some(limit) = task_limit
+        && task_results.len() > limit
+    {
+        task_results.truncate(limit);
     }
 
     // H3 guard: 0 task results means nothing ran (e.g. a missing re-arm
@@ -1417,8 +1523,12 @@ fn run_benchmark_parallel(
     cp_path: &Path,
     live: bool,
     pacing: &Option<Arc<PacingState>>,
+    task_limit: Option<usize>,
 ) -> Result<()> {
     let new_results: Arc<Mutex<Vec<TaskResult>>> = Arc::new(Mutex::new(Vec::new()));
+    // Reserve result slots before each worker calls execute_one. This keeps
+    // parallel workers from overshooting the sampled task budget.
+    let task_claims = Arc::new(AtomicUsize::new(task_results.len()));
     // Seed with the checkpoint-resumed count so the live progress line shows
     // the total pass count, not just tasks completed in this run.
     let passed = Arc::new(AtomicUsize::new(*passed_count));
@@ -1431,6 +1541,7 @@ fn run_benchmark_parallel(
             let passed = Arc::clone(&passed);
             let failed = Arc::clone(&failed);
             let cp_path = cp_path_owned.clone();
+            let task_claims = Arc::clone(&task_claims);
 
             s.spawn(move || {
                 // Each worker gets its own client (blocking reqwest is !Send).
@@ -1460,6 +1571,12 @@ fn run_benchmark_parallel(
                         .is_some()
                     {
                         break;
+                    }
+                    if let Some(limit) = task_limit {
+                        let claim = task_claims.fetch_add(1, Ordering::Relaxed);
+                        if claim >= limit {
+                            break;
+                        }
                     }
 
                     let (prev_output, prev_thinking) = tracker.snapshot();
@@ -2427,6 +2544,25 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_normalizes_numeric_task_ids_before_deduplication() {
+        let path = tmp_checkpoint_path("canonical-ids");
+        let first = TaskResult::new("task-01", true, 1.0, vec![]);
+        let second = TaskResult::new("task-1", true, 1.0, vec![]);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&second).unwrap()
+            ),
+        )
+        .unwrap();
+        let error = load_checkpoint(&path).unwrap_err();
+        assert!(error.to_string().contains("duplicate task id 'task-1'"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn checkpoint_concurrent_appends_not_corrupted() {
         // 8 threads x 50 appends: every line must be a valid TaskResult JSON.
         let path = tmp_checkpoint_path("concurrent");
@@ -2583,6 +2719,89 @@ mod tests {
     }
 
     #[test]
+    fn quick_sampling_limits_sequential_execution() {
+        let _state = BENCHMARK_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(lifecycle_chat_response("x"))
+            .expect(2)
+            .create();
+        let model = lifecycle_model(&server.url());
+        let client = Client::new(&server.url()).unwrap();
+        let words = (0..20).map(|index| format!("w{index}")).collect::<Vec<_>>();
+        let base = lifecycle_yaml(serde_json::json!({"words": words}));
+        let config = crate::config::attach_sample_percent(base, 10);
+        let temp = tempfile::tempdir().unwrap();
+        let context = CheckpointContext::new(temp.path().to_str().unwrap());
+
+        benchmarks::pre_execute_benchmark("reverse", &config).unwrap();
+        let result = run_benchmark(
+            "reverse", &model, &client, &config, true, 1, false, &context,
+        )
+        .unwrap();
+
+        assert_eq!(result.task_count(), 2);
+        mock.assert();
+    }
+
+    #[test]
+    fn quick_sampling_limits_parallel_execution() {
+        let _state = BENCHMARK_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(lifecycle_chat_response("x"))
+            .expect(2)
+            .create();
+        let model = lifecycle_model(&server.url());
+        let words = (0..20).map(|index| format!("w{index}")).collect::<Vec<_>>();
+        let base = lifecycle_yaml(serde_json::json!({"words": words}));
+        let config = crate::config::attach_sample_percent(base, 10);
+        benchmarks::pre_execute_benchmark("reverse", &config).unwrap();
+        let benchmark = benchmarks::get_benchmark("reverse").unwrap();
+        let limit = sampling_task_limit("reverse", Some(benchmark), &config).unwrap();
+        assert_eq!(limit, Some(2));
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut results = Vec::new();
+        let mut passed = 0;
+        run_benchmark_parallel(
+            "reverse",
+            &model,
+            &config,
+            4,
+            &mut results,
+            &mut passed,
+            false,
+            &temp.path().join("checkpoint.jsonl"),
+            false,
+            &None,
+            limit,
+        )
+        .unwrap();
+
+        assert_eq!(results.len(), 2);
+        mock.assert();
+    }
+
+    #[test]
+    fn malformed_internal_sample_percent_is_rejected() {
+        let config = lifecycle_yaml(serde_json::json!({"_sample_percent": "10"}));
+        let benchmark = benchmarks::get_benchmark("reverse").unwrap();
+        let error = sampling_task_limit("reverse", Some(benchmark), &config).unwrap_err();
+        assert!(error.to_string().contains("non-numeric"));
+    }
+
+    #[test]
     fn legacy_context_callback_keeps_cumulative_snapshot_and_results() {
         let _pid_guard = TEST_PID_LOCK
             .lock()
@@ -2727,6 +2946,116 @@ mod tests {
     }
 
     #[test]
+    fn quick_checkpoint_resume_stops_at_sample_limit() {
+        let _state = BENCHMARK_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = mockito::Server::new();
+        let model = lifecycle_model(&server.url());
+        let words = (0..20).map(|index| format!("w{index}")).collect::<Vec<_>>();
+        let base = lifecycle_yaml(serde_json::json!({"words": words}));
+        let config = crate::config::attach_sample_percent(base, 10);
+        let temp = tempfile::tempdir().unwrap();
+        let context = CheckpointContext::new(temp.path().to_str().unwrap());
+        let cp_path = checkpoint_path(&model, "reverse", &config, &context);
+
+        {
+            let first = server
+                .mock("POST", "/chat/completions")
+                .match_body(mockito::Matcher::Regex("w0".to_string()))
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(lifecycle_chat_response("x"))
+                .expect(1)
+                .create();
+            let interrupted = server
+                .mock("POST", "/chat/completions")
+                .match_body(mockito::Matcher::Regex("w1".to_string()))
+                .with_status(400)
+                .with_body("{\"error\":\"interrupted\"}")
+                .expect(1)
+                .create();
+            let client = Client::new(&server.url()).unwrap();
+            benchmarks::pre_execute_benchmark("reverse", &config).unwrap();
+            let error = run_benchmark(
+                "reverse", &model, &client, &config, false, 1, false, &context,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("400"));
+            first.assert();
+            interrupted.assert();
+        }
+
+        assert_eq!(load_checkpoint(&cp_path).unwrap().len(), 1);
+        {
+            let resumed = server
+                .mock("POST", "/chat/completions")
+                .match_body(mockito::Matcher::Regex("w1".to_string()))
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(lifecycle_chat_response("x"))
+                .expect(1)
+                .create();
+            let client = Client::new(&server.url()).unwrap();
+            benchmarks::pre_execute_benchmark("reverse", &config).unwrap();
+            let result = run_benchmark(
+                "reverse", &model, &client, &config, false, 1, false, &context,
+            )
+            .unwrap();
+            resumed.assert();
+            assert_eq!(result.task_count(), 2);
+            let tasks = result.raw["per_task"].as_array().unwrap();
+            assert_eq!(tasks[0]["task_id"], "task-0");
+            assert_eq!(tasks[1]["task_id"], "task-1");
+        }
+        assert!(!cp_path.exists());
+    }
+
+    #[test]
+    fn quick_sampling_discards_stale_checkpoint_ids() {
+        let _state = BENCHMARK_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .match_body(mockito::Matcher::Regex("w0".to_string()))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(lifecycle_chat_response("x"))
+            .expect(1)
+            .create();
+        let model = lifecycle_model(&server.url());
+        let client = Client::new(&server.url()).unwrap();
+        let words = (0..20).map(|index| format!("w{index}")).collect::<Vec<_>>();
+        let base = lifecycle_yaml(serde_json::json!({"words": words}));
+        let config = crate::config::attach_sample_percent(base, 10);
+        let temp = tempfile::tempdir().unwrap();
+        let context = CheckpointContext::new(temp.path().to_str().unwrap());
+        let cp_path = checkpoint_path(&model, "reverse", &config, &context);
+
+        benchmarks::pre_execute_benchmark("reverse", &config).unwrap();
+        for index in [1, 2, 19] {
+            append_checkpoint(
+                &cp_path,
+                &TaskResult::new(format!("task-{index}"), true, 1.0, vec![]),
+            )
+            .unwrap();
+        }
+        let result = run_benchmark(
+            "reverse", &model, &client, &config, false, 1, false, &context,
+        )
+        .unwrap();
+
+        assert_eq!(result.task_count(), 2);
+        let tasks = result.raw["per_task"].as_array().unwrap();
+        assert_eq!(tasks[0]["task_id"], "task-0");
+        assert_eq!(tasks[1]["task_id"], "task-1");
+        mock.assert();
+        assert!(!cp_path.exists());
+    }
+
+    #[test]
     fn parallel_workers_execute_and_restore_dataset_order() {
         let _state = BENCHMARK_STATE_LOCK
             .lock()
@@ -2756,6 +3085,7 @@ mod tests {
             &temp.path().join("checkpoint.jsonl"),
             false,
             &None,
+            None,
         )
         .unwrap();
         mock.assert();
@@ -2794,6 +3124,7 @@ mod tests {
             &temp.path().join("checkpoint.jsonl"),
             false,
             &None,
+            None,
         )
         .unwrap_err();
         mock.assert();

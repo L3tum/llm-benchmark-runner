@@ -601,14 +601,19 @@ fn with_explicit_minebench_run_config(
 
 #[cfg(test)]
 fn attached_benchmark_config(config: &config::Config, bench_name: &str) -> yaml_serde::Value {
-    config::attach_docker_config(
+    let bench_cfg = config::attach_docker_config(
         config
             .benchmark
             .get(bench_name)
             .cloned()
             .unwrap_or(yaml_serde::Value::Null),
         &config.docker,
-    )
+    );
+    if config.sample_percent == 100 {
+        bench_cfg
+    } else {
+        config::attach_sample_percent(bench_cfg, config.sample_percent)
+    }
 }
 
 #[cfg(test)]
@@ -745,8 +750,14 @@ fn invalidate_resume_for_run_unchecked(
                 }
             }
         }
-        if !has_resume_identity && selected.contains("terminal_bench") {
-            // Legacy files predate dataset-revision fingerprints.  Re-run
+        if !has_resume_identity && config.sample_percent != 100 {
+            // Legacy results predate sampling identity. They may contain full
+            // benchmark results, so never reuse them for a sampled run.
+            for bench_name in &selected {
+                remove_resume_benchmark(model_data, bench_name);
+            }
+        } else if !has_resume_identity && selected.contains("terminal_bench") {
+            // Legacy files predate dataset-revision fingerprints. Re-run
             // TerminalBench once so an old `main` result cannot be reused
             // after TERMINAL_BENCH_COMMIT changes.
             remove_resume_benchmark(model_data, "terminal_bench");
@@ -784,6 +795,12 @@ impl ResumeIdentitySet {
         output_dir: &str,
         benchmark_config: &HashMap<String, yaml_serde::Value>,
     ) -> Self {
+        let benchmark_config = config::with_sample_percent(
+            benchmark_config.clone(),
+            benchmarks,
+            config.sample_percent,
+        )
+        .expect("resume identity requires a valid sample_percent");
         let context = runner::CheckpointContext::new(output_dir);
         let mut per_model = HashMap::new();
         for model in &config.models {
@@ -832,6 +849,25 @@ fn preserve_omitted_resume_identities(identities: &mut ResumeIdentitySet, state:
     }
 }
 
+/// Remove selected benchmarks from legacy resume state when sampling is active.
+fn invalidate_legacy_sampled_benchmarks(
+    state: &mut ResumeState,
+    model_name: &str,
+    selected: &HashSet<String>,
+) {
+    if let Some(results) = state.all_models_results.get_mut(model_name) {
+        for bench_name in selected {
+            results.remove(bench_name.as_str());
+        }
+    }
+    if let Some(completed) = state.completed_benchmarks_per_model.get_mut(model_name) {
+        completed.retain(|benchmark| !selected.contains(benchmark));
+    }
+    if let Some(failed) = state.failed_benchmarks_per_model.get_mut(model_name) {
+        failed.retain(|benchmark| !selected.contains(benchmark));
+    }
+}
+
 /// Invalidate an already-deserialized resume state using precomputed expected
 /// identities. This is the owning-run counterpart of the JSON invalidation
 /// helper; it preserves the same model/benchmark removal and list semantics
@@ -849,9 +885,12 @@ fn invalidate_resume_state_for_run(
         let model_name = model.display_name.clone();
         let Some(saved_identity) = state.resume_identities.get(&model_name).cloned() else {
             // Legacy files have no identity metadata and remain resumable for
-            // most benchmarks.  TerminalBench is the exception: without a
-            // saved revision fingerprint, conservatively re-execute it so a
-            // changed TERMINAL_BENCH_COMMIT cannot reuse stale tasks.
+            // full runs. Sampled runs must re-execute selected benchmarks since
+            // legacy results may contain the full workload. TerminalBench also
+            // needs re-execution for its dataset-revision fingerprint.
+            if config.sample_percent != 100 {
+                invalidate_legacy_sampled_benchmarks(state, &model_name, &selected);
+            }
             if selected.contains("terminal_bench") {
                 if let Some(results) = state.all_models_results.get_mut(&model_name) {
                     results.remove("terminal_bench");
@@ -1248,6 +1287,8 @@ fn run_benchmarks(
     } else {
         config.benchmarks.clone()
     };
+    let run_benchmark_config =
+        config::with_sample_percent(run_benchmark_config, &benchmarks, config.sample_percent)?;
 
     let mut existing_results = if no_resume {
         runner::clear_checkpoints_in(std::path::Path::new(&output_dir));
@@ -2751,6 +2792,7 @@ mod tests {
             docker: config::DockerConfig::default(),
             comparisons: Vec::new(),
             max_concurrency: 1,
+            sample_percent: 100,
         }
     }
 
@@ -3294,6 +3336,62 @@ mod tests {
         assert!(
             !state.completed_benchmarks_per_model[&model_name]
                 .contains(&"terminal_bench".to_string())
+        );
+    }
+
+    #[test]
+    fn quick_identity_differs_from_full_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().to_string_lossy().to_string();
+        let full = resume_test_config("server-a");
+        let mut quick = resume_test_config("server-a");
+        quick.sample_percent = 10;
+
+        let full_identities = ResumeIdentitySet::new(&full, &full.benchmarks, &output);
+        let quick_identities = ResumeIdentitySet::new(&quick, &quick.benchmarks, &output);
+        let full_identity = &full_identities.per_model["resume-model"]["benchmarks"]["mmlu_pro"];
+        let quick_identity = &quick_identities.per_model["resume-model"]["benchmarks"]["mmlu_pro"];
+        assert_ne!(full_identity, quick_identity);
+    }
+
+    #[test]
+    fn legacy_full_results_are_invalidated_for_quick_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().to_string_lossy().to_string();
+        let mut config = resume_test_config("server-a");
+        config.sample_percent = 10;
+        let model_name = config.models[0].display_name.clone();
+        let legacy = serde_json::json!({
+            "models": {
+                (model_name.clone()): {
+                    "benchmarks_completed": ["mmlu_pro"],
+                    "benchmarks_failed": [],
+                    "benchmarks": {"mmlu_pro": resume_test_result()}
+                }
+            }
+        });
+
+        let mut json_state = legacy.clone();
+        invalidate_resume_for_run(&mut json_state, &config, &config.benchmarks, &output).unwrap();
+        assert!(
+            json_state["models"]["resume-model"]["benchmarks"]
+                .get("mmlu_pro")
+                .is_none()
+        );
+        assert!(
+            json_state["models"]["resume-model"]["benchmarks_completed"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut state = load_resume_state_owned(Some(legacy)).unwrap();
+        let identities = ResumeIdentitySet::new(&config, &config.benchmarks, &output);
+        invalidate_resume_state_for_run(&mut state, &config, &config.benchmarks, &identities)
+            .unwrap();
+        assert!(!state.all_models_results[&model_name].contains_key("mmlu_pro"));
+        assert!(
+            !state.completed_benchmarks_per_model[&model_name].contains(&"mmlu_pro".to_string())
         );
     }
 

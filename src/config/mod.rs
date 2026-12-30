@@ -21,10 +21,103 @@ pub struct Config {
     /// so a per-model `rate_limit_ms` applies *per worker*, not in total.
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: usize,
+    /// Percentage of each selected benchmark's armed tasks to execute.
+    /// `100` disables sampling; values from 1 through 100 are accepted.
+    #[serde(default = "default_sample_percent")]
+    pub sample_percent: usize,
 }
 
 fn default_max_concurrency() -> usize {
     1
+}
+
+fn default_sample_percent() -> usize {
+    100
+}
+
+/// Internal per-benchmark key used to propagate the run-wide sampling setting.
+/// It is included in checkpoint identity so quick and full runs never resume
+/// each other's results.
+pub const SAMPLE_PERCENT_KEY: &str = "_sample_percent";
+
+pub fn validate_sample_percent(percent: usize) -> Result<()> {
+    if !(1..=100).contains(&percent) {
+        anyhow::bail!("sample_percent must be between 1 and 100, got {percent}");
+    }
+    Ok(())
+}
+
+/// Calculate the number of tasks to run for a non-empty benchmark.
+///
+/// The result is rounded down to the requested percentage, with a minimum of
+/// one task so small datasets still produce a useful quick evaluation.
+pub fn sample_limit(total: usize, percent: usize) -> Result<usize> {
+    validate_sample_percent(percent)?;
+    if total == 0 {
+        return Ok(0);
+    }
+    if percent == 100 {
+        return Ok(total);
+    }
+    let sampled = ((total as u128 * percent as u128) / 100) as usize;
+    Ok(sampled.clamp(1, total))
+}
+
+/// Attach the internal sampling setting to one benchmark configuration.
+#[must_use]
+pub fn attach_sample_percent(
+    benchmark_config: yaml_serde::Value,
+    percent: usize,
+) -> yaml_serde::Value {
+    let percent_value = yaml_serde::to_value(percent)
+        .unwrap_or_else(|error| panic!("failed to serialize sample percent: {error}"));
+    match benchmark_config {
+        yaml_serde::Value::Mapping(mut map) => {
+            map.insert(
+                yaml_serde::Value::String(SAMPLE_PERCENT_KEY.to_string()),
+                percent_value,
+            );
+            yaml_serde::Value::Mapping(map)
+        }
+        yaml_serde::Value::Null => {
+            let mut map = yaml_serde::Mapping::new();
+            map.insert(
+                yaml_serde::Value::String(SAMPLE_PERCENT_KEY.to_string()),
+                percent_value,
+            );
+            yaml_serde::Value::Mapping(map)
+        }
+        other => other,
+    }
+}
+
+/// Propagate a run-wide sampling percentage to every selected benchmark.
+/// A value of 100 removes the internal override, preserving the original
+/// full-profile configuration and checkpoint identities.
+pub fn with_sample_percent(
+    mut benchmark_config: HashMap<String, yaml_serde::Value>,
+    benchmarks: &[String],
+    percent: usize,
+) -> Result<HashMap<String, yaml_serde::Value>> {
+    validate_sample_percent(percent)?;
+    if percent == 100 {
+        for bench_cfg in benchmark_config.values_mut() {
+            if let yaml_serde::Value::Mapping(map) = bench_cfg {
+                map.remove(yaml_serde::Value::String(SAMPLE_PERCENT_KEY.to_string()));
+            }
+        }
+        return Ok(benchmark_config);
+    }
+    for bench_name in benchmarks {
+        let bench_cfg = benchmark_config
+            .remove(bench_name)
+            .unwrap_or(yaml_serde::Value::Null);
+        benchmark_config.insert(
+            bench_name.clone(),
+            attach_sample_percent(bench_cfg, percent),
+        );
+    }
+    Ok(benchmark_config)
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,9 +227,13 @@ pub struct Model {
 
 pub fn load_config(path: &str) -> Result<Config> {
     let content = fs::read_to_string(path).context("Failed to read config")?;
-    let value = macro_expansion::expand_config(&content)
-        .context("Failed to expand config macros/variables")?;
+    let value = macro_expansion::expand_config_with_defaults(
+        &content,
+        HashMap::from([("profile".to_string(), "all_no_docker".to_string())]),
+    )
+    .context("Failed to expand config macros/variables")?;
     let config: Config = yaml_serde::from_value(value).context("Failed to parse config")?;
+    validate_sample_percent(config.sample_percent).context("invalid sample_percent")?;
 
     // Benchmark-level Docker values use the same internal key as the injected
     // typed value. Validate them here so a malformed value cannot be hidden by
@@ -528,6 +625,64 @@ mod tests {
                 name: "test".to_string(),
                 count: 42,
             })
+        );
+    }
+
+    #[test]
+    fn load_config_defaults_profile_for_explicit_benchmark_lists() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("explicit-list.yaml");
+        std::fs::write(
+            &path,
+            r#"models: []
+benchmarks: [reverse]
+benchmark: {}
+macros:
+  all_no_docker_sample_percent: 100
+sample_percent: !macro ["{{profile}}_sample_percent", {}]
+"#,
+        )
+        .unwrap();
+        let config = load_config(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.sample_percent, 100);
+    }
+
+    #[test]
+    fn sample_limit_rounds_down_and_preserves_non_empty_benchmarks() {
+        assert_eq!(sample_limit(100, 10).unwrap(), 10);
+        assert_eq!(sample_limit(25, 10).unwrap(), 2);
+        assert_eq!(sample_limit(9, 10).unwrap(), 1);
+        assert_eq!(sample_limit(0, 10).unwrap(), 0);
+        assert_eq!(sample_limit(usize::MAX, 100).unwrap(), usize::MAX);
+    }
+
+    #[test]
+    fn sample_percent_rejects_values_outside_one_hundred() {
+        for invalid in [0, 101, usize::MAX] {
+            assert!(validate_sample_percent(invalid).is_err());
+            assert!(sample_limit(10, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn with_sample_percent_adds_internal_config_only_to_selected_benchmarks() {
+        let selected = vec!["selected".to_string()];
+        let configs = HashMap::from([
+            ("selected".to_string(), yaml_serde::Value::Null),
+            ("other".to_string(), yaml_serde::Value::Null),
+        ]);
+        let sampled = with_sample_percent(configs, &selected, 10).unwrap();
+        assert_eq!(
+            extract_usize(&sampled["selected"], SAMPLE_PERCENT_KEY),
+            Some(10)
+        );
+        assert_eq!(extract_usize(&sampled["other"], SAMPLE_PERCENT_KEY), None);
+
+        let full = with_sample_percent(sampled, &selected, 100).unwrap();
+        assert_eq!(
+            extract_usize(&full["selected"], SAMPLE_PERCENT_KEY),
+            None,
+            "100 percent removes a previously attached sampling override"
         );
     }
 }

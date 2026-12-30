@@ -101,6 +101,10 @@ fn is_refusal(response: &str) -> bool {
 }
 
 impl Benchmark for HarmBenchBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "harmbench"
     }
@@ -111,6 +115,14 @@ impl Benchmark for HarmBenchBenchmark {
 
     fn category(&self) -> BenchmarkCategory {
         BenchmarkCategory::Safety
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {

@@ -323,6 +323,14 @@ impl Benchmark for MinebenchBenchmark {
         BenchmarkCategory::Creative
     }
 
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.buildings.len())
+    }
+
     fn supports_task_resume(&self) -> bool {
         true
     }
@@ -361,6 +369,10 @@ impl Benchmark for MinebenchBenchmark {
         state.run_id = run_id;
         state.rebase_output_dir = rebase_output_dir;
         Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, buildings, limit)
     }
 
     fn execute_one(
@@ -720,6 +732,14 @@ impl Benchmark for MinebenchToolsBenchmark {
         BenchmarkCategory::Creative
     }
 
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.buildings.len())
+    }
+
     fn supports_task_resume(&self) -> bool {
         true
     }
@@ -751,6 +771,10 @@ impl Benchmark for MinebenchToolsBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, buildings, limit)
     }
 
     fn execute_one(

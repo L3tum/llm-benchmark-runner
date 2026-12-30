@@ -108,6 +108,10 @@ fn load_eamt_dataset() -> Vec<EAItem> {
 }
 
 impl Benchmark for EAMTBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "ea_mt"
     }
@@ -155,6 +159,14 @@ impl Benchmark for EAMTBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn execute_one(

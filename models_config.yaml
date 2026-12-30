@@ -8,11 +8,17 @@
 #
 #   "all"              — curated benchmark profile (56 total, incl. Docker)
 #   "all_no_docker"    — curated profile without Docker-only benchmarks (45 total)
+#   "quick"            — 10% of every all_no_docker benchmark (45 total)
 # ---------------------------------------------------------------------------
 variables:
   profile: "all_no_docker"
 
 macros:
+  # Profile-specific task sampling percentages.
+  all_sample_percent: 100
+  all_no_docker_sample_percent: 100
+  quick_sample_percent: 10
+
   # Run the curated full benchmark profile.
   all:
     - mmlu_pro
@@ -123,6 +129,11 @@ macros:
     - bbh
     - truthful_qa_gen
 
+  # Quick evaluation retains every Docker-free benchmark and samples 10% of
+  # each benchmark's configured tasks.
+  quick:
+    !macro [all_no_docker, {}]
+
 models:
   - display_name: "MyModel Q4"
     model: "model"  # model name to send to the proxy API (llama-server uses "model")
@@ -140,10 +151,13 @@ models:
     cmd: "llama-server -m /path/to/model.Q5.gguf --port 28288"
     proxy: "http://localhost:28288/v1"
 
-# Benchmarks to run. Use a profile macro for "all" or "all_no_docker",
+# Benchmarks to run. Use a profile macro for "all", "all_no_docker", or "quick",
 # or replace the line below with an explicit list for fine-grained control.
 benchmarks:
   !macro ["{{profile}}", {}]
+
+# The selected profile supplies the per-benchmark task sampling percentage.
+sample_percent: !macro ["{{profile}}_sample_percent", {}]
 
 # To override with a custom list, replace the line above with explicit entries:
 # benchmarks:

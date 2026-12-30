@@ -201,6 +201,10 @@ fn response_matches_answer(response: &str, answer: &str) -> bool {
 }
 
 impl Benchmark for RulerBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "ruler"
     }
@@ -232,6 +236,14 @@ impl Benchmark for RulerBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn supports_task_resume(&self) -> bool {

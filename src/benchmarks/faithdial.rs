@@ -143,6 +143,10 @@ fn load_faithdial_data(cache_dir: &Path, url: &str) -> Result<Vec<FaithDialItem>
 }
 
 impl Benchmark for FaithDialBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "faithdial"
     }
@@ -178,6 +182,14 @@ impl Benchmark for FaithDialBenchmark {
 
     fn max_parallel(&self) -> usize {
         usize::MAX
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn pre_execute(&self, _config: &yaml_serde::Value) -> Result<()> {

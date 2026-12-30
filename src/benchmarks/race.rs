@@ -100,6 +100,10 @@ fn load_race_dataset() -> Result<Vec<RaceItem>> {
 }
 
 impl Benchmark for RaceBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "race"
     }
@@ -147,6 +151,14 @@ impl Benchmark for RaceBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn execute_one(

@@ -116,6 +116,10 @@ fn load_mmlu_prox(languages: &[String]) -> Result<Vec<MmluProXItem>> {
 }
 
 impl Benchmark for MmluProxBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "mmlu_prox"
     }
@@ -177,6 +181,14 @@ impl Benchmark for MmluProxBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn execute_one(

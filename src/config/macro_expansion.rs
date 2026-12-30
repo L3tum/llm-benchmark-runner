@@ -43,8 +43,20 @@ type MetadataTriple = (HashMap<String, String>, HashMap<String, Value>, Value);
 /// Expand macros and variables in a YAML config string, returning the clean
 /// `Value` tree for typed deserialization.
 pub fn expand_config(content: &str) -> Result<Value> {
+    expand_config_with_defaults(content, HashMap::new())
+}
+
+/// Expand a config with fallback variables for fields that are optional in
+/// custom configs. Existing variables always take precedence.
+pub fn expand_config_with_defaults(
+    content: &str,
+    defaults: HashMap<String, String>,
+) -> Result<Value> {
     let parsed = yaml_serde::from_str(content).context("Failed to parse YAML")?;
-    let (variables, macros, config) = extract_metadata(parsed)?;
+    let (mut variables, macros, config) = extract_metadata(parsed)?;
+    for (key, value) in defaults {
+        variables.entry(key).or_insert(value);
+    }
     expand_value(config, &variables, &macros, &mut Vec::new(), "<root>")
 }
 
@@ -73,15 +85,19 @@ fn extract_metadata(value: Value) -> Result<MetadataTriple> {
 /// `HashMap<String, String>`. Used for both `variables` and macro arguments.
 fn parse_scalars(value: Option<Value>, kind: &str) -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
-    if let Some(Value::Mapping(mapping)) = value {
-        for (k, v) in mapping {
-            let key = match k {
-                Value::String(s) => s,
-                other => bail!("{kind} key must be a string, got: {other:?}"),
-            };
-            let val = scalar_to_string(&v, &key, kind)?;
-            map.insert(key, val);
+    match value {
+        None | Some(Value::Null) => {}
+        Some(Value::Mapping(mapping)) => {
+            for (k, v) in mapping {
+                let key = match k {
+                    Value::String(s) => s,
+                    other => bail!("{kind} key must be a string, got: {other:?}"),
+                };
+                let val = scalar_to_string(&v, &key, kind)?;
+                map.insert(key, val);
+            }
         }
+        Some(other) => bail!("{kind} section must be a mapping, got: {other:?}"),
     }
     Ok(map)
 }
@@ -297,6 +313,12 @@ mod tests {
     fn undefined_variable() {
         let vars = HashMap::new();
         assert!(interpolate("Hello {{nope}}!", &vars, "test").is_err());
+    }
+
+    #[test]
+    fn non_mapping_variables_are_rejected() {
+        let content = "variables: \"profile=quick\"\nmodels: []\n";
+        assert!(expand_config_with_defaults(content, HashMap::new()).is_err());
     }
 
     #[test]

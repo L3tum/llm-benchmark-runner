@@ -218,6 +218,18 @@ fn load_truthfulqa() -> Result<TruthfulQADataset> {
 }
 
 impl Benchmark for TruthfulQABenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
+    }
+
     fn name(&self) -> &'static str {
         "truthful_qa"
     }
@@ -386,6 +398,18 @@ Now, answer the following question with only the letter of the best answer:
 }
 
 impl Benchmark for TruthfulQAMC2Benchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
+    }
+
     fn name(&self) -> &'static str {
         "truthful_qa_mc2"
     }

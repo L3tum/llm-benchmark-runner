@@ -142,6 +142,14 @@ impl Benchmark for EncodeDecodeBenchmark {
         BenchmarkCategory::StringManipulation
     }
 
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.instances.len())
+    }
+
     fn supports_task_resume(&self) -> bool {
         true
     }
@@ -170,6 +178,10 @@ impl Benchmark for EncodeDecodeBenchmark {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         load_words(&mut state, config, &self.cfg);
         Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, instances, limit)
     }
 
     fn execute_one(

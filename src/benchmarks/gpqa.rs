@@ -83,6 +83,10 @@ fn group_by_category(items: Vec<GpqaItem>) -> HashMap<String, Vec<GpqaItem>> {
 }
 
 impl Benchmark for GpqaBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "gpqa"
     }
@@ -154,7 +158,8 @@ impl Benchmark for GpqaBenchmark {
         let all_data = group_by_category(all_items);
 
         // Determine which categories to evaluate
-        let available_categories: Vec<String> = all_data.keys().cloned().collect();
+        let mut available_categories: Vec<String> = all_data.keys().cloned().collect();
+        available_categories.sort();
         let subjects_to_eval: Vec<String> = if let Some(subj) = &subjects {
             let mut result = Vec::new();
             for s in subj {

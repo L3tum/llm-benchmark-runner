@@ -164,6 +164,10 @@ fn score_truthfulness(model_answer: &str, item: &TruthfulQAGenItem) -> f64 {
 }
 
 impl Benchmark for TruthfulQAGenBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "truthful_qa_gen"
     }
@@ -195,6 +199,14 @@ impl Benchmark for TruthfulQAGenBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn supports_task_resume(&self) -> bool {

@@ -402,6 +402,10 @@ fn validate_mmlu_pro_plus_items(items: &[MmluProPlusItem]) -> Result<()> {
 }
 
 impl Benchmark for MmluProPlusBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "mmlu_pro_plus"
     }
@@ -450,6 +454,14 @@ impl Benchmark for MmluProPlusBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn execute_one(

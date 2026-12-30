@@ -146,10 +146,22 @@ macro_rules! impl_svg_benchmark {
                 BenchmarkCategory::Creative
             }
 
+            fn task_count(&self) -> Option<usize> {
+                Some(1)
+            }
+
             fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 // Re-arm for each model while retaining the configured run context.
                 configure_svg_state(&mut state, config)
+            }
+
+            fn sample_tasks(&self, limit: usize) -> Result<()> {
+                if limit == 0 {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.done = true;
+                }
+                Ok(())
             }
 
             fn execute_one(

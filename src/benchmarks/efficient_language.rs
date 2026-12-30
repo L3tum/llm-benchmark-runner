@@ -87,6 +87,20 @@ impl Benchmark for EfficientLanguageBenchmark {
         BenchmarkCategory::Reasoning
     }
 
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(
+            state
+                .instances
+                .iter()
+                .map(|instance| instance.tests.len())
+                .sum::<usize>(),
+        )
+    }
+
     fn max_parallel(&self) -> usize {
         usize::MAX
     }
@@ -136,11 +150,9 @@ impl Benchmark for EfficientLanguageBenchmark {
         let mut instances = generate_instances().clone();
 
         // Shuffle with optional seed for reproducibility
-        let mut rng = if let Some(s) = seed {
-            rand::rngs::StdRng::seed_from_u64(s)
-        } else {
-            rand::rngs::StdRng::from_entropy()
-        };
+        // A fixed default keeps the armed order stable across models and
+        // checkpoint re-arms; an explicit seed can still customize it.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed.unwrap_or(42));
         instances.shuffle(&mut rng);
 
         if let Some(n) = num_samples
@@ -154,6 +166,42 @@ impl Benchmark for EfficientLanguageBenchmark {
         state.completed_ids.clear();
         drop(state);
 
+        Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if limit == 0 {
+            state.instances.clear();
+        } else {
+            let mut remaining = limit;
+            let mut retained_instances = 0;
+            for instance in &mut state.instances {
+                if remaining == 0 {
+                    break;
+                }
+                let tests_len = instance.tests.len();
+                if tests_len <= remaining {
+                    remaining -= tests_len;
+                } else {
+                    instance.tests.truncate(remaining);
+                    remaining = 0;
+                }
+                retained_instances += 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            state.instances.truncate(retained_instances);
+        }
+
+        state.current_idx = 0;
+        state.test_idx = 0;
+        state.completed_ids.clear();
         Ok(())
     }
 
@@ -316,6 +364,64 @@ mod tests {
                     "Easy instance should show full dictionary"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sample_tasks_truncates_nested_tests_in_execution_order() {
+        let make_benchmark = || {
+            let bench = EfficientLanguageBenchmark::default();
+            let mut state = bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.instances = (0..3)
+                .map(|instance_idx| EfficientInstance {
+                    difficulty: Difficulty::Easy,
+                    full_dictionary: vec![],
+                    shown_dictionary: vec![],
+                    tests: (0..2)
+                        .map(|test_idx| {
+                            (
+                                format!("{instance_idx}-{test_idx}"),
+                                format!("expected-{instance_idx}-{test_idx}"),
+                            )
+                        })
+                        .collect(),
+                })
+                .collect();
+            state.current_idx = 2;
+            state.test_idx = 1;
+            state.completed_ids.insert("task-0-0".to_string());
+            drop(state);
+            bench
+        };
+
+        for (limit, expected) in [
+            (0, vec![]),
+            (1, vec![1]),
+            (2, vec![2]),
+            (3, vec![2, 1]),
+            (4, vec![2, 2]),
+            (5, vec![2, 2, 1]),
+            (6, vec![2, 2, 2]),
+            (usize::MAX, vec![2, 2, 2]),
+        ] {
+            let bench = make_benchmark();
+            bench.sample_tasks(limit).unwrap();
+            let state = bench
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let actual: Vec<usize> = state
+                .instances
+                .iter()
+                .map(|instance| instance.tests.len())
+                .collect();
+            assert_eq!(actual, expected, "limit {limit}");
+            assert_eq!(state.current_idx, 0);
+            assert_eq!(state.test_idx, 0);
+            assert!(state.completed_ids.is_empty());
         }
     }
 

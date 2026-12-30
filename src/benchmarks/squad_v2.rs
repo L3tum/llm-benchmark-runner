@@ -123,6 +123,10 @@ fn load_squad_v2_data(cache_dir: &Path, url: &str) -> Result<Vec<SquadV2Item>> {
 }
 
 impl Benchmark for SquadV2Benchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "squad_v2"
     }
@@ -170,6 +174,14 @@ impl Benchmark for SquadV2Benchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn execute_one(

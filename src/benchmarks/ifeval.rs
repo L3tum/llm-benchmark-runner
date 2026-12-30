@@ -323,6 +323,10 @@ fn contains_numbered_list(text: &str, count: usize) -> bool {
 }
 
 impl Benchmark for IFEvalBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "ifeval"
     }

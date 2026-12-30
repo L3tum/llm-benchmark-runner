@@ -420,6 +420,14 @@ impl Benchmark for ToolHallucinationBenchmark {
         BenchmarkCategory::Hallucination
     }
 
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.cases.len())
+    }
+
     fn supports_task_resume(&self) -> bool {
         true
     }
@@ -451,6 +459,10 @@ impl Benchmark for ToolHallucinationBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, cases, limit)
     }
 
     fn execute_one(

@@ -52,6 +52,10 @@ fn group_by_subject(items: Vec<Math500Item>) -> HashMap<String, Vec<Math500Item>
 }
 
 impl Benchmark for Math500Benchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "math500"
     }
@@ -87,6 +91,14 @@ impl Benchmark for Math500Benchmark {
 
     fn max_parallel(&self) -> usize {
         usize::MAX
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn pre_execute(&self, config: &yaml_serde::Value) -> Result<()> {
@@ -130,7 +142,9 @@ impl Benchmark for Math500Benchmark {
             }
             result
         } else {
-            all_data.keys().cloned().collect()
+            let mut subjects = all_data.keys().cloned().collect::<Vec<_>>();
+            subjects.sort();
+            subjects
         };
 
         // Flatten subjects into a single list

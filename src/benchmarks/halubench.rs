@@ -142,6 +142,10 @@ fn keyword_match(model_answer: &str, ground_truth: &str) -> bool {
 }
 
 impl Benchmark for HaluBenchBenchmark {
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, items, limit)
+    }
+
     fn name(&self) -> &'static str {
         "halubench"
     }
@@ -173,6 +177,14 @@ impl Benchmark for HaluBenchBenchmark {
         state.current_idx = 0;
         state.completed_ids.clear();
         Ok(())
+    }
+
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.items.len())
     }
 
     fn supports_task_resume(&self) -> bool {

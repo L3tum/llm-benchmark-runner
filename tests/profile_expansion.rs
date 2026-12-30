@@ -83,7 +83,7 @@ fn expand_shipped_profile(profile: &str) -> Config {
 
 #[test]
 fn shipped_profiles_only_expand_registered_benchmarks() {
-    for profile in ["all", "all_no_docker"] {
+    for profile in ["all", "all_no_docker", "quick"] {
         let config = expand_shipped_profile(profile);
         assert!(
             !config.benchmarks.is_empty(),
@@ -96,6 +96,26 @@ fn shipped_profiles_only_expand_registered_benchmarks() {
                 "profile {profile} references unregistered benchmark '{name}'"
             );
         }
+    }
+}
+
+#[test]
+fn quick_profile_retains_all_no_docker_and_samples_each_benchmark() {
+    let all = expand_shipped_profile("all");
+    let no_docker = expand_shipped_profile("all_no_docker");
+    let quick = expand_shipped_profile("quick");
+
+    assert_eq!(quick.benchmarks, no_docker.benchmarks);
+    assert_eq!(quick.sample_percent, 10);
+    assert_eq!(all.sample_percent, 100);
+    assert_eq!(no_docker.sample_percent, 100);
+
+    for name in &quick.benchmarks {
+        let benchmark = get_benchmark(name).unwrap();
+        assert!(
+            benchmark.task_count().is_some(),
+            "quick benchmark '{name}' does not expose a task count"
+        );
     }
 }
 

@@ -179,6 +179,14 @@ impl Benchmark for FictionalLanguageBenchmark {
         BenchmarkCategory::Reasoning
     }
 
+    fn task_count(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(state.instances.len())
+    }
+
     fn supports_task_resume(&self) -> bool {
         true
     }
@@ -236,6 +244,10 @@ impl Benchmark for FictionalLanguageBenchmark {
         drop(state);
 
         Ok(())
+    }
+
+    fn sample_tasks(&self, limit: usize) -> Result<()> {
+        crate::benchmark_truncate_armed_tasks!(self.state, instances, limit)
     }
 
     fn execute_one(

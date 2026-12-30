@@ -18,6 +18,22 @@ macro_rules! bm {
     };
 }
 
+/// Truncate a conventional armed benchmark state to its sampled prefix.
+/// The state must expose `current_idx` and `completed_ids`, as the standard
+/// dataset-backed benchmark states do.
+#[macro_export]
+macro_rules! benchmark_truncate_armed_tasks {
+    ($state:expr, $field:ident, $limit:expr) => {{
+        let mut state = $state
+            .lock()
+            .unwrap_or_else(::std::sync::PoisonError::into_inner);
+        state.$field.truncate($limit);
+        state.current_idx = 0;
+        state.completed_ids.clear();
+        Ok::<(), ::anyhow::Error>(())
+    }};
+}
+
 // Re-export shared translation benchmark types from shared module.
 pub use crate::shared::{Difficulty, TranslationState};
 
@@ -111,6 +127,22 @@ pub trait Benchmark: Send + Sync {
     /// Return `None` when the total is unknown (open-ended benchmarks).
     fn progress(&self) -> Option<(usize, usize)> {
         None
+    }
+
+    /// Number of executable tasks currently armed by [`Benchmark::pre_execute`].
+    ///
+    /// This is distinct from [`Benchmark::progress`]: it describes the planned workload,
+    /// not the cursor's current position. The default supports benchmarks that
+    /// already expose their total through `progress`; other benchmarks should
+    /// override it after loading their state.
+    fn task_count(&self) -> Option<usize> {
+        self.progress().map(|(_, total)| total)
+    }
+
+    /// Retain only the first `limit` armed tasks before checkpoint filtering.
+    /// Sampling calls this immediately after `pre_execute` and before resume.
+    fn sample_tasks(&self, _limit: usize) -> Result<()> {
+        anyhow::bail!("benchmark '{}' does not support task sampling", self.name())
     }
 
     /// Whether this benchmark supports resuming from a per-task checkpoint

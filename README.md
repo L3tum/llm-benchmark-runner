@@ -65,6 +65,27 @@ Edit `models_config.yaml`. Each model is:
 
 The `benchmarks` list controls which benchmarks to run (default: all registered). The `benchmark` section holds per-benchmark configuration.
 
+### Benchmark Profiles
+
+The shipped `models_config.yaml` provides three profile macros. Select one with the `profile` variable:
+
+| Profile | Benchmarks | Purpose |
+|---|---:|---|
+| `all` | 56 | Full curated profile, including Docker-backed benchmarks. |
+| `all_no_docker` | 45 | Curated profile without Docker-only benchmarks (the default). |
+| `quick` | 45 | Every `all_no_docker` benchmark, sampling 10% of each benchmark's tasks. |
+
+For a quick evaluation, set:
+
+```yaml
+variables:
+  profile: "quick"
+```
+
+The quick profile uses the same benchmark list as `all_no_docker` and sets `sample_percent: 10`. For each non-empty benchmark, the runner executes the configured task count multiplied by that percentage, rounded down, with a minimum of one task. Existing per-benchmark filters and limits still determine the configured task count. Dataset loading and preprocessing still run; only task execution is sampled. The full profiles use `sample_percent: 100` and do not apply a task budget.
+
+For a custom benchmark list, set the top-level `sample_percent` to a value from 1 through 100 (the default is 100). Sampling is available for benchmarks that implement armed task counts and prefix truncation; the shipped `quick` profile covers every `all_no_docker` benchmark. Other registered benchmarks reject sampling with a clear error rather than silently running the full workload.
+
 ### Macros & Variables (Config Reuse)
 
 Like llama-swap's macros, you can define **variables** and **block-level templates** (`!macro`) to avoid repetition across configs.
