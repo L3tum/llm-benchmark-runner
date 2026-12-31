@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
 # Build a static musl binary so the runtime can use the tiny Alpine-based
 # Docker CLI image. That image gives coding_eval access to `docker run` when
 # /var/run/docker.sock is mounted, without shipping a Docker daemon here.
-FROM rust:1.96 AS builder
+FROM rust:1.96@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376 AS builder
 
 ENV PATH="/root/.cargo/bin:${PATH}"
 
@@ -23,14 +23,14 @@ RUN --mount=type=cache,id=llm-benchmark-runner-cargo-registry,target=/root/.carg
 # DeepSWE host tools are built from immutable commits. Python and Node are
 # copied from musl-based images so the final Docker CLI image can run Pier and
 # the little-coder PiRpc proxy without a host installation.
-FROM python:3.12-alpine AS deep-swe-python
+FROM python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc AS deep-swe-python
 RUN apk add --no-cache git build-base libffi-dev openssl-dev \
     && python3 -m venv /opt/deep-swe-venv \
     && /opt/deep-swe-venv/bin/pip install --no-cache-dir \
         'git+https://github.com/datacurve-ai/pier.git@df89f994623a0a6a57229103b6fe910766693c30' \
     && /opt/deep-swe-venv/bin/pier --version | grep -q '0.3.1'
 
-FROM node:22.22.3-alpine AS deep-swe-node
+FROM node:22.22.3-alpine@sha256:e58326d0d441090181ac150dc2078d3e2cf6a0d42e809aebba3ef5880935ffdd AS deep-swe-node
 RUN apk add --no-cache git python3 make g++ bash \
     && git clone --quiet https://github.com/l3tum/little-coder.git /opt/little-coder \
     && git -C /opt/little-coder checkout --quiet 7b271d6c6cb83dac6bf221260f966364c0ced04f \
@@ -38,7 +38,7 @@ RUN apk add --no-cache git python3 make g++ bash \
 
 # Runtime includes the Docker CLI, static benchmark binary, and the pinned
 # DeepSWE host toolchain. rusqlite bundles SQLite so no sqlite3 CLI is needed.
-FROM docker:27-cli
+FROM docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
 
 WORKDIR /app
 EXPOSE 5050
