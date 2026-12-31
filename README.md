@@ -2,7 +2,7 @@
 
 A Rust benchmark suite for evaluating LLM models with **direct model execution**: launch each model, benchmark against its local API, then stop it.
 
-Supports **MMLU-Pro**, **GPQA Diamond**, **AIME 2025/2026**, **MATH-500**, **Coding Eval** (HumanEval+, MBPP+), **MultiPL-E** (30+ languages including C# and Rust), **SWE-Bench** (including Multilingual across 9 languages), **KLD divergence**, **Minebench**, **IFEval**, **HarmBench**, **TerminalBench 2.1**, **Fictional Language Translation**, **Efficient Language Translation**, and more.
+Supports **MMLU-Pro**, **GPQA Diamond**, **AIME 2025/2026**, **MATH-500**, **Coding Eval** (HumanEval+, MBPP+), **MultiPL-E** (30+ languages including C# and Rust), **SWE-Bench** (including Multilingual across 9 languages), opt-in **DeepSWE** via Pier/little-coder, **KLD divergence**, **Minebench**, **IFEval**, **HarmBench**, **TerminalBench 2.1**, **Fictional Language Translation**, **Efficient Language Translation**, and more.
 
 ## Quick Start
 
@@ -20,7 +20,8 @@ Supports **MMLU-Pro**, **GPQA Diamond**, **AIME 2025/2026**, **MATH-500**, **Cod
 
 - **Rust 1.83+** (stable)
 - A GGUF model and a runner (llama-server, ollama, etc.) exposing an OpenAI-compatible API
-- **Docker** (optional) — required only for code and SWE-Bench evaluations
+- **Docker** (optional) — required for code, SWE-Bench, and DeepSWE evaluations
+- For DeepSWE only: **Python 3.12+**, **Node.js 22.19+**, npm, Git, and the pinned Pier/little-coder host installation described below
 
 ## Installation
 
@@ -63,7 +64,7 @@ Edit `models_config.yaml`. Each model is:
 3. Stopped with `cmd_stop` (optional, defaults to SIGTERM)
 4. Results saved after each model for resumability
 
-The `benchmarks` list controls which benchmarks to run (default: all registered). The `benchmark` section holds per-benchmark configuration.
+The `benchmarks` list controls which benchmarks to run (default: all registered benchmarks except the explicitly opt-in `deep_swe`). The `benchmark` section holds per-benchmark configuration.
 
 ### Benchmark Profiles
 
@@ -261,6 +262,7 @@ When running code benchmarks inside Docker, mounting `/var/run/docker.sock` gran
 - **⚠️ Dangerous combination:** when `mount_docker_socket: true` *and* a token env var (`token_env: HF_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`) is active at the same time, the network-enabled harness container has both full host Docker access **and** your credentials in its environment. A compromised harness image or dataset would then yield host root plus the tokens. The runner logs a prominent warning at startup when this combination is active. Only enable it on hosts you fully trust.
 - **Image pinning:** the SWE-Bench harness image is pinned to a release tag (`llm-benchmark-runner/swebench-harness:v1.0.0`, see `SWE_BENCH_HARNESS_IMAGE`), never `:latest`. The image is built from `docker/swebench-harness/Dockerfile` — bump the tag when the Dockerfile changes, and keep any `docker.images.swebench_harness` override on a pinned tag.
 - **Dataset pinning:** the TerminalBench dataset is fetched from the unpinned `main` branch of `harbor-framework/terminal-bench-2-1` by default. Pin it with `TERMINAL_BENCH_COMMIT=<commit>` and verify that commit is a dataset version you trust — task fields (including `allow_internet`) come from this external source. The runner logs which dataset ref is in use, and warns whenever a task enables network access for its agent container.
+- **DeepSWE pinning:** DeepSWE always resolves `dataset_revision` to an exact 40-character commit (default `3cda4081fed96103a6395de39c85e9b20275e307`). Pier is pinned to `0.3.1` / commit `df89f994623a0a6a57229103b6fe910766693c30`; little-coder is pinned to tag `1.0.0` / commit `7b271d6c6cb83dac6bf221260f966364c0ced04f` (package `1.8.1`, `@earendil-works/pi-coding-agent` `^0.85.1`). There is no branch- or tag-based DeepSWE dataset fallback.
 - **Trusted YAML config:** each model's `cmd:` and optional `cmd_stop:` are passed to `/bin/bash -c` on the runner host with your user privileges **by design** — there is no sandbox or allowlist for these host commands. The Docker sandbox used for benchmark execution containers does not cover them. The YAML config is trusted host input: only run configs you wrote or fully reviewed, and keep config files (and any secrets they reference) readable only by you.
 
 ### Comparison Reports
@@ -290,7 +292,7 @@ The script starts each model, runs the configured benchmarks, stops the model, a
 - `benchmark_report.md` — Markdown report
 - `benchmark_report.html` — styled HTML report
 
-**Resuming**: kill the process, rerun — it skips models already completed. Use `--no-resume` for a full re-run.
+**Resuming**: kill the process, rerun — it skips models already completed. Use `--no-resume` for a full re-run. DeepSWE deliberately does **not** support per-task resume: every `pre_execute` re-arms its cursor and each model/run/task receives a fresh Pier job identity.
 
 ## Testing Models
 
@@ -303,6 +305,16 @@ cargo run -- test-models --config models_config.yaml
 This starts each model, checks health, sends a test prompt, stops the model, and prints a PASS/FAIL summary.
 
 Python helper and test bytecode under `scripts/__pycache__/` is generated locally and ignored by `.gitignore`; do not commit `.pyc` or `.pyo` files.
+
+DeepSWE and adapter contract checks:
+
+```bash
+cargo test deep_swe
+cargo test token_tracker
+PYTHONPATH=scripts python3 -m unittest scripts/test_pier_little_coder.py -v
+# Optional validation with the exact Pier models installed in .venv/deep-swe:
+PYTHONPATH=scripts .venv/deep-swe/bin/python -m unittest scripts/test_pier_little_coder.py -v
+```
 
 ## Generating Reports
 
@@ -336,7 +348,7 @@ Very large datasets (e.g. `mmlu_pro_plus`, `ifeval`) × many models may need mor
 
 ## Available Benchmarks
 
-The registry currently contains **62 benchmarks across 15 categories**. Use `benchmarks::get_benchmark_names()` to list registered names, `benchmarks::get_benchmark(name)` to look up one benchmark, or `benchmarks::iter_benchmarks()` to iterate name/benchmark pairs. In YAML, the `benchmarks` key selects which registered benchmarks to run; an empty list selects all registered benchmarks.
+The registry currently contains **63 benchmarks across 15 categories**. Use `benchmarks::get_benchmark_names()` to list registered names, `benchmarks::get_benchmark(name)` to look up one benchmark, or `benchmarks::iter_benchmarks()` to iterate name/benchmark pairs. In YAML, the `benchmarks` key selects which registered benchmarks to run; an empty list selects all registered benchmarks except the explicitly opt-in `deep_swe`.
 
 ### Knowledge (9)
 
@@ -370,7 +382,7 @@ The registry currently contains **62 benchmarks across 15 categories**. Use `ben
 | MultiPL-E | `multipl_e` | HumanEval translated to 30+ languages (C#, Rust, Go, Java, JS, Python, etc.). Docker evaluation. |
 | APPS | `apps` | Coding problems with automated test evaluation. |
 
-### Long-Context Coding (4)
+### Long-Context Coding (5)
 
 | Benchmark | Config Key | Description |
 |---|---|---|
@@ -378,6 +390,7 @@ The registry currently contains **62 benchmarks across 15 categories**. Use `ben
 | SWE-Bench Verified | `swebench_verified` | Verified subset of SWE-Bench. Recommended for faster runs. Docker required. |
 | SWE-Bench Pro | `swebench_pro` | Pro-level SWE-Bench with gated dataset. Requires `HF_TOKEN`. Docker required. |
 | SWE-Bench Multilingual | `swebench_multilingual` | 300 tasks across 9 languages (C, C++, Go, Java, JS/TS, PHP, Ruby, Rust) from 42 repos. |
+| DeepSWE | `deep_swe` | Opt-in Harbor task benchmark using Pier and host-side little-coder; one task at a time. Docker and the pinned host tools are required. |
 
 ### Creative (4)
 
@@ -624,6 +637,43 @@ Note that the official SWE-bench harness needs the host Docker socket (opt in wi
 Predictions are saved under `benchmark_results/swe_bench_runs/...`. Runs can be slow due to repository-specific environment builds.
 
 **Config options:** `num_samples`, `split` (e.g., `test`), `timeout_secs` (per-task timeout), `token_env` (env var for API key), `dataset_id` (HuggingFace dataset for pro version).
+
+#### DeepSWE (`deep_swe`)
+
+DeepSWE runs Harbor task directories through **Pier 0.3.1** and the host-side **little-coder PiRpc** proxy. It is opt-in and sequential (`max_parallel = 1`); per-task resume and generalized sampling are not implemented. The first rollout should use one pinned task:
+
+```yaml
+benchmarks:
+  - deep_swe
+
+benchmark:
+  deep_swe:
+    dataset_revision: "3cda4081fed96103a6395de39c85e9b20275e307"
+    adapter_path: "scripts/pier_little_coder.py"
+    task_ids: ["ytt-jsonpath-query-api"]
+```
+
+`task_ids` may be omitted to select that same smoke task; provide an explicit list to choose a broader deterministic subset.
+
+Install the host tools before selecting it (the task's `docker_image` is preserved; no agent install spec is injected):
+
+```bash
+python3 -m venv .venv/deep-swe
+.venv/deep-swe/bin/pip install 'git+https://github.com/datacurve-ai/pier.git@df89f994623a0a6a57229103b6fe910766693c30'
+export PATH="$PWD/.venv/deep-swe/bin:$PATH"
+pier --version  # must print 0.3.1
+scripts/install_little_coder.sh
+```
+
+The installer clones the exact little-coder commit and runs `npm ci` with its lockfile. Node `>=22.19.0` and Python `>=3.12` are required. Set `LITTLE_CODER_ROOT` to use a different checkout of that same commit; `PIER_BIN` can select the pinned Pier executable. The Docker image includes the same pinned Python/Node/Pier/little-coder toolchain and the adapter/shell extension, so the host installation is optional when using that image; mount `/var/run/docker.sock` so Pier can create its task containers.
+
+For each task the runner invokes Pier with `-p <task-dir>`, `--agent-import-path scripts.pier_little_coder:LittleCoderAgent`, a separate `--model <provider/model>`, `--env docker`, `-n 1`, `-k 1`, a fresh `-o <jobs-dir>`, and a unique `--job-name`. The model's existing `proxy` and `model_name` are passed through the adapter environment; the runner does not start another model server. The adapter sends `instruction.md` verbatim and exposes only the bash tool. Its `deep_swe_shell_extension.ts` routes every bash call through PiRpc's `__LC_TB_SHELL__` request without enabling Terminal-Bench mode; the handler executes the wrapped command through Pier's `environment.exec()` backend. The adapter commits the final changes and writes `/logs/artifacts/model.patch` using `git diff --binary <base_commit_hash> HEAD`. Three pinned tasks use abbreviated hexadecimal base-commit prefixes; the adapter resolves those with `git rev-parse --verify` inside the task container before writing the patch.
+
+The task's agent timeout is forwarded to PiRpc. An errored assistant turn or a missing `agent_end` is recorded as a trial error even when partial artifacts and a verifier reward exist. PiRpc and model calls run on the host, so the task container's network allowlist is intentionally empty; this avoids Pier's Squid egress sidecar for `no-network` tasks.
+
+Pier owns agent/verifier containers and result collection. The runner reads the per-trial `result.json`, `agent/trajectory.json`, artifact manifest, model patch, and `verifier/reward.json` or `reward.txt`. A task passes only for a non-empty patch, no `apply_failed`, and binary reward `1.0`; reward `0`, partial/non-binary values, `-1`, missing/malformed outputs, and empty patches never pass. ATIF v1.7 trajectories, RPC logs, Pier stdout/stderr, and durable job directories are retained under `<output-dir>/pier-jobs/` (by default `benchmark_results/pier-jobs/`). Token and tool usage reported by the adapter is added to the runner tracker exactly once per task.
+
+DeepSWE does not use `DockerRunner`: Pier subprocesses and their containers are managed by Pier, with runner-side process-group timeout/Ctrl-C cleanup and best-effort removal of newly created Docker containers. The packaged Docker runtime contains the adapter, shell extension, and host Python/Node/Pier tools; a host installation remains available for non-Docker-image runs.
 
 #### TerminalBench 2.1 (`terminal_bench`)
 

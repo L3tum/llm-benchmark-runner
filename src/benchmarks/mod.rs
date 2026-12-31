@@ -46,6 +46,7 @@ pub mod carwash;
 pub mod cnn_dailymail;
 pub mod coding_eval;
 pub mod cruxeval;
+pub mod deep_swe;
 pub mod ea_mt;
 pub mod efficient_language;
 pub mod encode_decode;
@@ -328,6 +329,7 @@ fn registry() -> &'static BTreeMap<String, Box<dyn Benchmark>> {
         bm!(map, "snli" => snli::SnliBenchmark);
         bm!(map, "popqa" => popqa::PopQABenchmark);
         bm!(map, "cruxeval" => cruxeval::CruxEvalBenchmark);
+        bm!(map, "deep_swe" => deep_swe::DeepSweBenchmark);
         bm!(map, "ruler" => ruler::RulerBenchmark);
         bm!(map, "halubench" => halubench::HaluBenchBenchmark);
         bm!(map, "bbh" => bbh::BbhBenchmark);

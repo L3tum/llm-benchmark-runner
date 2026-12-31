@@ -808,6 +808,21 @@ fn dataset_scope(
             serde_json::Value::String(revision),
         );
     }
+    if bench_name == crate::benchmarks::deep_swe::DEEP_SWE_REGISTRY_NAME {
+        // The checkout is always resolved to an exact commit, never to a
+        // mutable branch. Include Pier, little-coder, and the adapter bytes so
+        // a tool or adapter update cannot resume an incompatible checkpoint.
+        scope.insert(
+            "deep_swe_dataset_revision".to_string(),
+            serde_json::Value::String(crate::benchmarks::deep_swe::resolved_dataset_revision(
+                config,
+            )),
+        );
+        scope.insert(
+            "deep_swe_tools".to_string(),
+            crate::benchmarks::deep_swe::tool_checkpoint_identity(config),
+        );
+    }
     if let Some(revision) = dataset_file_revision(config) {
         scope.insert(
             "file_sha256".to_string(),
@@ -3298,5 +3313,34 @@ mod tests {
         first.assert();
         second.assert();
         isolated.assert();
+    }
+
+    #[test]
+    fn deep_swe_checkpoint_scope_includes_resolved_revision_and_tools() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let config = yaml_serde::to_value(serde_json::json!({
+            "dataset_revision": revision,
+        }))
+        .unwrap();
+        let context = CheckpointContext::new("benchmark_results");
+        let scope = dataset_scope("deep_swe", &config, &context);
+        assert_eq!(scope["deep_swe_dataset_revision"], revision);
+        assert_eq!(scope["deep_swe_tools"]["pier_version"], "0.3.1");
+        assert_eq!(
+            scope["deep_swe_tools"]["little_coder_revision"],
+            "7b271d6c6cb83dac6bf221260f966364c0ced04f"
+        );
+        let other = dataset_scope(
+            "deep_swe",
+            &yaml_serde::to_value(serde_json::json!({
+                "dataset_revision": "fedcba9876543210fedcba9876543210fedcba98",
+            }))
+            .unwrap(),
+            &context,
+        );
+        assert_ne!(
+            scope["deep_swe_dataset_revision"],
+            other["deep_swe_dataset_revision"]
+        );
     }
 }

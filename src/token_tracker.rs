@@ -188,6 +188,24 @@ impl TokenTracker {
         )
     }
 
+    /// Record usage reported by an external agent process (for example Pier).
+    ///
+    /// External agents own their model calls, so their usage must enter the
+    /// tracker once rather than being replayed through `Client`. The runner
+    /// takes snapshots around each benchmark task and will expose exactly this
+    /// delta as the task's token counts.
+    pub fn record_external_usage(&mut self, output_tokens: u64, thinking_tokens: u64) {
+        self.output_tokens = self.output_tokens.saturating_add(output_tokens);
+        self.thinking_tokens = self.thinking_tokens.saturating_add(thinking_tokens);
+    }
+
+    /// Record tool metrics reported by an external agent process.
+    pub fn record_external_tool_calls(&mut self, total: u64, valid: u64, invalid: u64) {
+        self.tool_calls_total = self.tool_calls_total.saturating_add(total);
+        self.tool_calls_valid = self.tool_calls_valid.saturating_add(valid);
+        self.tool_calls_invalid = self.tool_calls_invalid.saturating_add(invalid);
+    }
+
     /// Simple chat completion, accumulating tokens.
     pub fn chat_completion(
         &mut self,
@@ -436,6 +454,30 @@ mod tests {
             arguments: serde_json::Value::String("{".to_string()),
         };
         assert!(!TokenTracker::validate_tool_call(&tc, &[]));
+    }
+
+    #[test]
+    fn external_usage_is_visible_as_one_sequential_delta() {
+        let client =
+            Client::new("http://localhost:8080/v1").unwrap_or_else(|_| panic!("mock client"));
+        let mut tracker = TokenTracker::new(client);
+        let before = tracker.snapshot();
+        let before_tools = tracker.tool_call_snapshot();
+
+        tracker.record_external_usage(17, 4);
+        tracker.record_external_tool_calls(3, 2, 1);
+
+        let after = tracker.snapshot();
+        let after_tools = tracker.tool_call_snapshot();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (17, 4));
+        assert_eq!(
+            (
+                after_tools.0 - before_tools.0,
+                after_tools.1 - before_tools.1,
+                after_tools.2 - before_tools.2,
+            ),
+            (3, 2, 1)
+        );
     }
 
     #[test]

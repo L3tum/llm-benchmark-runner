@@ -340,6 +340,7 @@ fn registry_contains_all_expected_benchmarks() {
         "swebench_verified",
         "swebench_pro",
         "swebench_multilingual",
+        "deep_swe",
         "tool_hallucination",
         "terminal_bench",
         "truthful_qa",
@@ -376,6 +377,18 @@ fn registry_contains_all_expected_benchmarks() {
             "benchmark '{name}' missing from registry"
         );
     }
+}
+
+#[test]
+fn deep_swe_is_registered_as_an_opt_in_sequential_benchmark() {
+    let benchmark = get_benchmark("deep_swe").unwrap();
+    assert_eq!(benchmark.name(), "deep_swe");
+    assert_eq!(benchmark.max_parallel(), 1);
+    assert!(matches!(
+        benchmark.category(),
+        BenchmarkCategory::LongContextCoding
+    ));
+    assert!(!benchmark.supports_task_resume());
 }
 
 /// Integration test for the resume flow: verify that a partial results file

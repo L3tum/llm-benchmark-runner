@@ -55,6 +55,8 @@ use std::path::{Path, PathBuf};
 
 /// Signal handler for Ctrl-C (SIGINT): stops the current model process and exits.
 fn stop_model_and_exit() {
+    // Pier runs in its own process group; stop it as well as the model server.
+    benchmarks::deep_swe::interrupt_active_pier();
     let mut pid_lock = runner::CURRENT_MODEL_PID
         .lock()
         .expect(llm_benchmark_runner::shared::MUTEX_PANIC_MSG);
@@ -597,6 +599,34 @@ fn with_explicit_minebench_run_config(
     run_id: &str,
 ) -> HashMap<String, yaml_serde::Value> {
     with_minebench_run_config_inner(benchmark_config, output_dir, run_id, false)
+}
+
+/// Keep Pier's durable job directories under the runner's selected output
+/// directory. This is internal configuration, not a user-facing DeepSWE knob.
+fn with_deep_swe_output_config(
+    mut benchmark_config: HashMap<String, yaml_serde::Value>,
+    output_dir: &str,
+    benchmarks: &[String],
+) -> HashMap<String, yaml_serde::Value> {
+    if !benchmarks.iter().any(|name| name == "deep_swe") {
+        return benchmark_config;
+    }
+    let deep_swe = benchmark_config
+        .remove("deep_swe")
+        .unwrap_or(yaml_serde::Value::Null);
+    let deep_swe = match deep_swe {
+        yaml_serde::Value::Mapping(mut map) => {
+            map.insert(
+                yaml_serde::Value::String("_output_dir".to_string()),
+                yaml_serde::Value::String(output_dir.to_string()),
+            );
+            yaml_serde::Value::Mapping(map)
+        }
+        _ => yaml_serde::to_value(serde_json::json!({"_output_dir": output_dir}))
+            .unwrap_or(yaml_serde::Value::Null),
+    };
+    benchmark_config.insert("deep_swe".to_string(), deep_swe);
+    benchmark_config
 }
 
 #[cfg(test)]
@@ -1283,10 +1313,18 @@ fn run_benchmarks(
     }
     validate_model_display_names(&config.models)?;
     let benchmarks: Vec<String> = if config.benchmarks.is_empty() {
+        // DeepSWE is explicitly opt-in. An empty list historically means all
+        // registered benchmarks; do not accidentally launch its 113-task
+        // Docker/Pier pipeline through that compatibility behavior.
         benchmarks::get_benchmark_names()
+            .into_iter()
+            .filter(|name| name != benchmarks::deep_swe::DEEP_SWE_REGISTRY_NAME)
+            .collect()
     } else {
         config.benchmarks.clone()
     };
+    let run_benchmark_config =
+        with_deep_swe_output_config(run_benchmark_config, &output_dir, &benchmarks);
     let run_benchmark_config =
         config::with_sample_percent(run_benchmark_config, &benchmarks, config.sample_percent)?;
 
@@ -3150,6 +3188,19 @@ mod tests {
         let output_string = output_dir.to_string_lossy().to_string();
         attach_resume_identity(path_string, config, &config.benchmarks, &output_string).unwrap();
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn deep_swe_output_config_is_internal_and_opt_in() {
+        let selected = vec!["deep_swe".to_string()];
+        let configured =
+            with_deep_swe_output_config(HashMap::new(), "/tmp/deep-swe-out", &selected);
+        assert_eq!(
+            config::extract_string(&configured["deep_swe"], "_output_dir"),
+            Some("/tmp/deep-swe-out".to_string())
+        );
+        let unselected = with_deep_swe_output_config(HashMap::new(), "/tmp/deep-swe-out", &[]);
+        assert!(!unselected.contains_key("deep_swe"));
     }
 
     #[test]

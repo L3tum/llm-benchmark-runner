@@ -51,6 +51,7 @@ const DOCKER_BACKED_BENCHMARKS: &[&str] = &[
     "swebench_pro",
     "swebench_multilingual",
     "terminal_bench",
+    "deep_swe",
     "cruxeval",
 ];
 
@@ -117,6 +118,23 @@ fn quick_profile_retains_all_no_docker_and_samples_each_benchmark() {
             "quick benchmark '{name}' does not expose a task count"
         );
     }
+}
+
+#[test]
+fn deep_swe_example_is_present_but_opt_in() {
+    let config = expand_shipped_profile("all");
+    assert!(!config.benchmarks.iter().any(|name| name == "deep_swe"));
+    let deep_swe = config
+        .benchmark
+        .get("deep_swe")
+        .expect("shipped config should contain the DeepSWE example");
+    let object = deep_swe
+        .as_mapping()
+        .expect("DeepSWE config must be a mapping");
+    assert_eq!(object.len(), 3);
+    assert!(object.get("dataset_revision").is_some());
+    assert!(object.get("adapter_path").is_some());
+    assert!(object.get("task_ids").is_some());
 }
 
 #[test]

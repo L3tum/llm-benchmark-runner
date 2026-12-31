@@ -216,6 +216,12 @@ benchmark:
     timeout_secs: 1800
     token_env: HF_TOKEN
     # dataset_id: SWE-bench/SWE-bench_Pro
+  # Opt-in DeepSWE smoke task. Add `deep_swe` to `benchmarks` to run it;
+  # shipped profiles intentionally do not include it.
+  deep_swe:
+    dataset_revision: "3cda4081fed96103a6395de39c85e9b20275e307"
+    adapter_path: "scripts/pier_little_coder.py"
+    task_ids: ["ytt-jsonpath-query-api"]
   terminal_bench:
     # Agentic terminal benchmark — Docker sandbox, shell tool calls.
     num_samples: 5
